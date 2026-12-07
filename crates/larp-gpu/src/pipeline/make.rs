@@ -1135,6 +1135,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            wait_for(p, frame);
+        } else {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -1183,6 +1186,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 }
             }
+        }
         }
     }
     p.made.get()?.as_ref()
