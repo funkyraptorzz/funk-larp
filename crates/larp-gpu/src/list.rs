@@ -320,6 +320,7 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
+const SPARE_STATES_MOST: usize = 128;
 static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
