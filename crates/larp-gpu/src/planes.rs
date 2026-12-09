@@ -523,9 +523,17 @@ pub(crate) fn record(
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
+                if u64::from(size[0]) * 9 >= u64::from(size[1]) * 16 {
+                    // Wider than 16:9 (21:9 / 32:9): fit height, center horizontally.
+                    let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                    vp.TopLeftX += (vp.Width - width) * 0.5;
+                    vp.Width = width;
+                } else {
+                    // Narrower than 16:9 (16:10): fit width, center vertically so menus aren't cropped.
+                    let height = vp.Height * (size[0] as f32 * 9.0 / 16.0) / size[1] as f32;
+                    vp.TopLeftY += (vp.Height - height) * 0.5;
+                    vp.Height = height;
+                }
             }
         }
         if !blend && window_viewport.is_some() {
