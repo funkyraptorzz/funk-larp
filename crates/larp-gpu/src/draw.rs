@@ -5858,11 +5858,15 @@ impl State {
         was_bytes: bool,
     ) {
         use crate::tablefill::{self, N};
+        // SAFETY: when `!was_bytes` and `title.is_some()`, `handle` is a 32-byte entry in the view heap.
+        let raw = if was_bytes {
+            None
+        } else {
+            title.map(|_| unsafe { (handle as *const [u64; 4]).read_unaligned() })
+        };
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            // SAFETY: an entry of the table in the view heap, 32 bytes.
-            let raw = title.map(|_| unsafe { (handle as *const [u64; 4]).read_unaligned() });
             self.list_entry(list, title, host, heap_key, staged_here, raw, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
