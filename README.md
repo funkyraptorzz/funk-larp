@@ -1,6 +1,9 @@
 # funk-larp — Smoothness & Hybrid-CPU Fork of `larp`
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dvuUxj8F7)
+
+> **Join the community on Discord:** https://discord.gg/dvuUxj8F7 — this is the official community everyone should join for builds, troubleshooting, settings, and updates!
 
 **FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.6-rc.1`**) focused on **flat frame pacing, zero stutter, rock-solid visuals, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
 
