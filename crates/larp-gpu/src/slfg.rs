@@ -915,6 +915,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
             hudless = hud_res.is_some(),
+            camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
