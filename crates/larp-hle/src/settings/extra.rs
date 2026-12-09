@@ -290,6 +290,17 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
+    // Show effective launcher/environment overrides rather than a misleading saved/default value.
+    if fixed(i) {
+        if let Some(first) = o.first.filter(|f| !f.starts_with("--")) {
+            if let Ok(value) = std::env::var(first) {
+                let value = value.trim();
+                if let Some(at) = o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(value)) {
+                    return at;
+                }
+            }
+        }
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
