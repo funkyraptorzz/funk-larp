@@ -244,6 +244,35 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// Shows a one-line notice in the middle of the top for `seconds`, then
+/// takes it away again unless something else (the pipelines' progress) was
+/// shown there since. For hotkeys whose change should be seen without the
+/// F10 menu open (the upscaler mode's).
+pub fn notice(title: &str, value: &str, seconds: u64) {
+    const COLUMNS: u16 = 34;
+    let value_w = larp_core::i18n::display_width(value) as u16;
+    let panel = Panel {
+        columns: COLUMNS,
+        rows: vec![Row {
+            band: Band::Plain,
+            spans: vec![
+                Span { column: 0, text: title.to_owned(), tone: Tone::Text },
+                Span { column: COLUMNS.saturating_sub(value_w), text: value.to_owned(), tone: Tone::Value },
+            ],
+        }],
+    }
+    .fit(COLUMNS);
+    put(Place::Top, panel);
+    let mine = SLOTS[Place::Top as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
+    let _ = std::thread::Builder::new().name("larp-overlay-notice".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        let now = SLOTS[Place::Top as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
+        if now.is_some() && now == mine {
+            take_away(Place::Top);
+        }
+    });
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)

@@ -86,6 +86,7 @@ $opt = @{
     f16_native          = 'off'
     interp_high_half    = 'off'
     trainer             = 'off'
+    upscaler_mode       = 'default'
     data_dir            = 'default'
     cache_dir           = 'default'
 }
@@ -156,6 +157,11 @@ if ($opt['bg_prewarm_threads'] -and $opt['bg_prewarm_threads'] -ne 'default') { 
 if ($opt['quad_fallback'] -eq 'off') { $env:LARP_QUAD_FALLBACK = '0' }
 if ($opt['patch_zen2'] -eq 'off') { $env:LARP_PATCH_ZEN2 = '0' }
 if ($opt['reflex_sleep'] -eq 'off') { $env:LARP_REFLEX_SLEEP = '0' }
+if ($opt['upscaler_mode'] -and $opt['upscaler_mode'] -ne 'default') {
+    $allowed = @('native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance')
+    if ($allowed -notcontains $opt['upscaler_mode']) { throw "${ini}: upscaler_mode must be default or one of: $($allowed -join ', ')" }
+    $env:LARP_UPSCALER_SCALE = $opt['upscaler_mode']
+}
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($Profile) { $env:LARP_CARD_TIMES = '1' }
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }

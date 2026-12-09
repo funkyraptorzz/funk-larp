@@ -26,6 +26,34 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Not the menu's: F3 steps the `upscaler_mode` option through native,
+/// quality, balanced and performance, menu open or not, with a notice at
+/// the top of the picture.
+pub const UPSCALE: u32 = 0x1000;
+/// The modes F3 steps through, in order, by their place in
+/// `upscaler_mode`'s choices (`larp_game::settings`).
+const UPSCALE_STEPS: [&str; 4] = ["native", "quality", "balanced", "performance"];
+
+/// The choice after the one whose value is `scale` among `choices` ([`UPSCALE_STEPS`],
+/// wrapping): the step above the nearest step at or below `scale`'s size, so the
+/// ultra modes join the cycle where they fit.
+fn next_upscale(choices: &[larp_game::settings::Choice], scale: f64) -> Option<usize> {
+    let steps: Vec<usize> = UPSCALE_STEPS
+        .iter()
+        .filter_map(|name| choices.iter().position(|c| c.text == *name))
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    // Steps run from the largest scale to the smallest: the first step whose
+    // scale is at or below `scale` (within rounding) is where it stands.
+    let at = steps
+        .iter()
+        .position(|&i| choices[i].value <= scale + 1e-3)
+        .unwrap_or(steps.len() - 1);
+    Some(steps[(at + 1) % steps.len()])
+}
+
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
@@ -488,6 +516,27 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         change(s, o, Some(usize::from(!crate::firstperson::on())));
         if s.menu.open {
             show(s);
+        }
+    }
+    if pressed & UPSCALE != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.key == "upscaler_mode")
+    {
+        let def = s.opts[o].def;
+        if let Some((text, _)) = &s.opts[o].env {
+            larp_gpu::overlay::notice("Upscaler mode", &format!("{text} (LARP_UPSCALER_SCALE)"), 3);
+        } else if value(s, "upscaler").as_deref() == Some("off") {
+            larp_gpu::overlay::notice("Upscaler is off", "F10 > Picture", 3);
+        } else {
+            let scale = s.opts[o]
+                .wanted
+                .map_or(f64::from(larp_gpu::dlss::DEFAULT_SCALE), |i| def.choices[i].value);
+            if let Some(next) = next_upscale(def.choices, scale) {
+                change(s, o, Some(next));
+                larp_gpu::overlay::notice("Upscaler mode", def.choices[next].text, 3);
+                if s.menu.open {
+                    show(s);
+                }
+            }
         }
     }
     if pressed & TOGGLE != 0 {
@@ -1397,6 +1446,21 @@ fn show_classic(s: &State) {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+
+    #[test]
+    fn f3_steps_native_quality_balanced_performance_and_wraps() {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "upscaler_mode").unwrap();
+        let text = |i: Option<usize>| def.choices[i.unwrap()].text;
+        assert_eq!(text(super::next_upscale(def.choices, 1.0)), "quality");
+        assert_eq!(text(super::next_upscale(def.choices, 2.0 / 3.0)), "balanced");
+        assert_eq!(text(super::next_upscale(def.choices, 0.58)), "performance");
+        assert_eq!(text(super::next_upscale(def.choices, 0.5)), "native");
+        // The ultra modes join where they fit.
+        assert_eq!(text(super::next_upscale(def.choices, 0.77)), "balanced");
+        assert_eq!(text(super::next_upscale(def.choices, 1.0 / 3.0)), "native");
+        // The default (quality) steps to balanced.
+        assert_eq!(text(super::next_upscale(def.choices, f64::from(larp_gpu::dlss::DEFAULT_SCALE))), "balanced");
+    }
 
     #[test]
     fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {

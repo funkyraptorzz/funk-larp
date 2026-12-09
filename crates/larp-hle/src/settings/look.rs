@@ -958,7 +958,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         "upscaler_mode" => {
             let r = match &opt.env {
                 Some((_, v)) => *v,
-                None => pick.map_or(1.0, |i| opt.def.choices[i].value),
+                None => pick.map_or(f64::from(larp_gpu::dlss::DEFAULT_SCALE), |i| opt.def.choices[i].value),
             };
             let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
             Some((side(w), side(h)))

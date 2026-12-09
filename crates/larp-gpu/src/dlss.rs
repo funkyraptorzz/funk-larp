@@ -98,7 +98,13 @@ const DEFAULT: u32 = u32::MAX;
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
+
+/// The render scale when `upscaler_mode` is not set: DLSS / FSR quality
+/// (two thirds of each side). v1.4.0 used native (1.0), which renders over
+/// twice the pixels of quality and four times those of performance (v1.3's
+/// 0.5) and made upgraders' runs much slower at 1440p and above (issue #9).
+pub const DEFAULT_SCALE: f32 = 2.0 / 3.0;
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
