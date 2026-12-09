@@ -938,7 +938,7 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     fn disable(&self, index: u32) {
@@ -992,19 +992,19 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
-    /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    /// Fill this worker's enabled contexts one block per round, releasing the voice's
+    /// lock between blocks. Each context belongs to one worker (`index % workers`).
+    fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) {
         if self.array == 0 {
             return;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
+        busy.extend((worker..self.slots.len()).step_by(workers).filter_map(|i| {
+            (self.slots[i].state.load(Ordering::Acquire) != SLOT_INACTIVE).then_some(i as u32)
         }));
         let mut active = 0;
         let mut first = true;
@@ -1306,65 +1306,80 @@ fn voice_log(xma: &Xma) {
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0. If the
 /// thread does not start, the log says so and there is nothing to wake.
-fn wake_decoder() {
-    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
-    let Some(thread) = DECODER.get_or_init(|| {
+const XMA_WORKERS: usize = 2;
+
+fn wake_decoder_slot(index: u32) {
+    static DECODERS: OnceLock<Vec<std::thread::Thread>> = OnceLock::new();
+    static PARKED: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    static DIRTY: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    let threads = DECODERS.get_or_init(|| {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        decoder_thread(std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                // The console's float mode (FTZ/DAZ) for the decoder's math, as the
-                // title's own threads have it (from gimzzylarpv4).
-                super::placement::console_float_mode();
-                // The "Pro Audio" multimedia class (MMCSS): the scheduler service
-                // lifts the decoder above the GPU's helper and submission threads
-                // while it has work, and still keeps a share of each period for the
-                // rest (`LARP_XMA_MMCSS=0`: off). From gimzzylarpv4.
-                #[cfg(windows)]
-                if std::env::var("LARP_XMA_MMCSS").map_or(true, |v| v.trim() != "0") {
-                    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-                    let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
-                    let mut index = 0u32;
-                    // SAFETY: the calling thread; `name` is NUL-terminated and outlives
-                    // the call. The class handle lives as long as the thread.
-                    let joined = unsafe { !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null() };
-                    tracing::info!(joined, "XMA decoder: Pro Audio multimedia class (LARP_XMA_MMCSS)");
-                }
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                    PARKED.store(false, Ordering::Release);
-                }
-            }))
-    }) else {
+        let mmcss = std::env::var("LARP_XMA_MMCSS").map_or(true, |v| v.trim() != "0");
+        tracing::info!(priority, workers = XMA_WORKERS, "XMA decoder: threads (LARP_XMA_PRIORITY)");
+        let mut threads = Vec::with_capacity(XMA_WORKERS);
+        for attempt in 0..XMA_WORKERS {
+            let worker = threads.len();
+            if let Some(thread) = decoder_thread(
+                std::thread::Builder::new()
+                    .name(format!("larp XMA decoder {worker}"))
+                    .spawn(move || {
+                        let workers = DECODERS.wait().len();
+                        #[cfg(windows)]
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        // The console's float mode (FTZ/DAZ) for the decoder's math, as the
+                        // title's own threads have it (from gimzzylarpv4).
+                        super::placement::console_float_mode();
+                        // The "Pro Audio" multimedia class (MMCSS) from gimzzylarpv4.
+                        #[cfg(windows)]
+                        if mmcss {
+                            use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+                            let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
+                            let mut task_idx = 0u32;
+                            // SAFETY: the calling thread; `name` is NUL-terminated and outlives the call.
+                            let joined = unsafe { !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut task_idx).is_null() };
+                            tracing::info!(worker, joined, "XMA decoder: Pro Audio multimedia class (LARP_XMA_MMCSS)");
+                        }
+                        let mut busy = Vec::new();
+                        loop {
+                            DIRTY[worker].store(false, Ordering::SeqCst);
+                            #[cfg(feature = "diagnostics")]
+                            if worker == 0 {
+                                voice_log(&xma());
+                            }
+                            xma().pump_partition(&mut busy, worker, workers);
+                            if DIRTY[worker].load(Ordering::Acquire) {
+                                continue;
+                            }
+                            PARKED[worker].store(true, Ordering::SeqCst);
+                            if !DIRTY[worker].load(Ordering::SeqCst) {
+                                // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                                std::thread::park_timeout(std::time::Duration::from_millis(2));
+                            }
+                            PARKED[worker].store(false, Ordering::Release);
+                        }
+                    }),
+            ) {
+                threads.push(thread);
+            } else {
+                tracing::warn!(attempt, "XMA decoder: worker failed to spawn");
+            }
+        }
+        threads
+    });
+    if threads.is_empty() {
         return;
-    };
-    DIRTY.store(true, Ordering::SeqCst);
-    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
-        thread.unpark();
+    }
+    let worker = index as usize % threads.len();
+    DIRTY[worker].store(true, Ordering::SeqCst);
+    if PARKED[worker].load(Ordering::SeqCst) && PARKED[worker].swap(false, Ordering::AcqRel) {
+        threads[worker].unpark();
     }
 }
 
