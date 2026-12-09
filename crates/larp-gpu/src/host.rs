@@ -3479,7 +3479,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         record_host_vendor(adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId));
         let vendor = host_vendor();
-        larp_shader::emit::set_host_intel(vendor == INTEL);
+        larp_shader::emit::set_host_intel(is_intel());
         // The driver package's version, for a report of a device removal or a compiler
         // crash (under Wine the value is not the Vulkan driver's: not asked).
         let driver = native

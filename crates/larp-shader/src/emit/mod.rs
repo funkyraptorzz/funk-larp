@@ -1405,8 +1405,6 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     }
     Ok(out)
 }
-<<<<<<< HEAD
-=======
 
 #[cfg(test)]
 mod no_live_quads_tests {
