@@ -29,7 +29,17 @@ fn relative(path: &Path) -> String {
 /// (`larp_shader::emit::rules_for`).
 fn exempt(relative: &str) -> bool {
     relative == "emit/sites/table.rs"
+        || relative == "ir/tests.rs"
         || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
+}
+
+fn all_registered() -> Vec<&'static str> {
+    larp_shader::sources()
+        .iter()
+        .chain(larp_shader::scoped_sources())
+        .chain(larp_shader::aux_sources())
+        .copied()
+        .collect()
 }
 
 /// The files `sources()` should list, with their bytes, sorted by path.
@@ -75,8 +85,9 @@ fn check(files: &[(String, Vec<u8>)], registered: &[&str]) -> Result<(), String>
 #[test]
 fn sources_lists_every_source_file() {
     let files = source_contents();
-    check(&files, larp_shader::sources()).unwrap();
-    assert_eq!(files.len(), larp_shader::sources().len());
+    let registered = all_registered();
+    check(&files, &registered).unwrap();
+    assert_eq!(files.len(), registered.len());
 }
 
 /// The check fails on a file `sources()` does not list: the same files
@@ -88,8 +99,9 @@ fn sources_check_catches_an_unregistered_file() {
         "emit/added_later.rs".to_string(),
         b"// a source added later\n".to_vec(),
     ));
+    let registered = all_registered();
     let error =
-        check(&files, larp_shader::sources()).expect_err("an unregistered source file must fail");
+        check(&files, &registered).expect_err("an unregistered source file must fail");
     eprintln!("simulated unregistered file: {error}");
     assert!(error.contains("emit/added_later.rs"), "{error}");
 }

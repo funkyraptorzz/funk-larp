@@ -1131,8 +1131,12 @@ mod tests {
                     }
                     ExpectTmin::IfValidZero { raw_tmax } => {
                         if got_valid != 0 {
+                            // D3D12 compute hardware may flush denormals to zero in fcmp.
+                            let ftz = |bits: u32| {
+                                if (bits & 0x7F80_0000) == 0 { 0.0f32 } else { f32::from_bits(bits) }
+                            };
                             assert!(
-                                f32::from_bits(got_tmin) <= f32::from_bits(raw_tmax)
+                                ftz(got_tmin) <= ftz(raw_tmax)
                                     && (got_tmin & 0x8000_0000) == 0,
                                 "{label}/{name}: valid ray got out-of-range clamped tmin {got_tmin:#x}"
                             );

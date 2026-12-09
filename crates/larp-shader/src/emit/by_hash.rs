@@ -1058,7 +1058,8 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
-                    && site_digest(h1) == site_digest(h2);
+                    && site_digest(h1) == site_digest(h2)
+                    && opt_passes_of(h1) == opt_passes_of(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
         }

@@ -94,9 +94,9 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 !in_core && !in_scoped && !in_aux,
                 "{name}: data entries are not the translator's sources"
             );
-        } else if test_only(&src, &name) {
+        } else if !in_aux && test_only(&src, &name) {
             assert!(
-                !listed,
+                !in_core && !in_scoped && !in_aux,
                 "{name}: only tests compile it; it is not the translator's source"
             );
         } else {

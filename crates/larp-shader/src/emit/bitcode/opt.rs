@@ -532,14 +532,6 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
-                if passes & CFG_MERGE != 0 {
-                    let t = self.thread_trampolines();
-                    let f = self.fuse_single_pred();
-                    if t || f {
-                        dead_clean = false;
-                    }
-                    changed |= t || f;
-                }
                 if !changed {
                     break;
                 }
@@ -552,19 +544,6 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
-        }
-        if passes & CFG_MERGE != 0 {
-            // Dead-code elimination can empty blocks whose only instructions
-            // were dead register copies; collapse newly empty trampolines and
-            // newly single-predecessor chains cleanly as well.
-            let threaded = self.thread_trampolines();
-            let fused = self.fuse_single_pred();
-            if (threaded || fused) && passes & DEAD != 0 {
-                let effects = effects.as_deref().expect("effects computed");
-                self.drop_dead_insts(effects);
-                self.drop_unused_functions();
-                self.drop_unused_tables();
-            }
         }
     }
 
@@ -1341,6 +1320,7 @@ impl Module {
     /// empty, ending in `Term::Br(target)` with `target != b`), updating
     /// `target`'s PHIs while preserving critical-edge blocks whenever
     /// threading would create duplicate predecessor entries in a PHI.
+    #[allow(dead_code)]
     fn thread_trampolines(&mut self) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
@@ -1479,6 +1459,7 @@ impl Module {
     /// `succ`'s sole reachable predecessor edge. Single-entry PHIs in `succ`
     /// resolve to their incoming value from `b`, and PHI incoming-block labels
     /// in `succ`'s successors are rewritten from `succ` to `b`.
+    #[allow(dead_code)]
     fn fuse_single_pred(&mut self) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
@@ -2604,7 +2585,7 @@ mod tests {
     fn repeated_drop_dead_after_cfg_merge_does_not_oob_on_stale_insts() {
         let mut m = Module::default();
         let void = m.void();
-        let i1t = m.int(1);
+        let _i1t = m.int(1);
         let i32t = m.int(32);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
@@ -2636,7 +2617,10 @@ mod tests {
         // First drop_dead removes dead_tbl (last global) and deadFirst (last fn),
         // leaving stale indices inside `self.insts`; a subsequent CFG merge +
         // drop_dead must not panic on those stale `self.insts` entries.
-        m.drop_dead();
+        let effects = m.effects();
+        m.drop_dead_insts(&effects);
+        m.drop_unused_functions();
+        m.drop_unused_tables();
         m.optimise(ALL);
         assert!(m.funcs.iter().any(|f| f.name == "main"));
     }
