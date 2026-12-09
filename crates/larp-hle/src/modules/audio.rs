@@ -995,6 +995,12 @@ impl Xma {
         wake_decoder_slot(index);
     }
 
+    /// Fill all contexts on one caller (used by unit tests).
+    #[cfg(test)]
+    fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_partition(busy, 0, 1);
+    }
+
     /// Fill this worker's enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Each context belongs to one worker (`index % workers`).
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) {
