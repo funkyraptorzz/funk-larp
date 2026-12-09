@@ -30,6 +30,8 @@ FUNK stands on the shoulders of an extraordinary open-source community. Every up
 - **Darner** ([TrustNo1/Darner](https://github.com/TrustNo1/Darner), PR #483 by `theforgotten669`, GPL-3.0) — zero-shader-recompile screen-effect strips (`LARP_NO_VIGNETTE`, `LARP_NO_SCREEN_GRADIENT`, `LARP_NO_SCREEN_OVERLAY`, `LARP_NO_DOF`) and `vi_patch` toggles.
 - **Kelvaroq** — host physical RAM floor (`LARP_HOST_RAM_FLOOR_MB`).
 - **JannikCrack** ([JannikCrack/funk-larp](https://github.com/JannikCrack/funk-larp)) — effective environment-override display in the F10 start settings menu (`crates/larp-hle/src/settings/extra.rs`).
+- **VODKA** ([skuza-oss/vodka](https://github.com/skuza-oss/vodka)) — hot-map sharding & `DispatchMesh` `ID3D12GraphicsCommandList7` caching (`354bac44`), `sendprep`/`placeline`/`cullfirst` (`64253c86`), AVX2 `bcpack` texture decompression, and 2-worker XMA decoding (`#2458`).
+- **OceanDrive** ([SpaYco/OceanDrive](https://oceanport.site/SpaYco/OceanDrive)) — command-list `ByteViews` caching (`3d29e580`), descriptor table layout caching & single-read 32B view record decoding (`7e86e41d`), and `1.0x` native default upscaler scale (`d5213994`).
 - **aptenstudio** (`3782be1c2`), **hederbrian**, **smacket**, **eyyun**, **vanya890**, **ExzoTikStyle**, **P2xe1**, **Pavan Rikhi**, **sov87** — upstream fixes included in the `v1.2.3` base.
 
 ## FUNK Custom Engineering

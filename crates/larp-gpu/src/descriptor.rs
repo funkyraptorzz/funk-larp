@@ -1426,9 +1426,18 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// The view record words `(i, generation)` at `handle`, if `handle` holds one.
+pub(crate) fn view_key(handle: u64) -> Option<(u32, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    (tag == VIEW_TAG).then_some((i, generation))
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1480,6 +1489,17 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The view carried inside a 32-byte slot already read (`[u64; 4]`), if valid.
+pub(crate) fn view_from(raw: [u64; 4]) -> Option<View> {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    view_at(i, generation)
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -1510,6 +1530,22 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // bytes.)
     let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// [`staged_record`] decoded from a 32-byte slot already read (`[u64; 4]`).
+pub(crate) fn staged_record_from(raw: [u64; 4]) -> Option<Record> {
+    let tag = raw[0] as u32;
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if tag != VIEW_TAG || generation >> KIND_SHIFT == CONSTANT {
+        return None;
+    }
+    let a = (raw[1] >> 32) as u32;
+    let b = raw[2] as u32;
+    let c = (raw[2] >> 32) as u32;
+    let d = raw[3] as u32;
+    let e = (raw[3] >> 32) as u32;
+    Some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
 /// A description of `N` words, if the title passes one.

@@ -26,7 +26,8 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -55,10 +56,20 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 
+struct CachedLayout {
+    header: u64,
+    count: u32,
+    entries: Box<[u32]>,
+}
+
+const LAYOUT_CACHE_LIMIT: usize = 2048;
+
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Thread-local cache of parsed descriptor table layouts (`(layout, persistent)`).
+    static LAYOUT_CACHE: RefCell<HashMap<(u64, bool), CachedLayout>> = RefCell::new(HashMap::new());
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -123,20 +134,32 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    // SAFETY: a layout the title's fill or table object names, title data that
+    // lives as long as the program or object; +8 holds count (u16) through +15 (u8 CBV count).
+    let header = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let hit = LAYOUT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache.get(&(layout, persistent))?;
+        if entry.header == header {
+            out.extend_from_slice(&entry.entries);
+            Some(entry.count)
+        } else {
+            None
+        }
+    });
+    if let Some(count) = hit {
+        return Some(count);
+    }
+    let byte = |off: usize| -> u32 { (header >> (off * 8)) as u32 & 0xFF };
+    let count = (header & 0xFFFF) as u32;
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
-        [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
+        [(SRV, byte(2) + byte(3)), (UAV, byte(4) + byte(5)), (CBV, byte(7))]
     } else {
-        [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
+        [(SRV, byte(3)), (UAV, byte(5)), (CBV, byte(7))]
     };
     let mut at = layout + 24;
+    let start_len = out.len();
     out.reserve(runs.iter().map(|r| r.1 as usize).sum());
     for (class, n) in runs {
         for _ in 0..n {
@@ -159,6 +182,14 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let parsed: Box<[u32]> = out[start_len..].into();
+    LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= LAYOUT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert((layout, persistent), CachedLayout { header, count, entries: parsed });
+    });
     Some(count)
 }
 
