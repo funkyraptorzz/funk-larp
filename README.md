@@ -1,7 +1,7 @@
 # funk-larp — Smoothness & Hybrid-CPU Fork of `larp`
 
 > [!WARNING]
-> **Ray-traced local shadows on Medium, High and Ultra are broken in v1.4.2.** On NVIDIA cards they draw small stair-step blocks along shadow edges, mostly on characters (neck, hoodie, face). We are working on a fix. Until then keep **Ray-traced local shadows** (`rt_local_shadows` in F10 > Shadows or `settings.ini`) on **Low**.
+> **Ray-traced local shadows on Medium, High or Ultra are still broken indoors:** lamp shadows inside buildings show small blocky stair steps. Outdoor and sun shadows are fine. Set **Ray-traced local shadows** to **Low** (F10 > Shadows) for now.
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dvuUxj8F7)
