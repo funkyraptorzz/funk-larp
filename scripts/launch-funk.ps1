@@ -87,6 +87,8 @@ $opt = @{
     interp_high_half    = 'off'
     trainer             = 'off'
     upscaler_mode       = 'default'
+    hdr                 = 'off'
+    hdr_paper_white     = 'default'
     data_dir            = 'default'
     cache_dir           = 'default'
 }
@@ -162,6 +164,8 @@ if ($opt['upscaler_mode'] -and $opt['upscaler_mode'] -ne 'default') {
     if ($allowed -notcontains $opt['upscaler_mode']) { throw "${ini}: upscaler_mode must be default or one of: $($allowed -join ', ')" }
     $env:LARP_UPSCALER_SCALE = $opt['upscaler_mode']
 }
+if ($opt['hdr'] -eq 'on') { $env:LARP_HDR = '1' }
+if ($opt['hdr_paper_white'] -and $opt['hdr_paper_white'] -ne 'default') { $env:LARP_HDR_PAPER_WHITE = $opt['hdr_paper_white'] }
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($Profile) { $env:LARP_CARD_TIMES = '1' }
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }
