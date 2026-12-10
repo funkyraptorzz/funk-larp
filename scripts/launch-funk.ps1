@@ -89,6 +89,7 @@ $opt = @{
     upscaler_mode       = 'default'
     hdr                 = 'off'
     hdr_paper_white     = 'default'
+    alias_share         = 'default'
     data_dir            = 'default'
     cache_dir           = 'default'
 }
@@ -166,6 +167,7 @@ if ($opt['upscaler_mode'] -and $opt['upscaler_mode'] -ne 'default') {
 }
 if ($opt['hdr'] -eq 'on') { $env:LARP_HDR = '1' }
 if ($opt['hdr_paper_white'] -and $opt['hdr_paper_white'] -ne 'default') { $env:LARP_HDR_PAPER_WHITE = $opt['hdr_paper_white'] }
+if ($opt['alias_share'] -eq 'off') { $env:LARP_ALIAS_SHARE = '0' } elseif ($opt['alias_share'] -eq 'on') { $env:LARP_ALIAS_SHARE = '1' } elseif ($opt['alias_share'] -ne 'default') { throw "${ini}: alias_share must be default, on or off" }
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($Profile) { $env:LARP_CARD_TIMES = '1' }
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }

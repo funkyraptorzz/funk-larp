@@ -70,6 +70,7 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
    - **HDR:** turn on HDR in Windows, then set `hdr = on` in `options.ini` (`hdr_paper_white` sets the HUD brightness, 80 to 500 nits).
    - **Screen tearing without Frame Gen:** set `vsync = on` in `options.ini` (`off` by default for lowest latency with G-SYNC / Frame Gen).
    - **8–12 GB GPUs hitting `0x887A0005`:** use **`play-series-s.cmd`** and set `stream_budget = 2500` in `options.ini`.
+   - **Purple / coloured outlines on object edges (8 GB cards):** set `alias_share = off` in `options.ini`; it uses about 0.5–1 GB more VRAM, so lower `stream_budget` a little if you then crash.
    - **Intel i9 (12900K/13900K/14900K) & AMD Ryzen users:** you can use the same `play-1440p.cmd` / `play-1080p.cmd` — `cores = fast` auto-detects your CPU! Dedicated **`play-i9-ryzen.cmd`** and **`play-hybrid-ultra.cmd`** launchers are also included if you want to override placement explicitly.
 
 ---
