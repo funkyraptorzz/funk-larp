@@ -90,7 +90,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("quality"),
+            Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::ColorPreset => Some("off"),
