@@ -11,7 +11,8 @@
 //! resources used in one run, 1,645 for all 644.
 //!
 //! Here the pool's resources are placed in one heap, and two of them
-//! overlap in it only if the title has them share a physical page. That
+//! overlap in it only if the title has them share a physical page, and by
+//! no more than the bytes they share there (`allowances`). That
 //! restriction is what makes the title's own records enough: the title
 //! takes a resource into use by a barrier from the undefined layout, with
 //! the discard flag or a clear behind it for a texture, and at that barrier
@@ -35,8 +36,8 @@
 //! for in it ([`texture`], [`buffer`]): each member's size and alignment
 //! from the device, the physical pages under it from `larp_hle`
 //! (`crate::regions::pool_pages`), the members packed largest first at the
-//! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! lowest offset where they overlap everything placed by no more than the
+//! bytes they share with it on the console, and a heap of what that comes to. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
@@ -285,6 +286,39 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// How far the host copies of two members may overlap, in bytes (`[i][j]`):
+/// the bytes the two have in common on the console (where their byte
+/// ranges of one physical page meet, summed over the pages; `by_page` lists
+/// each page's members as `(member, from, to)` in the page), scaled to each
+/// one's host copy (`sizes`: host bytes, title bytes), the smaller of the
+/// two. Where the console leaves part of a member's memory to it, what it
+/// held there is still there at its next use and the title may read it,
+/// whatever its barriers say: overlapping them anywhere they share a page,
+/// as before, gave coloured outlines along edges on cards that share the
+/// pool (larpcity/larp#1816; the limit is hasmangreg's, from that issue).
+/// Two with no bytes in common may not overlap at all.
+fn allowances<'a>(by_page: impl Iterator<Item = &'a Vec<(usize, usize, usize)>>, sizes: &[(u64, u64)]) -> Vec<Vec<u64>> {
+    let n = sizes.len();
+    let mut common = vec![vec![0u64; n]; n];
+    for there in by_page {
+        for &(i, from_i, to_i) in there {
+            for &(j, from_j, to_j) in there {
+                if i != j && from_i < to_j && from_j < to_i {
+                    common[i][j] += (to_i.min(to_j) - from_i.max(from_j)) as u64;
+                }
+            }
+        }
+    }
+    let scaled = |bytes: u64, k: usize| (u128::from(bytes) * u128::from(sizes[k].0) / u128::from(sizes[k].1.max(1))) as u64;
+    (0..n).map(|i| (0..n).map(|j| scaled(common[i][j], i).min(scaled(common[i][j], j))).collect()).collect()
+}
+
+/// Whether one placed at `[at, end)` may lie with one at `[from, to)` that
+/// it may overlap by `allow` bytes ([`allowances`]).
+fn may_overlap(from: u64, to: u64, at: u64, end: u64, allow: u64) -> bool {
+    to.min(end).saturating_sub(from.max(at)) <= allow
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -293,7 +327,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // (The pages come in address order.)
     let under = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).copied()
     };
     struct One {
         address: usize,
@@ -301,6 +335,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// Its bytes of title memory.
+        title: u64,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -314,12 +350,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    // Each physical page: the members with memory in it, with the bytes of
+    // the page each has (from, to).
+    let mut by_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
+        for (at, page) in under(address, m.end) {
+            let from = address.max(at) - at;
+            let to = m.end.min(at + PAGE) - at;
+            by_page.entry(page).or_default().push((ones.len(), from, to));
             any = true;
         }
         if !any {
@@ -331,7 +371,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                by_page.values_mut().for_each(|v| v.retain(|&(i, ..)| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
@@ -342,19 +382,20 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            title: (m.end - address) as u64,
+        });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
+    let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.title)).collect();
+    let allow = allowances(by_page.values(), &sizes);
     // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
+    // placed) where it overlaps everything placed by no more than the two
+    // may ([`allowances`]).
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -367,7 +408,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| there.iter().all(|&(from, to, j)| may_overlap(from, to, at, at + one.size, allow[i][j])))
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
@@ -487,4 +528,48 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allowances, may_overlap};
+
+    /// Two members side by side in one page share no bytes: no overlap.
+    /// Two that meet over half of one's bytes may overlap by that half,
+    /// scaled to each host copy, the smaller of the two.
+    #[test]
+    fn overlap_is_limited_to_the_bytes_in_common() {
+        let page = vec![(0, 0, 0x8000), (1, 0x8000, 0x10000), (2, 0x4000, 0x10000)];
+        // Host copies: twice the title bytes for 0, the same for 1 and 2.
+        let sizes = [(0x10000, 0x8000), (0x8000, 0x8000), (0xc000, 0xc000)];
+        let allow = allowances([&page].into_iter(), &sizes);
+        assert_eq!(allow[0][1], 0, "side by side");
+        assert_eq!(allow[1][0], 0);
+        // 0 and 2 meet over 0x4000..0x8000: 0x4000 bytes, 0x8000 of 0's copy, 0x4000 of 2's.
+        assert_eq!(allow[0][2], 0x4000);
+        assert_eq!(allow[2][0], 0x4000);
+        // 1 lies wholly in 2: 0x8000 bytes.
+        assert_eq!(allow[1][2], 0x8000);
+        assert_eq!(allow[0][0], 0);
+    }
+
+    /// Bytes in common add up over the pages two members share.
+    #[test]
+    fn common_bytes_add_up_over_pages() {
+        let a = vec![(0, 0, 0x10000), (1, 0x8000, 0x10000)];
+        let b = vec![(0, 0, 0x10000), (1, 0, 0x10000)];
+        let sizes = [(0x20000, 0x20000), (0x18000, 0x18000)];
+        let allow = allowances([&a, &b].into_iter(), &sizes);
+        assert_eq!(allow[0][1], 0x18000);
+    }
+
+    #[test]
+    fn overlap_test() {
+        // Apart, touching, within the limit, past it.
+        assert!(may_overlap(0, 0x1000, 0x2000, 0x3000, 0));
+        assert!(may_overlap(0, 0x1000, 0x1000, 0x2000, 0));
+        assert!(may_overlap(0, 0x2000, 0x1000, 0x3000, 0x1000));
+        assert!(!may_overlap(0, 0x2000, 0x1000, 0x3000, 0xfff));
+        assert!(!may_overlap(0, 0x4000, 0x1000, 0x2000, 0));
+    }
 }
