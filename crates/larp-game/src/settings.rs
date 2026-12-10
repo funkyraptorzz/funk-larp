@@ -67,6 +67,12 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The layer's cap on pictures shown a second (`larp_gpu::framecap`):
+    /// 0 off, 1 auto (just under the monitor's refresh), else the number.
+    FrameCap,
+    /// The layer's frame pacing (`larp_gpu::framecap`): 0 the cap alone,
+    /// 1 smooth.
+    FramePacing,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -101,6 +107,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FrameCap => Some("off"),
+            Target::FramePacing => Some("cap"),
         }
     }
 
@@ -126,6 +134,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FrameCap
+            | Target::FramePacing
             | Target::Language => false,
         }
     }
@@ -586,6 +596,37 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "frame_cap",
+        page: Page::Picture,
+        label: "Pictures-shown cap",
+        about: "The layer's cap on the pictures the screen shows a second, frame generation's included: off; auto, just under the monitor's refresh (144 Hz: 138) so variable refresh (G-SYNC, FreeSync) stays in its range; or a number. LARP_FRAME_CAP also takes any number from 30 to 360 (larp-dilih, after larp-frontier).",
+        target: Target::FrameCap,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("138", 138.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("225", 225.0),
+            c("240", 240.0),
+        ],
+        when: When::Start("read once, at the first present"),
+        env: Some("LARP_FRAME_CAP"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Frame pacing",
+        about: "cap: the game runs as fast as it can under the caps. smooth: its frames are held to the time they have lately taken, so they come at one even rate (and frame generation's pictures with them), at some cost in average frame rate where they are uneven (larp-dilih, after larp-frontier).",
+        target: Target::FramePacing,
+        choices: &[c("cap", 0.0), c("smooth", 1.0)],
+        when: When::Start("read once, at the first present"),
+        env: Some("LARP_FRAME_PACING"),
     },
     Setting {
         key: "scaling_mode",

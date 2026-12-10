@@ -118,7 +118,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        values: &[("auto", "menu.choice.auto"), ("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
         first: Some("LARP_FG_BACKEND"),
     },
     Start {

@@ -962,7 +962,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("fg_backend", "LARP_FG_BACKEND", |v| match v {
+            "streamline" => Some("streamline"),
+            "ngx" => Some("ngx"),
+            _ => None,
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
@@ -1022,8 +1026,85 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
+    streamline_auto(&settings);
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+}
+
+/// Frame generator `auto` (the default of the menu's `fg_backend`, or
+/// `LARP_FG_BACKEND` unset or `auto`): on an RTX 40/50 card, with DLSS frame
+/// generation on at the start and Streamline's files found, DLSS frame
+/// generation goes through Streamline (`larp_hle::slfg::prefer`), whose swap
+/// chain shows and paces the generated frames. larp-dilih makes the same
+/// choice for its Skodar generator (the same Streamline path) on RTX 40/50,
+/// where larp's own NGX path tore edges (funk-larp issue #7).
+/// `LARP_STREAMLINE_AUTO=0` keeps larp's own. Decided once, here: frame
+/// generation turned on later in the session stays on larp's own path until
+/// the next start.
+fn streamline_auto(settings: &Path) {
+    let backend = std::env::var("LARP_FG_BACKEND").unwrap_or_default();
+    let backend = backend.trim();
+    if !(backend.is_empty() || backend.eq_ignore_ascii_case("auto")) {
+        return;
+    }
+    if std::env::var("LARP_STREAMLINE_AUTO").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        return;
+    }
+    // The title's settings file, as `larp_hle::settings` reads it at the start; the variables win.
+    let setting = |var: &str, key: &str| {
+        std::env::var(var).ok().or_else(|| larp_hle::settings::layer_value(settings, key))
+    };
+    let generation = setting("LARP_FRAME_GENERATION", "frame_generation");
+    let generator = setting("LARP_FRAME_GENERATOR", "frame_generator");
+    let decision = streamline_auto_wanted(generation.as_deref(), generator.as_deref());
+    if !decision {
+        return;
+    }
+    let arch = larp_hle::mfg::arch();
+    if !matches!(arch, larp_hle::mfg::Arch::Ada | larp_hle::mfg::Arch::Blackwell) {
+        tracing::info!(?arch, "frame generation: auto keeps larp's own path (Streamline is chosen on RTX 40/50 only)");
+        return;
+    }
+    match larp_hle::slfg::find_runtime() {
+        Ok(dir) => {
+            larp_hle::slfg::prefer();
+            tracing::info!(
+                streamline = %dir.display(),
+                "frame generation: Streamline backend picked (auto, RTX 40/50; LARP_STREAMLINE_AUTO=0 keeps larp's own)"
+            );
+            println!("settings       auto: DLSS frame generation through Streamline ({})", dir.display());
+        }
+        Err(missing) => tracing::info!(
+            file = missing.file,
+            "frame generation: auto keeps larp's own path (Streamline's files were not found)"
+        ),
+    }
+}
+
+/// Whether DLSS frame generation is on at the start: `generation` (the
+/// setting's text or the variable's number) not off, and `generator` DLSS
+/// (or left at its default, DLSS where the card has it).
+fn streamline_auto_wanted(generation: Option<&str>, generator: Option<&str>) -> bool {
+    let on = generation.map(str::trim).is_some_and(|g| !g.is_empty() && !g.eq_ignore_ascii_case("off") && g != "0");
+    let dlss = generator.map(str::trim).is_none_or(|g| g.is_empty() || g.eq_ignore_ascii_case("dlss") || g == "1");
+    on && dlss
+}
+
+#[cfg(test)]
+mod streamline_auto_tests {
+    use super::streamline_auto_wanted;
+
+    #[test]
+    fn only_dlss_frame_generation_that_is_on() {
+        assert!(streamline_auto_wanted(Some("2x"), None));
+        assert!(streamline_auto_wanted(Some("4x"), Some("dlss")));
+        assert!(streamline_auto_wanted(Some("3"), Some("1")));
+        assert!(!streamline_auto_wanted(None, None));
+        assert!(!streamline_auto_wanted(Some("off"), None));
+        assert!(!streamline_auto_wanted(Some("0"), Some("dlss")));
+        assert!(!streamline_auto_wanted(Some("2x"), Some("fsr")));
+        assert!(!streamline_auto_wanted(Some("2x"), Some("mvfg")));
+    }
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,

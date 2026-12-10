@@ -91,7 +91,8 @@ pub fn backend_streamline() -> bool {
 /// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
 /// [`larp_core::switch::word`] reads it.
 fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
-    let backends = ["ngx", "streamline", "sl"];
+    // `auto`: `larp run` decides (`streamline_auto`, which calls [`prefer`]).
+    let backends = ["auto", "ngx", "streamline", "sl"];
     let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
     matches!(backend, Some("streamline" | "sl"))
 }
