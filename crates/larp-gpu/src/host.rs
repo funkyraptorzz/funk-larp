@@ -3677,13 +3677,25 @@ pub(crate) struct Recorder {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     list7: ID3D12GraphicsCommandList7,
-    /// A copy's `CopyAfter` wait, not yet recorded.
-    copy_after: std::sync::atomic::AtomicBool,
+    /// A copy's `CopyAfter` wait, not yet recorded: [`HELD_NONE`], or
+    /// which copies it is behind ([`HELD_COPY`], [`HELD_CONSTANTS`]).
+    copy_after: std::sync::atomic::AtomicU8,
 }
+
+/// Nothing held on a [`Recorder`].
+pub(crate) const HELD_NONE: u8 = 0;
+/// A held `CopyAfter` behind a copy that may have written a host copy
+/// (`crate::list` `copy_owned`, a read back): a copy after it waits on it.
+pub(crate) const HELD_COPY: u8 = 1;
+/// A held `CopyAfter` behind copies into a list's constants buffer alone
+/// ([`HostList::card_constants_at`]): they write only fresh ranges of
+/// that buffer, which no copy reads, so another such copy needs no wait
+/// on them (`crate::barriers::Wait::ConstantsBefore`).
+pub(crate) const HELD_CONSTANTS: u8 = 2;
 
 impl Recorder {
     pub(crate) fn new(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Self {
-        Self { list, list7, copy_after: std::sync::atomic::AtomicBool::new(false) }
+        Self { list, list7, copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE) }
     }
 
     /// The list as `ID3D12GraphicsCommandList7`, a held copy wait recorded
@@ -3699,14 +3711,21 @@ impl Recorder {
         &self.list7
     }
 
-    /// Holds a copy's `CopyAfter` wait back ([`Recorder`]).
-    pub(crate) fn hold_copy_after(&self) {
-        self.copy_after.store(true, Ordering::Relaxed);
+    /// Holds a copy's `CopyAfter` wait back ([`Recorder`]), behind copies
+    /// of kind `held` ([`HELD_COPY`], [`HELD_CONSTANTS`]).
+    pub(crate) fn hold_copy_after(&self, held: u8) {
+        self.copy_after.store(held, Ordering::Relaxed);
+    }
+
+    /// The kind of `CopyAfter` wait held ([`HELD_NONE`] for none), no
+    /// longer held.
+    pub(crate) fn take_held(&self) -> u8 {
+        self.copy_after.swap(HELD_NONE, Ordering::Relaxed)
     }
 
     /// Whether a copy's `CopyAfter` wait was held, no longer held.
     pub(crate) fn take_copy_after(&self) -> bool {
-        self.copy_after.swap(false, Ordering::Relaxed)
+        self.take_held() != HELD_NONE
     }
 
     /// Records a held `CopyAfter` wait, if one is.
@@ -3815,9 +3834,8 @@ pub(crate) struct HostList {
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
-    /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// the buffer, in the common state, and the bytes used.
+    card_constants: Mutex<Option<(ID3D12Resource, u64)>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -12685,9 +12703,8 @@ impl HostList {
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+            // Every submission of the list has run: the buffer is free.
+            c.1 = 0;
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
@@ -13321,41 +13338,39 @@ impl HostList {
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
             name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
+            *c = Some((buffer, 0));
         }
-        let (buffer, used, readable) = c.as_mut()?;
+        let (buffer, used) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
         if *used + room > SIZE {
             return None;
         }
         let at = *used;
         *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // The buffer stays in the common state, as the host copies do, and
+        // the copy is ordered by the copies' global barriers
+        // (`crate::barriers::Wait::ConstantsBefore`, `ConstantsAfter`):
+        // before it, every earlier access (what shaders and copies of this
+        // list wrote to the host copy it reads); after it, everything (the
+        // shaders' constant and raw reads of the range). Each copy writes a
+        // range of its own (`used` only grows until the list is reset), so
+        // copies of constants one after another need no barrier between
+        // them, and the one after the last is held until something else is
+        // recorded (`Recorder`): one barrier ahead of the run and one behind
+        // it, where three legacy barrier calls a copy were recorded before.
+        crate::barriers::wait(self, crate::barriers::Wait::ConstantsBefore);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
-            Some((buffer.clone(), at))
         }
+        crate::barriers::wait(self, crate::barriers::Wait::ConstantsAfter);
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::ptr::from_ref(shadow) as usize,
+            address as usize,
+            (address + len) as usize,
+        ));
+        Some((buffer.clone(), at))
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to

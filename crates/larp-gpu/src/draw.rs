@@ -1537,8 +1537,8 @@ fn table_constants(
     // view's room they are read where they are, as the console reads them
     // and as a root view is (`root_view`): the title's barriers order the
     // read behind the write. Elsewhere the bytes are copied on the card
-    // into the list's constants buffer, a copy between two transitions
-    // behind a wait for every earlier store; or, inside a piece no program
+    // into the list's constants buffer, between the copies' waits
+    // (`HostList::card_constants_at`); or, inside a piece no program
     // writes, read on the CPU from its system copy.
     let on_card = |shadow: &std::sync::Arc<crate::shadow::Shadow>, which: usize| {
         shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));

@@ -975,6 +975,13 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before a copy of constants into a list's constants buffer
+    /// (`crate::host::HostList::card_constants_at`): [`Wait::CopyBefore`]'s
+    /// barrier, none right behind other such copies alone.
+    ConstantsBefore,
+    /// After a copy of constants into a list's constants buffer:
+    /// [`Wait::CopyAfter`]'s barrier, held as it is.
+    ConstantsAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1000,9 +1007,13 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::CopyBefore | Wait::ConstantsBefore => {
+                Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+            }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::CopyAfter | Wait::ConstantsAfter => {
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1015,6 +1026,8 @@ impl Wait {
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::ConstantsBefore => "before a copy of constants on the card",
+            Wait::ConstantsAfter => "after a copy of constants on the card",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1023,9 +1036,9 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore | Wait::ConstantsBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::CopyAfter | Wait::ConstantsAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -1042,6 +1055,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         let line = || match global {
             Some(g) if g == wait.global() => format!("wait (ours, {}): global {}", wait.name(), g.text()),
             Some(g) => format!("wait (ours, {}, behind a copy): global {}", wait.name(), g.text()),
+            None if wait == Wait::ConstantsBefore => {
+                format!("wait (ours, {}): none, behind copies of constants alone", wait.name())
+            }
             None => format!("wait (ours, {}): held for what follows", wait.name()),
         };
         if wait == Wait::Dump {
@@ -1070,18 +1086,37 @@ pub(crate) const COPY_TO_COPY: Global = Global {
 };
 
 /// The global barrier to record now for `wait` on `list`, if any:
-/// - [`Wait::CopyAfter`] is held back on the list (none now): what is
-///   recorded next records it first ([`crate::host::Recorder`]),
+/// - [`Wait::CopyAfter`] and [`Wait::ConstantsAfter`] are held back on the
+///   list (none now): what is recorded next records it first
+///   ([`crate::host::Recorder`]),
 /// - [`Wait::CopyBefore`] behind a held one (only copies' waits were
 ///   recorded since the copy) is [`COPY_TO_COPY`] in place of the two,
+/// - [`Wait::ConstantsBefore`] behind one held after copies of constants
+///   alone is nothing: those copies read host copies and wrote only fresh
+///   ranges of the list's constants buffer, which no copy reads, so the
+///   next copy of constants (reading a host copy, writing another fresh
+///   range) has no hazard with them, and the wait after it, held again,
+///   orders all of them before what follows. Behind one held after any
+///   other copy it is [`COPY_TO_COPY`], as for [`Wait::CopyBefore`]: that
+///   copy may have written the host copy this one reads.
 /// - any other records a held one first, then its own.
 fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
+    use crate::host::{HELD_CONSTANTS, HELD_COPY, HELD_NONE};
     match wait {
         Wait::CopyAfter => {
-            list.hold_copy_after();
+            list.hold_copy_after(HELD_COPY);
+            None
+        }
+        Wait::ConstantsAfter => {
+            list.hold_copy_after(HELD_CONSTANTS);
             None
         }
         Wait::CopyBefore if list.take_copy_after() => Some(COPY_TO_COPY),
+        Wait::ConstantsBefore => match list.take_held() {
+            HELD_NONE => Some(wait.global()),
+            HELD_CONSTANTS => None,
+            _ => Some(COPY_TO_COPY),
+        },
         _ => {
             list.flush();
             Some(wait.global())
@@ -2064,6 +2099,130 @@ mod tests {
             // title's barriers, the exposure wait, full waits).
             let (list, log) = mock_host_list();
             copies(&list, 1);
+            record(list.list.list7(), &[FULL], &[]);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), op(FULL)]
+            );
+        }
+
+        /// `n` copies of constants into the list's constants buffer, each
+        /// between its own waits as `HostList::card_constants_at` records
+        /// them.
+        fn constants(list: &HostList, n: usize) {
+            for _ in 0..n {
+                wait(list, Wait::ConstantsBefore);
+                wait(list, Wait::ConstantsAfter);
+            }
+        }
+
+        #[test]
+        fn constants_waits_are_the_copies_full_waits() {
+            // Before: every earlier access (shader and copy writes of the
+            // host copy read; any read of the buffer range written).
+            assert_eq!(Wait::ConstantsBefore.global(), Wait::CopyBefore.global());
+            assert_eq!(Wait::ConstantsBefore.global().sync[0], SYNC_ALL);
+            assert_eq!(Wait::ConstantsBefore.global().access[0], ACCESS_COMMON);
+            // After: everything (the shaders' constant and raw reads).
+            assert_eq!(Wait::ConstantsAfter.global(), Wait::CopyAfter.global());
+            assert_eq!(Wait::ConstantsAfter.global().sync[1], SYNC_ALL);
+            assert_eq!(Wait::ConstantsAfter.global().access[1], ACCESS_COMMON);
+        }
+
+        #[test]
+        fn one_copy_of_constants_waits_before_and_after() {
+            let (list, log) = mock_host_list();
+            constants(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn copies_of_constants_in_a_row_wait_once_ahead_and_once_behind() {
+            for n in 2..=8 {
+                let (list, log) = mock_host_list();
+                constants(&list, n);
+                list.close();
+                log.assert_no_failures();
+                // (three legacy barrier calls a copy before)
+                assert_eq!(
+                    *log.ops.lock().unwrap(),
+                    vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close],
+                    "{n} copies of constants"
+                );
+            }
+        }
+
+        #[test]
+        fn copies_of_constants_wait_on_other_copies_and_others_on_them() {
+            // A title copy may write the host copy the constants are read
+            // from: read after write.
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            constants(&list, 2);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(COPY_TO_COPY),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::Close
+                ]
+            );
+
+            // A title copy may write the host copy the constants were read
+            // from: write after read.
+            let (list, log) = mock_host_list();
+            constants(&list, 2);
+            copies(&list, 1);
+            constants(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(COPY_TO_COPY),
+                    op(COPY_TO_COPY),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::Close
+                ]
+            );
+        }
+
+        #[test]
+        fn anything_but_a_copy_records_the_wait_after_constants_first() {
+            // A draw (any command through the list) between two copies of
+            // constants reads the first's range and may write the host
+            // copy the second reads: both full waits stand.
+            let (list, log) = mock_host_list();
+            constants(&list, 1);
+            list.pix_set_marker("draw");
+            constants(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::SetMarker("draw".to_owned()),
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::Close
+                ]
+            );
+
+            // A title barrier call.
+            let (list, log) = mock_host_list();
+            constants(&list, 1);
             record(list.list.list7(), &[FULL], &[]);
             log.assert_no_failures();
             assert_eq!(
