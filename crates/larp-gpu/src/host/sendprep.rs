@@ -153,6 +153,48 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
+/// A deferred step's preparation weight: one, and for a copy or a fill its
+/// bytes in 64 KiB units. A host list adds one of its own ([`summary`]).
+fn step_weight(step: &super::Step) -> u64 {
+    use super::Step;
+    1 + match *step {
+        Step::Copy(_, _, len, _) | Step::Fill(_, _, len, _) => (len >> 16) as u64,
+        _ => 0,
+    }
+}
+
+/// Adds `weights` up, stopping once the sum reaches `most`: what is past it
+/// decides nothing.
+fn weight_up_to(weights: impl IntoIterator<Item = u64>, most: u64) -> u64 {
+    let mut total = 0u64;
+    for w in weights {
+        total = total.saturating_add(w);
+        if total >= most {
+            break;
+        }
+    }
+    total
+}
+
+/// The weight of `lists` as [`summary`] counts it (one per host list, and
+/// [`step_weight`] per step), counted up to [`MIN_WEIGHT`]: a call under it
+/// is never split ([`cut_bounds`]), so it is found small without the plan's
+/// summaries (a vector of ranges per step), its clone of the flights'
+/// writes (`super::line`) or the `submitted` lock (vodka-larp 9ac7af7c).
+fn quick_weight(lists: &[This]) -> u64 {
+    let mut total = 0u64;
+    for &l in lists {
+        for h in crate::list::host_lists_of(l) {
+            let d = h.deferred();
+            total = weight_up_to(std::iter::once(total + 1).chain(d.copies.iter().map(step_weight)), MIN_WEIGHT);
+            if total >= MIN_WEIGHT {
+                return total;
+            }
+        }
+    }
+    total
+}
+
 /// The summary of `hosts` (one title list's host lists). With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
@@ -165,10 +207,9 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
         let d = h.deferred();
         s.weight += 1;
         for step in &d.copies {
-            s.weight += 1;
+            s.weight += step_weight(step);
             match step {
                 &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_COPY));
                     s.reads.push((0, dst, dst + len, K_COPY));
                     s.title_writes.push((dst, dst + len));
@@ -176,7 +217,6 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
                     s.writes.push((0, dst, dst + len));
                 }
                 &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_FILL));
                 }
                 &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
@@ -391,7 +431,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     }
     line_due();
     add(CALLS, 1);
-    if lists.len() < 2 {
+    if lists.len() < 2 || quick_weight(lists) < MIN_WEIGHT {
         add(SMALL, 1);
         return false;
     }
@@ -661,6 +701,37 @@ mod tests {
         lists[0].weight += 1;
         assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 3]);
         assert_eq!(cut_bounds(&lists, 2), [0, 2, 3]);
+    }
+
+    /// The quick count is the plan's weight: a step is one, a copy or a
+    /// fill one more per whole 64 KiB, anything else nothing more.
+    #[test]
+    fn a_step_weighs_as_the_plan_counts_it() {
+        use crate::host::{Step, StepFrom};
+        assert_eq!(step_weight(&Step::Copy(0, 0, 0xffff, StepFrom::CopyRegion)), 1);
+        assert_eq!(step_weight(&Step::Copy(0, 0, 3 << 16, StepFrom::CopyResource)), 4);
+        assert_eq!(step_weight(&Step::Fill(0, 0, (5 << 16) + 1, StepFrom::FillTable)), 6);
+        assert_eq!(step_weight(&Step::Host(Box::new(|| {}))), 1);
+        assert_eq!(step_weight(&Step::HostRead(0, 1 << 20, Box::new(|| {}))), 1, "a host read's bytes weigh nothing");
+    }
+
+    /// The quick count stops at the bound, and a sum under the bound is
+    /// what `cut_bounds` sums: such a call is one group either way.
+    #[test]
+    fn the_quick_weight_stops_at_the_bound_and_agrees_with_the_plan_below_it() {
+        assert_eq!(weight_up_to([], MIN_WEIGHT), 0);
+        assert_eq!(weight_up_to([MIN_WEIGHT - 1], MIN_WEIGHT), MIN_WEIGHT - 1);
+        assert_eq!(weight_up_to([MIN_WEIGHT - 1, 1, 1_000], MIN_WEIGHT), MIN_WEIGHT, "stops once the bound is reached");
+        assert_eq!(weight_up_to([u64::MAX, 1], MIN_WEIGHT), u64::MAX);
+        let weights = [63, 64, 128];
+        let quick = weight_up_to(weights, MIN_WEIGHT);
+        assert!(quick < MIN_WEIGHT);
+        let sums = weights.map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_bounds(&sums, 3), [0, 3], "under the bound: one group, as the quick count says");
+        let heavier = [64, 64, 128];
+        assert!(weight_up_to(heavier, MIN_WEIGHT) >= MIN_WEIGHT, "at the bound: planned");
+        // The empty call (no host lists): nothing to split.
+        assert_eq!(quick_weight(&[std::ptr::null(), std::ptr::null()]), 0);
     }
 
     #[test]
