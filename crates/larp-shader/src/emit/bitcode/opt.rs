@@ -36,6 +36,11 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`RANGE`]: the unsigned interval each integer lies in, from what it is
+//!   made of; a clamp its operand already lies within, and a comparison the
+//!   intervals decide, give their operand and their constant (the bounds
+//!   `Shader::op` puts on buffer offsets of indices the program has
+//!   already bounded).
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -71,8 +76,15 @@ pub const FIRST: u32 = 32;
 /// large shaders (`> 256` blocks). Controlled by `LARP_OPT_CFG_MERGE` (default
 /// ON, opt-out `=0`) or bit `128` of `LARP_SHADER_OPT`.
 pub const CFG_MERGE: u32 = 128;
+/// What an integer's bits can be: an unsigned interval for each value, from
+/// constants, masks, shifts, sums that cannot wrap, clamps, widenings and
+/// joins. A clamp (`dx.op.binary` UMin / UMax) its operand already lies
+/// within gives the operand, a comparison the intervals decide gives its
+/// constant, and a sum that cannot wrap is not below its terms (the guard
+/// of `lower.rs` `shifted`, where both terms are bounded).
+pub const RANGE: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -499,7 +511,7 @@ impl Module {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -510,6 +522,9 @@ impl Module {
                 } else {
                     false
                 };
+                if passes & RANGE != 0 {
+                    changed |= self.fold_ranges();
+                }
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     let pruned = self.prune();
@@ -2244,6 +2259,261 @@ impl Module {
             }
         }
     }
+
+    /// Per function: whether it is a `dx.op.binary` integer operation (its
+    /// opcode, the first argument, says which: 39 UMax, 40 UMin).
+    fn binary_funcs(&self) -> Vec<bool> {
+        self.funcs
+            .iter()
+            .map(|f| f.name.starts_with("dx.op.binary.") && f.attr == Some(Attr::ReadNone))
+            .collect()
+    }
+
+    /// [`RANGE`]: the interval of the integer `v` (`spans` by instruction,
+    /// `None` where not yet known: every value of its width).
+    fn span_of(&self, spans: &[Option<Span>], v: V) -> Option<Span> {
+        if let Some((_, k)) = self.int_k(v) {
+            return Some((k, k));
+        }
+        let bits = match v {
+            V::Const(c) => self.int_bits(self.consts[c as usize].0)?,
+            V::Inst(i) => {
+                if let Some(s) = spans[i as usize] {
+                    return Some(s);
+                }
+                self.int_bits(self.insts[i as usize].ty)?
+            }
+            V::Global(_) | V::Func(_) => return None,
+        };
+        Some((0, mask(bits)))
+    }
+
+    /// [`RANGE`]: the interval of instruction `i`'s integer result from its
+    /// operands' (every value of its width where they say nothing). A join
+    /// of a value not yet walked (a loop's back edge) is every value.
+    fn span(&self, spans: &[Option<Span>], i: u32, binary: &[bool]) -> Option<Span> {
+        let inst = &self.insts[i as usize];
+        let bits = self.int_bits(inst.ty)?;
+        let all = mask(bits);
+        let full = (0, all);
+        let s = |v: V| self.span_of(spans, v).unwrap_or(full);
+        // Every bit at or below the highest of `x`.
+        let smear = |x: u64| if x == 0 { 0 } else { u64::MAX >> x.leading_zeros() };
+        let width = u64::from(bits);
+        let r = match inst.op {
+            Op::Bin(op, a, b) => {
+                let ((la, ha), (lb, hb)) = (s(a), s(b));
+                match op {
+                    Bin::And => (0, ha.min(hb)),
+                    Bin::Or => (la.max(lb), smear(ha | hb)),
+                    Bin::Xor => (0, smear(ha | hb)),
+                    Bin::Add => match ha.checked_add(hb) {
+                        Some(h) if h <= all => (la + lb, h),
+                        _ => full,
+                    },
+                    Bin::Sub if la >= hb => (la - hb, ha - lb),
+                    Bin::Mul => match ha.checked_mul(hb) {
+                        Some(h) if h <= all => (la * lb, h),
+                        _ => full,
+                    },
+                    Bin::UDiv if lb > 0 => (la / hb, ha / lb),
+                    Bin::URem if lb > 0 => (0, ha.min(hb - 1)),
+                    Bin::LShr if hb < width => (la >> hb, ha >> lb),
+                    // A number with its sign bit clear shifts as an unsigned one.
+                    Bin::AShr if hb < width && ha <= all >> 1 => (la >> hb, ha >> lb),
+                    Bin::Shl if hb < width && (ha << hb) >> hb == ha && ha << hb <= all => {
+                        (la << lb, ha << hb)
+                    }
+                    _ => full,
+                }
+            }
+            Op::Cast(op, x) => {
+                let from = match x {
+                    V::Inst(_) | V::Const(_) => self.span_of(spans, x),
+                    _ => None,
+                };
+                let from_bits = self.int_bits(self.type_of(x));
+                match (op, from, from_bits) {
+                    (Cast::ZExt, Some(r), _) => r,
+                    (Cast::Trunc, Some(r), _) if r.1 <= all => r,
+                    (Cast::SExt, Some(r), Some(fb)) if r.1 <= mask(fb) >> 1 => r,
+                    _ => full,
+                }
+            }
+            Op::Select(_, t, f) => {
+                let ((lt, ht), (lf, hf)) = (s(t), s(f));
+                (lt.min(lf), ht.max(hf))
+            }
+            Op::Phi(ref incoming) => {
+                let mut r: Option<Span> = None;
+                for &(v, _) in incoming {
+                    if v == V::Inst(i) {
+                        continue;
+                    }
+                    let (l, h) = s(v);
+                    r = Some(r.map_or((l, h), |(rl, rh)| (rl.min(l), rh.max(h))));
+                }
+                r.unwrap_or(full)
+            }
+            Op::Call(f, ref args) if binary[f as usize] && args.len() == 3 => {
+                let ((la, ha), (lb, hb)) = (s(args[1]), s(args[2]));
+                match self.int_k(args[0]).map(|k| k.1) {
+                    Some(39) => (la.max(lb), ha.max(hb)),
+                    Some(40) => (la.min(lb), ha.min(hb)),
+                    _ => full,
+                }
+            }
+            _ => full,
+        };
+        debug_assert!(r.0 <= r.1 && r.1 <= all);
+        Some(r)
+    }
+
+    /// [`RANGE`]: the value instruction `i` is known to have from its
+    /// operands' intervals, if any.
+    fn span_fold(&mut self, spans: &[Option<Span>], i: u32, binary: &[bool]) -> Option<V> {
+        match self.insts[i as usize].op {
+            Op::Call(f, ref args) if binary[f as usize] && args.len() == 3 => {
+                let (a, b) = (args[1], args[2]);
+                let opcode = self.int_k(args[0])?.1;
+                let (la, ha) = self.span_of(spans, a)?;
+                let (lb, hb) = self.span_of(spans, b)?;
+                match opcode {
+                    // UMin: the operand no greater than every value of the other.
+                    40 if ha <= lb => Some(a),
+                    40 if hb <= la => Some(b),
+                    // UMax: the one no less.
+                    39 if la >= hb => Some(a),
+                    39 if lb >= ha => Some(b),
+                    _ => None,
+                }
+            }
+            Op::Cmp(p, a, b) if (pred::EQ..=pred::SLE).contains(&p) => {
+                let bits = self.int_bits(self.type_of(a))?;
+                let all = mask(bits);
+                // A sum that cannot wrap is not below either term.
+                let sum_over = |m: &Self, sum: V, term: V| -> bool {
+                    let V::Inst(s) = sum else { return false };
+                    let Op::Bin(Bin::Add, x, y) = m.insts[s as usize].op else {
+                        return false;
+                    };
+                    if term != x && term != y {
+                        return false;
+                    }
+                    let (Some((_, hx)), Some((_, hy))) = (m.span_of(spans, x), m.span_of(spans, y))
+                    else {
+                        return false;
+                    };
+                    hx.checked_add(hy).is_some_and(|h| h <= all)
+                };
+                let structural = match p {
+                    pred::IULT if sum_over(self, a, b) => Some(false),
+                    pred::IUGE if sum_over(self, a, b) => Some(true),
+                    pred::IUGT if sum_over(self, b, a) => Some(false),
+                    pred::IULE if sum_over(self, b, a) => Some(true),
+                    _ => None,
+                };
+                let holds = match structural {
+                    Some(h) => h,
+                    None => {
+                        let sa = self.span_of(spans, a)?;
+                        let sb = self.span_of(spans, b)?;
+                        span_cmp(p, sa, sb, all)?
+                    }
+                };
+                Some(self.bool(holds))
+            }
+            Op::Select(c, t, f) => {
+                let (_, c) = self.int_k(c)?;
+                Some(if c != 0 { t } else { f })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`RANGE`]: one walk over the blocks, each after those that dominate
+    /// it, noting each integer's interval and folding what the intervals
+    /// decide. Returns whether anything changed.
+    fn fold_ranges(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let binary = self.binary_funcs();
+        let n = self.insts.len();
+        let mut spans: Vec<Option<Span>> = vec![None; n];
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut changed = false;
+        for &b in &tree.order {
+            for k in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[k];
+                map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
+                spans[p as usize] = self.span(&spans, p, &binary);
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+                if let Some(v) = self.span_fold(&spans, i, &binary) {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                spans[i as usize] = self.span(&spans, i, &binary);
+                kept.push(i);
+            }
+            self.blocks[b].body = kept;
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        if !changed {
+            return false;
+        }
+        // Joins read values from blocks walked after them.
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+}
+
+/// [`RANGE`]: an unsigned interval `[lo, hi]` of an integer's bits.
+type Span = (u64, u64);
+
+/// [`RANGE`]: the outcome of the integer comparison `p` of a value in `a`
+/// with one in `b` (of width `all`), where every pair gives the same.
+fn span_cmp(p: u8, (la, ha): Span, (lb, hb): Span, all: u64) -> Option<bool> {
+    // Both signs clear: the signed comparison is the unsigned one.
+    let half = all >> 1;
+    let p = match p {
+        pred::SGT | pred::SGE | pred::SLT | pred::SLE if ha > half || hb > half => return None,
+        pred::SGT => pred::IUGT,
+        pred::SGE => pred::IUGE,
+        pred::SLT => pred::IULT,
+        pred::SLE => pred::IULE,
+        p => p,
+    };
+    let disjoint = ha < lb || hb < la;
+    let one = la == ha && lb == hb && la == lb;
+    match p {
+        pred::EQ if disjoint => Some(false),
+        pred::EQ if one => Some(true),
+        pred::NE if disjoint => Some(true),
+        pred::NE if one => Some(false),
+        pred::IULT if ha < lb => Some(true),
+        pred::IULT if la >= hb => Some(false),
+        pred::IULE if ha <= lb => Some(true),
+        pred::IULE if la > hb => Some(false),
+        pred::IUGT if la > hb => Some(true),
+        pred::IUGT if ha <= lb => Some(false),
+        pred::IUGE if la >= hb => Some(true),
+        pred::IUGE if ha < lb => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -3335,7 +3605,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        for flag in [DEAD, FOLD, FIRST, RANGE, RANGE | DEAD, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -3415,5 +3685,266 @@ mod tests {
         k.m.optimise(ALL);
         assert_eq!(wave_calls(&k.m), 2, "wave op in join must not reuse pre-branch wave op");
         k.m.write();
+    }
+
+    /// A module for [`RANGE`]: [`kit`] with `dx.op.binary.i32` (UMin 40,
+    /// UMax 39), and values of any bits read from a buffer.
+    struct RangeKit {
+        k: Kit,
+        binary: V,
+        i32t: Ty,
+    }
+
+    fn range_kit() -> RangeKit {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        k.m.ptr(fty);
+        let binary = k.m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false);
+        RangeKit { k, binary, i32t }
+    }
+
+    impl RangeKit {
+        /// A value of any bits.
+        fn any(&mut self, n: u32) -> V {
+            let (a, b) = (self.k.m.i32(n), self.k.m.i32(0));
+            self.k.m.call(self.k.b, self.k.reads, vec![a, b])
+        }
+        fn clamp(&mut self, block: usize, opcode: u32, x: V, k: u32) -> V {
+            let (op, k) = (self.k.m.i32(opcode), self.k.m.i32(k));
+            self.k.m.call(block, self.binary, vec![op, x, k])
+        }
+        fn and(&mut self, x: V, k: u32) -> V {
+            let k = self.k.m.i32(k);
+            self.k.m.bin(self.k.b, Bin::And, x, k)
+        }
+        fn keep(&mut self, block: usize, v: V) {
+            let z = self.k.m.i32(0);
+            self.k.m.call(block, self.k.writes, vec![v, z]);
+        }
+        /// The values stored, in order, after [`ALL`].
+        fn run(mut self) -> (Module, Vec<V>) {
+            self.k.m.terminate(self.k.b, Term::Ret);
+            self.k.m.optimise(ALL);
+            self.k.m.write();
+            let kept = stores(&self.k.m, self.k.b).into_iter().map(|a| a[0]).collect();
+            (self.k.m, kept)
+        }
+    }
+
+    fn binary_calls(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.binary.i32")
+            })
+            .count()
+    }
+
+    fn is_clamp(m: &Module, v: V) -> bool {
+        matches!(v, V::Inst(i) if matches!(&m.insts[i as usize].op,
+            Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.binary.i32"))
+    }
+
+    #[test]
+    fn range_folds_clamps_of_bounded_values() {
+        let mut r = range_kit();
+        let b = r.k.b;
+        let x = r.any(0);
+        // (x & 0xffff) * 16 + 12 <= 0x10_000c: the buffer offset bound.
+        let m = r.and(x, 0xffff);
+        let four = r.k.m.i32(4);
+        let s = r.k.m.bin(b, Bin::Shl, m, four);
+        let twelve = r.k.m.i32(12);
+        let off = r.k.m.bin(b, Bin::Add, s, twelve);
+        let c = r.clamp(b, 40, off, 0x7fff_ffc0);
+        r.keep(b, c);
+        // A constant: no `FOLD` of calls, `RANGE` gives it.
+        let hundred = r.k.m.i32(100);
+        let c = r.clamp(b, 40, hundred, 0x1f_ffff);
+        r.keep(b, c);
+        // At the bound exactly.
+        let y = r.any(1);
+        let m = r.and(y, 0x1f_ffff);
+        let c = r.clamp(b, 40, m, 0x1f_ffff);
+        r.keep(b, c);
+        // x >> 13 <= 524287 <= 999999.
+        let thirteen = r.k.m.i32(13);
+        let sh = r.k.m.bin(b, Bin::LShr, x, thirteen);
+        let c = r.clamp(b, 40, sh, 999_999);
+        r.keep(b, c);
+        // Widened from 8 bits: <= 255.
+        let i8t = r.k.m.int(8);
+        let t = r.k.m.cast(b, Cast::Trunc, y, i8t);
+        let i32t = r.i32t;
+        let z = r.k.m.cast(b, Cast::ZExt, t, i32t);
+        let c = r.clamp(b, 40, z, 255);
+        r.keep(b, c);
+        // UMax of a value at or above the bound: the value.
+        let m = r.and(y, 0xff);
+        let one = r.k.m.i32(0x100);
+        let o = r.k.m.bin(b, Bin::Or, m, one);
+        let c = r.clamp(b, 39, o, 0x100);
+        r.keep(b, c);
+        // A clamp of a clamp: the inner bound holds.
+        let c1 = r.clamp(b, 40, x, 1000);
+        let c2 = r.clamp(b, 40, c1, 2000);
+        r.keep(b, c2);
+        let (m, kept) = r.run();
+        assert_eq!(kept.len(), 7);
+        assert!(!is_clamp(&m, kept[0]), "bounded offset keeps no clamp");
+        assert_eq!(m.int_k(kept[1]), Some((32, 100)));
+        for (n, &v) in kept[2..6].iter().enumerate() {
+            assert!(!is_clamp(&m, v), "store {} keeps a clamp", n + 2);
+        }
+        assert!(is_clamp(&m, kept[6]), "the inner clamp stays");
+        assert_eq!(binary_calls(&m), 1);
+    }
+
+    #[test]
+    fn range_keeps_clamps_of_values_that_may_exceed() {
+        let mut r = range_kit();
+        let b = r.k.b;
+        let x = r.any(0);
+        let y = r.any(1);
+        // Any value.
+        let c = r.clamp(b, 40, x, 0x7fff_ffc0);
+        r.keep(b, c);
+        // One past the bound.
+        let m = r.and(x, 0x3f_ffff);
+        let c = r.clamp(b, 40, m, 0x1f_ffff);
+        r.keep(b, c);
+        // x >> 12 reaches 1048575 > 999999.
+        let twelve = r.k.m.i32(12);
+        let sh = r.k.m.bin(b, Bin::LShr, x, twelve);
+        let c = r.clamp(b, 40, sh, 999_999);
+        r.keep(b, c);
+        // A shift that may carry bits out: any value.
+        let m = r.and(x, 0x0fff_ffff);
+        let eight = r.k.m.i32(8);
+        let s = r.k.m.bin(b, Bin::Shl, m, eight);
+        let c = r.clamp(b, 40, s, 0x7fff_ffc0);
+        r.keep(b, c);
+        // A sum that may wrap: any value.
+        let mx = r.and(x, 0x8000_0000);
+        let my = r.and(y, 0x8000_0000);
+        let s = r.k.m.bin(b, Bin::Add, mx, my);
+        let c = r.clamp(b, 40, s, 0x7fff_ffc0);
+        r.keep(b, c);
+        // Widened with its sign: any value.
+        let i8t = r.k.m.int(8);
+        let t = r.k.m.cast(b, Cast::Trunc, y, i8t);
+        let i32t = r.i32t;
+        let z = r.k.m.cast(b, Cast::SExt, t, i32t);
+        let c = r.clamp(b, 40, z, 255);
+        r.keep(b, c);
+        // UMax below the operand's top.
+        let m = r.and(y, 0xff);
+        let c = r.clamp(b, 39, m, 0x10);
+        r.keep(b, c);
+        let (m, kept) = r.run();
+        assert_eq!(kept.len(), 7);
+        for (n, &v) in kept.iter().enumerate() {
+            assert!(is_clamp(&m, v), "store {n} lost its clamp");
+        }
+    }
+
+    #[test]
+    fn range_folds_wrap_guard_only_when_sum_cannot_wrap() {
+        // `lower.rs` `shifted`: b = off + shift; select(b < shift, off, b).
+        let guard = |off_mask: u32, shift_mask: Option<u32>| {
+            let mut r = range_kit();
+            let b = r.k.b;
+            let x = r.any(0);
+            let y = r.any(1);
+            let off = r.and(x, off_mask);
+            let shift = match shift_mask {
+                Some(m) => r.and(y, m),
+                None => y,
+            };
+            let sum = r.k.m.bin(b, Bin::Add, off, shift);
+            let wrapped = r.k.m.cmp(b, pred::IULT, sum, shift);
+            let v = r.k.m.select(b, wrapped, off, sum);
+            r.keep(b, v);
+            let (m, kept) = r.run();
+            matches!(kept[0], V::Inst(i) if matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..)))
+        };
+        assert!(guard(0x7fff_ffc0, Some(0xf)), "bounded offset and shift");
+        assert!(guard(0xffff_ff00, Some(0xff)), "sum reaches 2^32 - 1 exactly");
+        assert!(!guard(0xffff_ff00, Some(0x1ff)), "sum may pass 2^32");
+        assert!(!guard(0x7fff_ffc0, None), "a shift read from the host's table is any value");
+        assert!(!guard(0xffff_ffff, Some(0x80)), "any offset");
+    }
+
+    #[test]
+    fn range_joins_union_and_loops_stay_unbounded() {
+        let mut r = range_kit();
+        let i32t = r.i32t;
+        let entry = r.k.b;
+        let x = r.any(0);
+        // A diamond of two bounded values: their union.
+        let (t, f, j) = (r.k.m.new_block(), r.k.m.new_block(), r.k.m.new_block());
+        let zero = r.k.m.i32(0);
+        let c = r.k.m.cmp(entry, pred::EQ, x, zero);
+        r.k.m.terminate(entry, Term::CondBr(c, t, f));
+        let a = r.k.m.i32(40);
+        let bv = r.k.m.i32(90);
+        r.k.m.terminate(t, Term::Br(j));
+        r.k.m.terminate(f, Term::Br(j));
+        let p = r.k.m.phi(j, i32t);
+        r.k.m.set_phi(p, vec![(a, t), (bv, f)]);
+        let c90 = r.clamp(j, 40, p, 90);
+        let c89 = r.clamp(j, 40, p, 89);
+        // A loop counter: its back edge says nothing.
+        let (head, exit) = (r.k.m.new_block(), r.k.m.new_block());
+        r.k.m.terminate(j, Term::Br(head));
+        let i = r.k.m.phi(head, i32t);
+        let one = r.k.m.i32(1);
+        let next = r.k.m.bin(head, Bin::Add, i, one);
+        let ci = r.clamp(head, 40, i, 0x7fff_ffc0);
+        r.keep(head, ci);
+        let ten = r.k.m.i32(10);
+        let more = r.k.m.cmp(head, pred::IULT, next, ten);
+        r.k.m.terminate(head, Term::CondBr(more, head, exit));
+        r.k.m.set_phi(i, vec![(zero, j), (next, head)]);
+        r.keep(exit, c90);
+        r.keep(exit, c89);
+        // A select between bounded values: their union.
+        let m = r.and(x, 15);
+        let hundred = r.k.m.i32(100);
+        let s = r.k.m.select(exit, c, m, hundred);
+        let cs = r.clamp(exit, 40, s, 100);
+        r.keep(exit, cs);
+        r.k.m.terminate(exit, Term::Ret);
+        r.k.m.optimise(ALL);
+        r.k.m.write();
+        let m = &r.k.m;
+        let head_kept = stores(m, head);
+        assert_eq!(head_kept.len(), 1);
+        assert!(is_clamp(m, head_kept[0][0]), "loop counter keeps its clamp");
+        let exit_kept: Vec<V> = stores(m, exit).into_iter().map(|a| a[0]).collect();
+        assert_eq!(exit_kept.len(), 3);
+        assert!(!is_clamp(m, exit_kept[0]), "join of 40 and 90 is within 90");
+        assert!(is_clamp(m, exit_kept[1]), "join of 40 and 90 may pass 89");
+        assert!(!is_clamp(m, exit_kept[2]), "select of <= 15 and 100 is within 100");
+    }
+
+    #[test]
+    fn span_cmp_decides_only_what_every_pair_decides() {
+        let all = u64::from(u32::MAX);
+        assert_eq!(span_cmp(pred::IULT, (0, 9), (10, 20), all), Some(true));
+        assert_eq!(span_cmp(pred::IULT, (0, 10), (10, 20), all), None);
+        assert_eq!(span_cmp(pred::IULT, (20, 30), (10, 20), all), Some(false));
+        assert_eq!(span_cmp(pred::IULE, (0, 10), (10, 20), all), Some(true));
+        assert_eq!(span_cmp(pred::IUGT, (21, 30), (10, 20), all), Some(true));
+        assert_eq!(span_cmp(pred::IUGE, (0, 5), (6, 6), all), Some(false));
+        assert_eq!(span_cmp(pred::EQ, (0, 5), (6, 9), all), Some(false));
+        assert_eq!(span_cmp(pred::NE, (7, 7), (7, 7), all), Some(false));
+        assert_eq!(span_cmp(pred::EQ, (0, 7), (7, 7), all), None);
+        // Signed: only with both signs clear.
+        assert_eq!(span_cmp(pred::SLT, (0, 9), (10, 20), all), Some(true));
+        assert_eq!(span_cmp(pred::SLT, (0, 9), (10, all), all), None);
+        assert_eq!(span_cmp(pred::SGT, (0x8000_0000, all), (0, 1), all), None);
     }
 }

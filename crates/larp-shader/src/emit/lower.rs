@@ -18063,13 +18063,19 @@ mod int_image_load_tests {
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
         // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
+        // With `bitcode::opt::RANGE` the masked lane is known to be below 32, the
+        // count is known to be 0, and the instruction is its src1: no `and` at all.
         let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        let ranged = crate::emit::shader_opt() & crate::emit::bitcode::opt::RANGE != 0;
+        let expect = if ranged { 0 } else { wave64 + 1 };
+        assert_eq!(wave32, expect, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
-        // `and` more for the two of them.
+        // `and` more for the two of them. With `RANGE` the high half is its src1,
+        // and the pair is the masked low half alone.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        let expect = if ranged { ands(false, true, false) } else { wave64 + 1 };
+        assert_eq!(wave32, expect, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]
