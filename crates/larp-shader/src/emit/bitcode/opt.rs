@@ -41,6 +41,9 @@
 //!   intervals decide, give their operand and their constant (the bounds
 //!   `Shader::op` puts on buffer offsets of indices the program has
 //!   already bounded).
+//! - [`HOIST`]: a read of the host's own tables (as [`FIXED`]) inside a
+//!   loop whose place no iteration changes is made once, in the block that
+//!   enters the loop, with the clamp and shift of its index.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -83,8 +86,19 @@ pub const CFG_MERGE: u32 = 128;
 /// constant, and a sum that cannot wrap is not below its terms (the guard
 /// of `lower.rs` `shifted`, where both terms are bounded).
 pub const RANGE: u32 = 256;
+/// A read of the host's own tables (`t252`, `t253`, `t255`) inside a loop,
+/// of a place every value of which is computed before the loop, is made in
+/// the loop's preheader (the one block outside the loop that branches to
+/// its header, by a plain branch), with the in-loop arithmetic of its index
+/// (`UMin` clamp, `shl`). Exact: the tables do not change while the shader
+/// runs and a raw buffer read has no effect, so one read before the loop
+/// gives what each one in it would. In shaders of more than
+/// [`CHEAP_REUSE_BLOCK_THRESHOLD`] blocks only the reads of blocks every
+/// iteration runs move (none from a branch inside the loop).
+pub const HOIST: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE;
+pub const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -511,7 +525,7 @@ impl Module {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -524,6 +538,9 @@ impl Module {
                 };
                 if passes & RANGE != 0 {
                     changed |= self.fold_ranges();
+                }
+                if passes & HOIST != 0 {
+                    changed |= self.hoist();
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
@@ -2479,6 +2496,205 @@ impl Module {
         }
         true
     }
+
+    /// [`HOIST`]: whether `i` may run in a loop's preheader in place of its
+    /// block once its operands do: arithmetic defined for every input (no
+    /// division or remainder, shifts only by a constant below the width),
+    /// casts, and the pure calls that make a host table's handle or clamp
+    /// its index (`dx.op.binary`).
+    fn hoistable_op(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, s) => {
+                let TypeDef::Int(bits) = self.types[self.insts[i as usize].ty.0 as usize] else {
+                    return false;
+                };
+                self.int_k(*s).is_some_and(|(_, k)| k < u64::from(bits))
+            }
+            Op::Bin(..) | Op::Cast(..) => true,
+            Op::Call(f, _) => {
+                let func = &self.funcs[*f as usize];
+                let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                func.attr == Some(Attr::ReadNone)
+                    && (name.starts_with("binary.")
+                        || name == "annotateHandle"
+                        || name == "createHandleFromBinding")
+            }
+            _ => false,
+        }
+    }
+
+    /// [`HOIST`]: moves the reads of the host's tables whose place no
+    /// iteration changes to their loop's preheader, innermost loops first
+    /// (a read moved out of an inner loop may then leave the outer one).
+    /// Returns whether anything moved.
+    fn hoist(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let ff = self.fixed_funcs();
+        if ff.binding.is_none() || !ff.buf_load.iter().any(|&l| l) {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // Dominance by the tree's preorder intervals.
+        let (mut pre, mut post) = (vec![usize::MAX; n], vec![0usize; n]);
+        let mut clock = 0;
+        let mut stack = vec![(0usize, false)];
+        while let Some((b, done)) = stack.pop() {
+            if done {
+                post[b] = clock;
+                continue;
+            }
+            pre[b] = clock;
+            clock += 1;
+            stack.push((b, true));
+            for &c in tree.children[b].iter().rev() {
+                stack.push((c, false));
+            }
+        }
+        let dominates = |a: usize, b: usize| pre[a] <= pre[b] && post[b] <= post[a];
+        // Natural loops, one per header: its latches (`l -> h` with `h`
+        // dominating `l`) and the blocks that reach a latch without `h`.
+        struct Loop {
+            header: usize,
+            latches: Vec<usize>,
+            body: Vec<bool>,
+            size: usize,
+        }
+        let mut loops = Vec::new();
+        for &h in &tree.order {
+            let mut latches: Vec<usize> =
+                tree.preds[h].iter().copied().filter(|&l| dominates(h, l)).collect();
+            if latches.is_empty() {
+                continue;
+            }
+            latches.dedup();
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut size = 1;
+            let mut work = latches.clone();
+            while let Some(b) = work.pop() {
+                if body[b] {
+                    continue;
+                }
+                body[b] = true;
+                size += 1;
+                work.extend(tree.preds[b].iter().copied());
+            }
+            loops.push(Loop {
+                header: h,
+                latches,
+                body,
+                size,
+            });
+        }
+        if loops.is_empty() {
+            return false;
+        }
+        loops.sort_by_key(|l| l.size);
+        let large = tree.order.len() > CHEAP_REUSE_BLOCK_THRESHOLD;
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let mut changed = false;
+        for lp in &loops {
+            // The preheader: the one way in from outside, by a plain branch.
+            let mut outside = tree.preds[lp.header].iter().copied().filter(|&p| !lp.body[p]);
+            let Some(pre_b) = outside.next() else {
+                continue;
+            };
+            if outside.any(|p| p != pre_b)
+                || !matches!(self.blocks[pre_b].term, Some(Term::Br(t)) if t == lp.header)
+            {
+                continue;
+            }
+            let mut state: FxHashMap<u32, bool> = FxHashMap::default();
+            let mut moved: Vec<u32> = Vec::new();
+            for &b in &tree.order {
+                if !lp.body[b] || (large && !lp.latches.iter().all(|&l| dominates(b, l))) {
+                    continue;
+                }
+                for &i in &self.blocks[b].body {
+                    if !self.fixed_read(i, false, &ff) {
+                        continue;
+                    }
+                    let mark = moved.len();
+                    if !self.hoist_chain(i, &lp.body, &block_of, &ff, &mut state, &mut moved, 0) {
+                        // Operands of a read that stays stay with it.
+                        for o in moved.drain(mark..) {
+                            state.remove(&o);
+                        }
+                    }
+                }
+            }
+            if moved.is_empty() {
+                continue;
+            }
+            for &i in &moved {
+                block_of[i as usize] = pre_b;
+            }
+            for &b in &tree.order {
+                if lp.body[b] {
+                    self.blocks[b].body.retain(|&i| block_of[i as usize] == b);
+                }
+            }
+            self.blocks[pre_b].body.extend_from_slice(&moved);
+            changed = true;
+        }
+        changed
+    }
+
+    /// [`HOIST`]: whether instruction `i` can be had in the preheader of
+    /// the loop `body`: defined outside the loop (it then dominates the
+    /// preheader, as it dominates its uses in the loop), or a read of the
+    /// host's tables or a [`Self::hoistable_op`] whose operands can. What
+    /// moves is pushed onto `moved`, operands first. `state`: per
+    /// instruction seen, whether it moves (false while it is being seen).
+    #[allow(clippy::too_many_arguments)]
+    fn hoist_chain(
+        &self,
+        i: u32,
+        body: &[bool],
+        block_of: &[usize],
+        ff: &FixedFuncs,
+        state: &mut FxHashMap<u32, bool>,
+        moved: &mut Vec<u32>,
+        depth: u32,
+    ) -> bool {
+        let b = block_of[i as usize];
+        if b == usize::MAX {
+            return false;
+        }
+        if !body[b] {
+            return true;
+        }
+        if let Some(&ok) = state.get(&i) {
+            return ok;
+        }
+        state.insert(i, false);
+        let ok = depth < 32
+            && (self.hoistable_op(i) || self.fixed_read(i, false, ff))
+            && {
+                let mut operands = Vec::new();
+                for_each_operand(&self.insts[i as usize].op, |v| operands.push(v));
+                operands.into_iter().all(|v| match v {
+                    V::Inst(o) => {
+                        self.hoist_chain(o, body, block_of, ff, state, moved, depth + 1)
+                    }
+                    _ => true,
+                })
+            };
+        state.insert(i, ok);
+        if ok {
+            moved.push(i);
+        }
+        ok
+    }
 }
 
 /// [`RANGE`]: an unsigned interval `[lo, hi]` of an integer's bits.
@@ -3946,5 +4162,305 @@ mod tests {
         assert_eq!(span_cmp(pred::SLT, (0, 9), (10, 20), all), Some(true));
         assert_eq!(span_cmp(pred::SLT, (0, 9), (10, all), all), None);
         assert_eq!(span_cmp(pred::SGT, (0x8000_0000, all), (0, 1), all), None);
+    }
+
+    /// A module for [`HOIST`]: the host's table of view shifts (`t253`), a
+    /// writable buffer (`u1`), `dx.op.binary.i32` and the raw reads and
+    /// stores of [`Shader`](crate::emit::shader) code.
+    struct HoistKit {
+        m: Module,
+        i32t: Ty,
+        entry: usize,
+        table: V,
+        uav: V,
+        load: V,
+        store: V,
+        binary: V,
+    }
+
+    fn hoist_kit() -> HoistKit {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let bind_fty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(bind_fty);
+        let bind = m.function("dx.op.createHandleFromBinding", bind_fty, Some(Attr::ReadNone), false);
+        let ann_fty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(ann_fty);
+        let ann = m.function("dx.op.annotateHandle", ann_fty, Some(Attr::ReadNone), false);
+        let load_fty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(load_fty);
+        let load = m.function("dx.op.rawBufferLoad.i32", load_fty, Some(Attr::ReadOnly), false);
+        let store_fty =
+            m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(store_fty);
+        let store = m.function("dx.op.rawBufferStore.i32", store_fty, Some(Attr::NoUnwind), false);
+        let bin_fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_fty);
+        let binary = m.function("dx.op.binary.i32", bin_fty, Some(Attr::ReadNone), false);
+        let entry = m.new_block();
+        let handle = |m: &mut Module, slot: u32, space: u32, class: u8| {
+            let (r, s, c) = (m.i32(slot), m.i32(space), m.i8(class));
+            let b = m.aggregate(bind_ty, &[r, r, s, c]);
+            let (op, f) = (m.i32(217), m.bool(false));
+            let h = m.call(entry, bind, vec![op, b, r, f]);
+            let (op, k11, k0) = (m.i32(216), m.i32(11), m.i32(0));
+            let props = m.aggregate(props_ty, &[k11, k0]);
+            m.call(entry, ann, vec![op, h, props])
+        };
+        let table = handle(&mut m, u32::from(SLOT_SHIFTS), ROOT_CBV_SPACE, 0);
+        let uav = handle(&mut m, 1, 0, 1);
+        HoistKit {
+            m,
+            i32t,
+            entry,
+            table,
+            uav,
+            load,
+            store,
+            binary,
+        }
+    }
+
+    impl HoistKit {
+        /// A read of `h` at byte `off`, in `block`: its first dword.
+        fn read(&mut self, block: usize, h: V, off: V) -> V {
+            let (op, u, mask, align) =
+                (self.m.i32(139), self.m.undef(self.i32t), self.m.i8(1), self.m.i32(4));
+            let r = self.m.call(block, self.load, vec![op, h, off, u, mask, align]);
+            self.m.extract(block, r, 0)
+        }
+        /// `shader.rs` `shift_at`: the dword of the host's table at slot
+        /// `index`, clamped into the table, in `block`.
+        fn shift_at(&mut self, block: usize, index: V) -> V {
+            let (op, last) = (self.m.i32(40), self.m.i32(SLOT_STRIDES_COUNT - 1));
+            let slot = self.m.call(block, self.binary, vec![op, index, last]);
+            let two = self.m.i32(2);
+            let byte = self.m.bin(block, Bin::Shl, slot, two);
+            let table = self.table;
+            self.read(block, table, byte)
+        }
+        /// A value of any bits, read from the writable buffer in `block`.
+        fn any(&mut self, block: usize, n: u32) -> V {
+            let (uav, off) = (self.uav, self.m.i32(n * 4));
+            self.read(block, uav, off)
+        }
+        fn keep(&mut self, block: usize, v: V) {
+            let (op, off, u, mask, align) =
+                (self.m.i32(140), self.m.i32(0), self.m.undef(self.i32t), self.m.i8(1), self.m.i32(4));
+            let uav = self.uav;
+            self.m.call(block, self.store, vec![op, uav, off, u, v, v, v, v, mask, align]);
+        }
+        /// A loop `head` (a counter from 0 below 10) branched to from
+        /// `from`, leaving to `exit`; `latch` is `head` unless given.
+        fn counter(&mut self, from: usize, head: usize, latch: usize, exit: usize) -> V {
+            self.m.terminate(from, Term::Br(head));
+            let i = self.m.phi(head, self.i32t);
+            let (zero, one, ten) = (self.m.i32(0), self.m.i32(1), self.m.i32(10));
+            let next = self.m.bin(latch, Bin::Add, i, one);
+            let more = self.m.cmp(latch, pred::IULT, next, ten);
+            self.m.terminate(latch, Term::CondBr(more, head, exit));
+            self.m.set_phi(i, vec![(zero, from), (next, latch)]);
+            i
+        }
+        /// The block whose body holds the table read `v` (an extract of it).
+        fn block_of(&self, v: V) -> usize {
+            let V::Inst(e) = v else { panic!("not an instruction") };
+            let Op::Extract(V::Inst(r), _) = self.m.insts[e as usize].op else {
+                panic!("not an extract")
+            };
+            (0..self.m.blocks.len())
+                .find(|&b| self.m.blocks[b].body.contains(&r))
+                .expect("read kept")
+        }
+    }
+
+    use crate::emit::shader::SLOT_STRIDES_COUNT;
+
+    /// The reads, clamps and shifts of `block`.
+    fn chain_ops(m: &Module, block: usize) -> (usize, usize, usize) {
+        let (mut reads, mut clamps, mut shifts) = (0, 0, 0);
+        for &i in &m.blocks[block].body {
+            match &m.insts[i as usize].op {
+                Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad") => {
+                    reads += 1
+                }
+                Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.binary.i32" => clamps += 1,
+                Op::Bin(Bin::Shl, ..) => shifts += 1,
+                _ => {}
+            }
+        }
+        (reads, clamps, shifts)
+    }
+
+    #[test]
+    fn hoist_moves_loop_invariant_table_reads_to_the_preheader() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        // A slot read before the loop (from a buffer the loop may write).
+        let slot = k.any(entry, 3);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let i = k.counter(entry, head, head, exit);
+        let invariant = k.shift_at(head, slot);
+        k.keep(head, invariant);
+        // Varying: the slot is the counter.
+        let varying = k.shift_at(head, i);
+        k.keep(head, varying);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let kept: Vec<V> = stores(&k.m, head).into_iter().map(|a| a[4]).collect();
+        assert_eq!(kept.len(), 2, "both stores stay in the loop");
+        assert_eq!(k.block_of(kept[0]), entry, "invariant read made in the preheader");
+        assert_eq!(k.block_of(kept[1]), head, "read at the counter stays in the loop");
+        // Entry: the writable buffer's read and the table's, its clamp and
+        // shift; the loop: the varying read, its clamp and shift.
+        assert_eq!(chain_ops(&k.m, entry), (2, 1, 1));
+        assert_eq!(chain_ops(&k.m, head), (1, 1, 1));
+    }
+
+    #[test]
+    fn hoist_keeps_reads_of_writable_buffers_and_loops_without_preheader() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let x = k.any(entry, 0);
+        // `entry` branches to the loop and around it: no plain way in.
+        let (around, head, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        let zero = k.m.i32(0);
+        let c = k.m.cmp(entry, pred::EQ, x, zero);
+        k.m.terminate(entry, Term::CondBr(c, head, around));
+        k.m.terminate(around, Term::Br(head));
+        let i = k.m.phi(head, k.i32t);
+        let (one, ten) = (k.m.i32(1), k.m.i32(10));
+        let next = k.m.bin(head, Bin::Add, i, one);
+        let more = k.m.cmp(head, pred::IULT, next, ten);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(i, vec![(zero, entry), (one, around), (next, head)]);
+        let table = k.shift_at(head, x);
+        k.keep(head, table);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let kept: Vec<V> = stores(&k.m, head).into_iter().map(|a| a[4]).collect();
+        assert_eq!(k.block_of(kept[0]), head, "no preheader: the read stays");
+
+        // A read of the writable buffer the loop stores to stays.
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.counter(entry, head, head, exit);
+        let w = k.any(head, 5);
+        k.keep(head, w);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let kept: Vec<V> = stores(&k.m, head).into_iter().map(|a| a[4]).collect();
+        assert_eq!(k.block_of(kept[0]), head, "a writable buffer's read stays");
+    }
+
+    #[test]
+    fn hoist_leaves_nested_loops_as_far_as_the_index_allows() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let slot = k.any(entry, 0);
+        let (outer, inner_pre, inner, latch, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        // outer: j; inner_pre -> inner (i) -> latch -> outer | exit.
+        let j = k.m.phi(outer, k.i32t);
+        let (zero, one, ten) = (k.m.i32(0), k.m.i32(1), k.m.i32(10));
+        k.m.terminate(entry, Term::Br(outer));
+        k.m.terminate(outer, Term::Br(inner_pre));
+        let jk = k.m.bin(inner_pre, Bin::Add, j, one);
+        k.counter(inner_pre, inner, inner, latch);
+        let both = k.shift_at(inner, slot);
+        k.keep(inner, both);
+        let of_j = k.shift_at(inner, jk);
+        k.keep(inner, of_j);
+        let next = k.m.bin(latch, Bin::Add, j, one);
+        let more = k.m.cmp(latch, pred::IULT, next, ten);
+        k.m.terminate(latch, Term::CondBr(more, outer, exit));
+        k.m.set_phi(j, vec![(zero, entry), (next, latch)]);
+        k.m.terminate(exit, Term::Ret);
+        // The pass alone: the CFG clean-up would fold the plain branches.
+        assert!(k.m.hoist());
+        let kept: Vec<V> = stores(&k.m, inner).into_iter().map(|a| a[4]).collect();
+        assert_eq!(k.block_of(kept[0]), entry, "invariant in both loops: before the outer");
+        assert_eq!(k.block_of(kept[1]), inner_pre, "varies with the outer loop: before the inner");
+        assert!(!k.m.hoist(), "nothing more to move");
+        k.m.optimise(ALL);
+        k.m.write();
+    }
+
+    #[test]
+    fn hoist_in_large_shaders_moves_only_reads_every_iteration_runs() {
+        let build = |pad: usize| {
+            let mut k = hoist_kit();
+            let entry = k.entry;
+            let slot = k.any(entry, 0);
+            let (head, side, latch, exit) =
+                (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(entry, Term::Br(head));
+            let i = k.m.phi(head, k.i32t);
+            let (zero, one, ten) = (k.m.i32(0), k.m.i32(1), k.m.i32(10));
+            let every = k.shift_at(head, slot);
+            k.keep(head, every);
+            let c = k.m.cmp(head, pred::EQ, i, zero);
+            k.m.terminate(head, Term::CondBr(c, side, latch));
+            let branch = k.shift_at(side, slot);
+            k.keep(side, branch);
+            k.m.terminate(side, Term::Br(latch));
+            let next = k.m.bin(latch, Bin::Add, i, one);
+            let more = k.m.cmp(latch, pred::IULT, next, ten);
+            k.m.terminate(latch, Term::CondBr(more, head, exit));
+            k.m.set_phi(i, vec![(zero, entry), (next, latch)]);
+            let mut last = exit;
+            for _ in 0..pad {
+                let b = k.m.new_block();
+                k.m.terminate(last, Term::Br(b));
+                last = b;
+            }
+            k.m.terminate(last, Term::Ret);
+            assert!(k.m.hoist());
+            let at = |k: &HoistKit, b: usize| k.block_of(stores(&k.m, b)[0][4]);
+            (at(&k, head), at(&k, side), entry, side)
+        };
+        let (every, branch, entry, _) = build(0);
+        assert_eq!((every, branch), (entry, entry), "small shader: both reads move");
+        let (every, branch, entry, side) = build(CHEAP_REUSE_BLOCK_THRESHOLD + 1);
+        assert_eq!(every, entry, "large shader: the read every iteration runs moves");
+        assert_eq!(branch, side, "large shader: the read in a branch stays");
+    }
+
+    #[test]
+    fn hoistable_op_refuses_division_and_variable_shifts() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let x = k.any(entry, 0);
+        let (two, forty) = (k.m.i32(2), k.m.i32(40));
+        let inst = |v: V| match v {
+            V::Inst(i) => i,
+            _ => unreachable!(),
+        };
+        let shl2 = k.m.bin(entry, Bin::Shl, x, two);
+        let shl40 = k.m.bin(entry, Bin::Shl, x, forty);
+        let shlx = k.m.bin(entry, Bin::Shl, x, x);
+        let div = k.m.bin(entry, Bin::UDiv, x, two);
+        let add = k.m.bin(entry, Bin::Add, x, two);
+        assert!(k.m.hoistable_op(inst(shl2)));
+        assert!(!k.m.hoistable_op(inst(shl40)), "shift past the width is poison");
+        assert!(!k.m.hoistable_op(inst(shlx)), "shift by a value may pass the width");
+        assert!(!k.m.hoistable_op(inst(div)), "division by zero is undefined");
+        assert!(k.m.hoistable_op(inst(add)));
+        assert!(!k.m.hoistable_op(inst(x)), "an extract of a read is not moved alone");
     }
 }
