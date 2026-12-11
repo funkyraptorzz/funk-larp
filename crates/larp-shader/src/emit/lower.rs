@@ -15327,13 +15327,19 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
+            let dwords: Vec<V> = match placed {
+                Some((_, at)) => (0..count)
+                    .map(|k| {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        self.constants_dword(h, at, a)
+                    })
+                    .collect(),
+                // Per lane, dword k lies at `byte + 4k` as for a scalar read: one load per
+                // row the dwords span.
+                None => self.cbuffer_dwords(h, byte, count),
+            };
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -17277,7 +17283,7 @@ mod cbuffer_rows_tests {
     /// loaded is one those loads read; and the loads drop from `count` to the rows spanned.
     #[test]
     fn row_plan_gives_the_dwords_one_load_each_gives() {
-        for (count, loads) in [(2u32, 2usize), (4, 2), (8, 3), (16, 5)] {
+        for (count, loads) in [(2u32, 2usize), (3, 2), (4, 2), (8, 3), (16, 5)] {
             assert_eq!(cbuffer_rows(count).len(), loads, "x{count}");
             for a in addresses() {
                 let (want, read) = per_dword(a, count);
@@ -17548,15 +17554,41 @@ mod int_image_load_tests {
         };
         // s_buffer_load_dwordxN s[16:], s[12:15], s0
         let load = [0x3D << 26 | op << 18 | 16 << 6 | 12 >> 1, 0];
-        let mut words = vec![s_mov_b32(5, 0x80)];
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
-        // s[12:15] = { s6, s7, -1, 0 }
-        words.extend([s_mov_b32(12, 6), s_mov_b32(13, 7), s_mov_b32(14, 0xC1), s_mov_b32(15, 0x80)]);
-        words.extend_from_slice(&load);
+        let mut words = Vec::new();
         for k in 0..count as u8 {
             words.push(vop1(0x001, 0, u16::from(16 + k)));
             words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
         }
+        cbuffer_loads_of(&load, &words)
+    }
+
+    /// As [`dynamic_cbuffer_loads`], read per lane: `buffer_load_dwordxN v[2:], v0, s[12:15]`
+    /// (offen: each lane's byte offset its thread id in `v0`), each dword stored.
+    fn per_lane_cbuffer_loads(count: u32) -> usize {
+        let op = match count {
+            1 => 0x0C,
+            2 => 0x0D,
+            3 => 0x0F,
+            _ => 0x0E,
+        };
+        let load = [0x38 << 26 | op << 18 | 1 << 12, 0x80 << 24 | (12 >> 2) << 16 | 2 << 8];
+        let mut words = Vec::new();
+        for k in 0..count as u8 {
+            words.extend_from_slice(&buffer_store_dword(2 + k, 8, 4 * u16::from(k)));
+        }
+        cbuffer_loads_of(&load, &words)
+    }
+
+    /// The constant buffer loads (beside the user data's own) of a compute program that
+    /// builds a root constant buffer's descriptor `s[12:15]` around the address in user data
+    /// `s[6:7]`, then runs `load` and `body`.
+    fn cbuffer_loads_of(load: &[u32], body: &[u32]) -> usize {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // s[12:15] = { s6, s7, -1, 0 }
+        words.extend([s_mov_b32(12, 6), s_mov_b32(13, 7), s_mov_b32(14, 0xC1), s_mov_b32(15, 0x80)]);
+        words.extend_from_slice(load);
+        words.extend_from_slice(body);
         words.push(S_ENDPGM);
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -17642,6 +17674,15 @@ mod int_image_load_tests {
     fn dynamic_scalar_cbuffer_reads_load_each_row_once() {
         for (count, loads) in [(1, 1), (2, 2), (4, 2), (8, 3), (16, 5)] {
             assert_eq!(dynamic_cbuffer_loads(count), loads, "s_buffer_load_dwordx{count}");
+        }
+    }
+
+    /// The same for a per-lane read of a constant buffer (`buffer_load_dwordxN`, a
+    /// dynamically indexed array): each lane loads the rows its dwords span once.
+    #[test]
+    fn per_lane_cbuffer_reads_load_each_row_once() {
+        for (count, loads) in [(1, 1), (2, 2), (3, 2), (4, 2)] {
+            assert_eq!(per_lane_cbuffer_loads(count), loads, "buffer_load_dwordx{count}");
         }
     }
 
