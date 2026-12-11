@@ -43,7 +43,10 @@
 //!   already bounded).
 //! - [`HOIST`]: a read of the host's own tables (as [`FIXED`]) inside a
 //!   loop whose place no iteration changes is made once, in the block that
-//!   enters the loop, with the clamp and shift of its index.
+//!   enters the loop, with the clamp and shift of its index. In a program
+//!   that stores to no buffer (as [`FIXED`]), also a few of the title's own
+//!   reads whose place no iteration changes, within a budget of dwords
+//!   live across the loop.
 //! - [`FPCLASS`]: the classes each float can be in (either zero, denormal,
 //!   normal, infinity, NaN), from constants, integer conversions, `abs`,
 //!   clamps, square roots, sines, exponentials and joins; a legacy multiply
@@ -99,7 +102,9 @@ pub const RANGE: u32 = 256;
 /// runs and a raw buffer read has no effect, so one read before the loop
 /// gives what each one in it would. In shaders of more than
 /// [`CHEAP_REUSE_BLOCK_THRESHOLD`] blocks only the reads of blocks every
-/// iteration runs move (none from a branch inside the loop).
+/// iteration runs move (none from a branch inside the loop). In a program
+/// that stores to no buffer, the title's own reads of a place no iteration
+/// changes move too, by [`HOIST_READ_MAX_DWORDS`] (`Module::hoist`).
 pub const HOIST: u32 = 512;
 /// The legacy multiplies (`0 × anything = +0`, `lower.rs` `legacy_mul`: a
 /// multiply, two compares with zero, an `or` and a `select`) whose
@@ -134,6 +139,12 @@ const HOIST_HANDLE_MAX_BLOCKS: usize = 8;
 /// [`HOIST`] moves the heap handles of a loop only where it has at most this
 /// many to move.
 const HOIST_HANDLE_MAX: usize = 2;
+/// [`HOIST`] moves the title's own buffer reads out of a loop (in a program
+/// that stores to no buffer) only while the dwords of them the program uses
+/// come to at most this many: each is then live across the whole loop in
+/// place of being read again each iteration, so a loop that reads many
+/// keeps most of them (the registers of a large loop stay as they were).
+const HOIST_READ_MAX_DWORDS: u32 = 16;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -566,7 +577,7 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
+            for round in 0..4 {
                 let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                     let effects = effects.as_deref().expect("effects computed");
                     self.merge(passes, effects)
@@ -577,7 +588,9 @@ impl Module {
                     changed |= self.fold_ranges();
                 }
                 if passes & HOIST != 0 {
-                    changed |= self.hoist();
+                    // The title's reads in the first round only: each
+                    // round's budget would otherwise add to the last's.
+                    changed |= self.hoist(round == 0);
                 }
                 if passes & FPCLASS != 0 {
                     changed |= self.fold_fp_classes();
@@ -2662,15 +2675,27 @@ impl Module {
     /// iteration runs whose index no iteration changes, where there are at
     /// most [`HOIST_HANDLE_MAX`] of them: a handle live across a small loop
     /// in place of one made each iteration, and never more, so a large
-    /// shader's registers stay as they were. Returns whether anything moved.
-    fn hoist(&mut self) -> bool {
+    /// shader's registers stay as they were.
+    ///
+    /// With `reads`, in a program that stores to no buffer (as [`FIXED`]:
+    /// no buffer read's place then changes while it runs), also the title's
+    /// own buffer reads of blocks every iteration runs whose place no
+    /// iteration changes, through a handle made before the loop that is a
+    /// binding's or one the program reads through on every way to the loop
+    /// (so the moved read, run once more where the loop is left before its
+    /// block, reads through a view the program reads anyway; a buffer read
+    /// out of its view's bounds gives 0 and has no effect). Those of fewest
+    /// used dwords first, while the dwords used of all moved come to at most
+    /// [`HOIST_READ_MAX_DWORDS`]. Returns whether anything moved.
+    fn hoist(&mut self, reads: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let ff = self.fixed_funcs();
         let tables = ff.binding.is_some() && ff.buf_load.iter().any(|&l| l);
         let heap = self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap");
-        if !tables && heap.is_none() {
+        let general = reads && ff.buf_load.iter().any(|&l| l) && !self.stores_to_buffers();
+        if !tables && heap.is_none() && !general {
             return false;
         }
         let heap_handle = |m: &Self, i: u32| -> bool {
@@ -2746,6 +2771,44 @@ impl Module {
                 block_of[i as usize] = b;
             }
         }
+        // For the title's reads: per handle, the blocks that read through
+        // it; per value, the dwords of it the program uses (bit `k`: an
+        // extract of field `k`; bit 7: any other use, as all four).
+        let mut read_blocks: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        let mut used = Vec::new();
+        if general {
+            used = vec![0u8; self.insts.len()];
+            for &b in &tree.order {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    let op = &self.insts[i as usize].op;
+                    if let Op::Call(f, args) = op
+                        && ff.buf_load[*f as usize]
+                        && let Some(&V::Inst(h)) = args.get(1)
+                    {
+                        read_blocks.entry(h).or_default().push(b);
+                    }
+                    if let Op::Extract(V::Inst(o), k) = *op {
+                        used[o as usize] |= if k < 7 { 1 << k } else { 0x80 };
+                    } else {
+                        for_each_operand(op, |v| {
+                            if let V::Inst(o) = v {
+                                used[o as usize] |= 0x80;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let dwords = |u: u8| if u & 0x80 != 0 { 4 } else { u.count_ones() };
+        // A handle made from a binding, or read through in a block that
+        // dominates `pre_b`.
+        let read_before = |m: &Self, h: u32, pre_b: usize| -> bool {
+            let bound = matches!(&m.insts[h as usize].op, Op::Call(f, args)
+                if Some(*f) == ff.annotate
+                    && matches!(args.get(1), Some(&V::Inst(c))
+                        if matches!(m.insts[c as usize].op, Op::Call(g, _) if Some(g) == ff.binding)));
+            bound || read_blocks.get(&h).is_some_and(|bs| bs.iter().any(|&b| dominates(b, pre_b)))
+        };
         let mut changed = false;
         for lp in &loops {
             // The preheader: the one way in from outside, by a plain branch.
@@ -2769,8 +2832,87 @@ impl Module {
                         continue;
                     }
                     let mark = moved.len();
-                    if !self.hoist_chain(i, &lp.body, &block_of, &ff, &mut state, &mut moved, 0) {
+                    if !self.hoist_chain(i, &lp.body, &block_of, &ff, &mut state, &mut moved, 0, false)
+                    {
                         // Operands of a read that stays stay with it.
+                        for o in moved.drain(mark..) {
+                            state.remove(&o);
+                        }
+                    }
+                }
+            }
+            // The title's reads, per place (the reads of one place in the
+            // loop, in its branches too, are one read once one is made
+            // before it: [`FIXED`] gives the others its result). A place
+            // moves where it saves a read each iteration: it is read in a
+            // block every iteration runs, or in more than one block. Most
+            // reads saved per used dword first, within the budget.
+            if general {
+                let mut keys: FxHashMap<u32, Option<u64>> = FxHashMap::default();
+                // Per place: reads, whether one runs every iteration, the
+                // dwords used, the read to move.
+                let mut places: FxHashMap<u64, (u32, bool, u8, u32)> = FxHashMap::default();
+                let mut firsts = Vec::new();
+                for &b in &tree.order {
+                    if !lp.body[b] {
+                        continue;
+                    }
+                    let every_iteration = lp.latches.iter().all(|&l| dominates(b, l));
+                    for &i in &self.blocks[b].body {
+                        if state.get(&i) == Some(&true)
+                            || !self.fixed_read(i, true, &ff)
+                            || self.fixed_read(i, false, &ff)
+                        {
+                            continue;
+                        }
+                        let Op::Call(_, args) = &self.insts[i as usize].op else {
+                            continue;
+                        };
+                        let Some(&V::Inst(h)) = args.get(1) else {
+                            continue;
+                        };
+                        if block_of[h as usize] == usize::MAX
+                            || lp.body[block_of[h as usize]]
+                            || !read_before(self, h, pre_b)
+                        {
+                            continue;
+                        }
+                        let Some(key) = self.place_key(i, &lp.body, &block_of, &mut keys, 0)
+                        else {
+                            continue;
+                        };
+                        let p = places.entry(key).or_insert_with(|| {
+                            firsts.push(key);
+                            (0, false, 0, i)
+                        });
+                        p.0 += 1;
+                        p.2 |= used[i as usize];
+                        if every_iteration && !p.1 {
+                            p.1 = true;
+                            p.3 = i;
+                        }
+                    }
+                }
+                let mut wanted: Vec<(u32, u32, u32)> = firsts
+                    .iter()
+                    .filter_map(|k| {
+                        let &(reads, every_iteration, mask, i) = &places[k];
+                        let (saved, n) = (reads + u32::from(every_iteration), dwords(mask));
+                        (saved >= 2 && n > 0).then_some((saved, n, i))
+                    })
+                    .collect();
+                // Most saved per dword: `a/b > c/d` as `a·d > c·b`.
+                wanted.sort_by(|a, b| (b.0 * a.1).cmp(&(a.0 * b.1)).then(a.1.cmp(&b.1)));
+                let mut spent = 0;
+                for (_, n, i) in wanted {
+                    if spent + n > HOIST_READ_MAX_DWORDS {
+                        continue;
+                    }
+                    let mark = moved.len();
+                    if self.hoist_chain(i, &lp.body, &block_of, &ff, &mut state, &mut moved, 0, true)
+                    {
+                        spent += n;
+                    } else {
                         for o in moved.drain(mark..) {
                             state.remove(&o);
                         }
@@ -2800,6 +2942,7 @@ impl Module {
                             &mut try_state,
                             &mut try_moved,
                             0,
+                            false,
                         );
                         if !ok {
                             for o in try_moved.drain(mark..) {
@@ -2831,12 +2974,67 @@ impl Module {
         changed
     }
 
+    /// [`HOIST`]: a hash of what the loop-invariant instruction `i` of loop
+    /// `body` computes: its operation over the values made before the loop
+    /// and over those its operands in the loop compute, so the same read of
+    /// one place in two blocks has one key. `None` where an operand in the
+    /// loop is not a [`Self::hoistable_op`] (a join, a read). Only which
+    /// reads [`Self::hoist`] picks depends on it: two places of one key are
+    /// one read only where [`REUSE`] and [`FIXED`] find them the same.
+    fn place_key(
+        &self,
+        i: u32,
+        body: &[bool],
+        block_of: &[usize],
+        memo: &mut FxHashMap<u32, Option<u64>>,
+        depth: u32,
+    ) -> Option<u64> {
+        if let Some(&k) = memo.get(&i) {
+            return k;
+        }
+        memo.insert(i, None);
+        let inst = &self.insts[i as usize];
+        let mut h = FxHasher::default();
+        h.add(u64::from(inst.ty.0));
+        let head = match &inst.op {
+            Op::Bin(op, ..) => Some(u64::from(*op as u8)),
+            Op::Cast(op, _) => Some(0x100 | u64::from(*op as u8)),
+            Op::Call(f, _) => Some(0x200 | u64::from(*f)),
+            _ => None,
+        };
+        let key = (depth < 32 && head.is_some() && (depth == 0 || self.hoistable_op(i)))
+            .then(|| {
+                h.add(head?);
+                let mut operands = Vec::new();
+                for_each_operand(&inst.op, |v| operands.push(v));
+                for v in operands {
+                    match v {
+                        V::Inst(o) if block_of[o as usize] == usize::MAX => return None,
+                        V::Inst(o) if body[block_of[o as usize]] => {
+                            h.add(1);
+                            h.add(self.place_key(o, body, block_of, memo, depth + 1)?);
+                        }
+                        v => {
+                            h.add(2);
+                            v.hash(&mut h);
+                        }
+                    }
+                }
+                Some(h.finish())
+            })
+            .flatten();
+        memo.insert(i, key);
+        key
+    }
+
     /// [`HOIST`]: whether instruction `i` can be had in the preheader of
     /// the loop `body`: defined outside the loop (it then dominates the
     /// preheader, as it dominates its uses in the loop), or a read of the
     /// host's tables or a [`Self::hoistable_op`] whose operands can. What
     /// moves is pushed onto `moved`, operands first. `state`: per
     /// instruction seen, whether it moves (false while it is being seen).
+    /// `read`: `i` itself is a read [`Self::hoist`] has found may move (none
+    /// of its operands is taken as one).
     #[allow(clippy::too_many_arguments)]
     fn hoist_chain(
         &self,
@@ -2847,6 +3045,7 @@ impl Module {
         state: &mut FxHashMap<u32, bool>,
         moved: &mut Vec<u32>,
         depth: u32,
+        read: bool,
     ) -> bool {
         let b = block_of[i as usize];
         if b == usize::MAX {
@@ -2860,13 +3059,13 @@ impl Module {
         }
         state.insert(i, false);
         let ok = depth < 32
-            && (self.hoistable_op(i) || self.fixed_read(i, false, ff))
+            && (read || self.hoistable_op(i) || self.fixed_read(i, false, ff))
             && {
                 let mut operands = Vec::new();
                 for_each_operand(&self.insts[i as usize].op, |v| operands.push(v));
                 operands.into_iter().all(|v| match v {
                     V::Inst(o) => {
-                        self.hoist_chain(o, body, block_of, ff, state, moved, depth + 1)
+                        self.hoist_chain(o, body, block_of, ff, state, moved, depth + 1, false)
                     }
                     _ => true,
                 })
@@ -4994,6 +5193,11 @@ mod tests {
         heap: V,
         ann: V,
         props_ty: Ty,
+        /// A view the program only reads (`t2`), and `dx.op.textureStore.i32`
+        /// with a texture (`u3`) to store to.
+        srv: V,
+        tex_store: V,
+        texture: V,
     }
 
     fn hoist_kit() -> HoistKit {
@@ -5029,6 +5233,13 @@ mod tests {
         let heap_fty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
         m.ptr(heap_fty);
         let heap = m.function("dx.op.createHandleFromHeap", heap_fty, Some(Attr::ReadNone), false);
+        let tex_fty = m.func_ty(
+            void,
+            vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i8t],
+        );
+        m.ptr(tex_fty);
+        let tex_store =
+            m.function("dx.op.textureStore.i32", tex_fty, Some(Attr::NoUnwind), false);
         let entry = m.new_block();
         let handle = |m: &mut Module, slot: u32, space: u32, class: u8| {
             let (r, s, c) = (m.i32(slot), m.i32(space), m.i8(class));
@@ -5041,6 +5252,8 @@ mod tests {
         };
         let table = handle(&mut m, u32::from(SLOT_SHIFTS), ROOT_CBV_SPACE, 0);
         let uav = handle(&mut m, 1, 0, 1);
+        let srv = handle(&mut m, 2, 0, 0);
+        let texture = handle(&mut m, 3, 0, 1);
         HoistKit {
             m,
             i32t,
@@ -5053,6 +5266,9 @@ mod tests {
             heap,
             ann,
             props_ty,
+            srv,
+            tex_store,
+            texture,
         }
     }
 
@@ -5109,6 +5325,16 @@ mod tests {
                 (self.m.i32(140), self.m.i32(0), self.m.undef(self.i32t), self.m.i8(1), self.m.i32(4));
             let uav = self.uav;
             self.m.call(block, self.store, vec![op, uav, off, u, v, v, v, v, mask, align]);
+        }
+        /// Keeps `v` by a store to the texture: no buffer store.
+        fn keep_tex(&mut self, block: usize, v: V) {
+            let (op, zero, mask) = (self.m.i32(67), self.m.i32(0), self.m.i8(1));
+            let (tex, texture) = (self.tex_store, self.texture);
+            self.m.call(block, tex, vec![op, texture, zero, zero, zero, v, v, v, v, mask]);
+        }
+        /// The blocks of the reads the texture stores of `block` keep.
+        fn kept_tex(&self, block: usize) -> Vec<usize> {
+            stores(&self.m, block).into_iter().map(|a| self.block_of(a[5])).collect()
         }
         /// A loop `head` (a counter from 0 below 10) branched to from
         /// `from`, leaving to `exit`; `latch` is `head` unless given.
@@ -5241,11 +5467,11 @@ mod tests {
         k.m.set_phi(j, vec![(zero, entry), (next, latch)]);
         k.m.terminate(exit, Term::Ret);
         // The pass alone: the CFG clean-up would fold the plain branches.
-        assert!(k.m.hoist());
+        assert!(k.m.hoist(true));
         let kept: Vec<V> = stores(&k.m, inner).into_iter().map(|a| a[4]).collect();
         assert_eq!(k.block_of(kept[0]), entry, "invariant in both loops: before the outer");
         assert_eq!(k.block_of(kept[1]), inner_pre, "varies with the outer loop: before the inner");
-        assert!(!k.m.hoist(), "nothing more to move");
+        assert!(!k.m.hoist(true), "nothing more to move");
         k.m.optimise(ALL);
         k.m.write();
     }
@@ -5279,7 +5505,7 @@ mod tests {
                 last = b;
             }
             k.m.terminate(last, Term::Ret);
-            assert!(k.m.hoist());
+            assert!(k.m.hoist(true));
             let at = |k: &HoistKit, b: usize| k.block_of(stores(&k.m, b)[0][4]);
             (at(&k, head), at(&k, side), entry, side)
         };
@@ -5371,6 +5597,151 @@ mod tests {
         assert_eq!(build(HOIST_HANDLE_MAX + 1, 0), (0, HOIST_HANDLE_MAX + 2, 1));
         // A loop of more than eight blocks (3 + 2 x 4) keeps its handles.
         assert_eq!(build(1, HOIST_HANDLE_MAX_BLOCKS / 2), (0, 2, 1));
+    }
+
+    /// A loop reading the read-only view at an offset made in the loop of
+    /// a value read before it, and at the counter; each kept by a texture
+    /// store, and with `buffer_store` one store to a buffer after the loop.
+    fn title_read_loop(buffer_store: bool) -> (HoistKit, usize, usize) {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let srv = k.srv;
+        let zero = k.m.i32(0);
+        let base = k.read(entry, srv, zero);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let i = k.counter(entry, head, head, exit);
+        let sixteen = k.m.i32(16);
+        let off = k.m.bin(head, Bin::Add, base, sixteen);
+        let invariant = k.read(head, srv, off);
+        k.keep_tex(head, invariant);
+        let varying = k.read(head, srv, i);
+        k.keep_tex(head, varying);
+        if buffer_store {
+            k.keep(exit, base);
+        }
+        k.m.terminate(exit, Term::Ret);
+        (k, entry, head)
+    }
+
+    /// [`HOIST`] of the title's reads: in a program that stores only to
+    /// textures, a read every iteration runs of a place no iteration
+    /// changes is made before the loop, with the sum of its offset; one at
+    /// the counter stays. A store to any buffer keeps both, and so does a
+    /// round other than the first.
+    #[test]
+    fn hoist_moves_title_reads_where_the_program_stores_to_no_buffer() {
+        let (mut k, entry, head) = title_read_loop(false);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.kept_tex(head), vec![entry, head], "texture stores alias no buffer read");
+        assert_eq!(chain_ops(&k.m, head).0, 1, "only the counter's read stays");
+
+        let (mut k, _, head) = title_read_loop(true);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.kept_tex(head), vec![head, head], "a buffer store keeps the reads");
+
+        let (mut k, entry, head) = title_read_loop(false);
+        assert!(!k.m.hoist(false), "not the first round: the title's reads stay");
+        assert!(k.m.hoist(true));
+        assert_eq!(k.kept_tex(head), vec![entry, head]);
+    }
+
+    /// One place of the read-only view read in both arms of a branch in the
+    /// loop is read once, before it; a place read in one arm only (a read
+    /// some iterations make, none saved) stays there.
+    #[test]
+    fn hoist_moves_a_title_place_read_in_two_branches_once() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let srv = k.srv;
+        let zero = k.m.i32(0);
+        let base = k.read(entry, srv, zero);
+        let (head, left, right, latch, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        let i = k.counter(entry, head, latch, exit);
+        let c = k.m.cmp(head, pred::EQ, i, zero);
+        k.m.terminate(head, Term::CondBr(c, left, right));
+        let (sixteen, thirty_two) = (k.m.i32(16), k.m.i32(32));
+        for arm in [left, right] {
+            let off = k.m.bin(arm, Bin::Add, base, sixteen);
+            let both = k.read(arm, srv, off);
+            k.keep_tex(arm, both);
+            k.m.terminate(arm, Term::Br(latch));
+        }
+        let off = k.m.bin(left, Bin::Add, base, thirty_two);
+        let lone = k.read(left, srv, off);
+        k.keep_tex(left, lone);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.kept_tex(left), vec![entry, left]);
+        assert_eq!(k.kept_tex(right), vec![entry]);
+        assert_eq!(chain_ops(&k.m, entry).0, 2, "the base and the one place of both arms");
+        assert_eq!(chain_ops(&k.m, right).0, 0);
+    }
+
+    /// Of more title reads every iteration runs than the budget, those of
+    /// [`HOIST_READ_MAX_DWORDS`] dwords move and the rest stay.
+    #[test]
+    fn hoist_moves_title_reads_only_within_the_dword_budget() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let srv = k.srv;
+        let zero = k.m.i32(0);
+        let base = k.read(entry, srv, zero);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.counter(entry, head, head, exit);
+        let n = HOIST_READ_MAX_DWORDS + 3;
+        for x in 1..=n {
+            let kx = k.m.i32(x * 4);
+            let off = k.m.bin(head, Bin::Add, base, kx);
+            let r = k.read(head, srv, off);
+            k.keep_tex(head, r);
+        }
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let kept = k.kept_tex(head);
+        let moved = kept.iter().filter(|&&b| b == entry).count() as u32;
+        assert_eq!(moved, HOIST_READ_MAX_DWORDS, "one dword each: the budget's worth moves");
+        assert_eq!(chain_ops(&k.m, head).0 as u32, n - HOIST_READ_MAX_DWORDS);
+    }
+
+    /// A title read through a heap handle made before the loop moves only
+    /// where the program reads through that handle on every way to the
+    /// loop: else the view may be one no run of the program reads.
+    #[test]
+    fn hoist_moves_title_reads_only_through_views_read_before_the_loop() {
+        let build = |read_first: bool| {
+            let mut k = hoist_kit();
+            let entry = k.entry;
+            let index = k.any(entry, 0);
+            let (op, f) = (k.m.i32(218), k.m.bool(false));
+            let heap = k.heap;
+            let h = k.m.call(entry, heap, vec![op, index, f, f]);
+            let (op, k11, k0) = (k.m.i32(216), k.m.i32(11), k.m.i32(0));
+            let props = k.m.aggregate(k.props_ty, &[k11, k0]);
+            let ann = k.ann;
+            let h = k.m.call(entry, ann, vec![op, h, props]);
+            if read_first {
+                let first = k.read(entry, h, k0);
+                k.keep_tex(entry, first);
+            }
+            let (head, exit) = (k.m.new_block(), k.m.new_block());
+            k.counter(entry, head, head, exit);
+            let sixteen = k.m.i32(16);
+            let r = k.read(head, h, sixteen);
+            k.keep_tex(head, r);
+            k.m.terminate(exit, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            (k.kept_tex(head), entry, head)
+        };
+        let (kept, _, head) = build(false);
+        assert_eq!(kept, vec![head], "a view only the loop reads: the read stays");
+        let (kept, entry, _) = build(true);
+        assert_eq!(kept, vec![entry], "a view read before the loop: the read moves");
     }
 
     /// `lower.rs` `v_max_i32` / `v_min_i32`: `select(a p b, a, b)`.
