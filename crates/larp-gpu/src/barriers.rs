@@ -1309,17 +1309,65 @@ fn hold_into(list: &crate::host::Recorder, read: &mut Read) {
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(list, &[Transition { resource, subresource, before, after }]);
+}
+
+/// A legacy transition of the title's: title texture `resource`, one
+/// subresource or all (`u32::MAX`), from state `before` to `after`.
+#[derive(Clone, Copy)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// The legacy transitions of one `ResourceBarrier` call of the title's,
+/// in its order, as [`title_transition`] records each: one `Barrier` call
+/// for them all where there was one a transition. Each is SyncBefore and
+/// SyncAfter ALL (it waits for all work before it and holds all work
+/// after), as the title's one call asked for them together. A texture a
+/// transition of the call names again starts another `Barrier` call
+/// ([`transition_runs`]): D3D12 takes no two barriers of one subresource
+/// in one call, and the second is ordered after the first so.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    let records: Vec<TextureRecord> = transitions
+        .iter()
+        .map(|t| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(t.before), state_layout(t.after)],
+            resource: t.resource,
+            sub: [t.subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        })
+        .collect();
+    for run in transition_runs(transitions.iter().map(|t| t.resource)) {
+        let group = Group { kind: GROUP_TEXTURE, count: run.len() as u32, records: records[run].as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
+}
+
+/// The runs of `resources` (in order) that go to one `Barrier` call each:
+/// a run ends ahead of a resource it already names, and at
+/// [`MOST_RECORDS`] entries (the most of a group [`read`] takes).
+fn transition_runs(resources: impl Iterator<Item = usize>) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut named: Vec<usize> = Vec::new();
+    let mut start = 0;
+    for (i, resource) in resources.enumerate() {
+        if named.contains(&resource) || named.len() == MOST_RECORDS as usize {
+            runs.push(start..i);
+            named.clear();
+            start = i;
+        }
+        named.push(resource);
+    }
+    if !named.is_empty() {
+        runs.push(start..start + named.len());
+    }
+    runs
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -2379,6 +2427,37 @@ mod tests {
                 *log.ops.lock().unwrap(),
                 vec![op(Wait::CopyBefore.global()), MockListPixOp::SetMarker("next".to_owned())]
             );
+        }
+    }
+
+    #[test]
+    fn a_legacy_calls_transitions_are_one_call_but_where_a_texture_comes_again() {
+        let runs = |r: &[usize]| transition_runs(r.iter().copied());
+        assert_eq!(runs(&[]), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(runs(&[0xa]), vec![0..1]);
+        // Disjoint textures: one call.
+        assert_eq!(runs(&[0xa, 0xb, 0xc]), vec![0..3]);
+        // A texture again (L1 -> L2, then L2 -> L3): never two of one texture
+        // in one call, the second after the first.
+        assert_eq!(runs(&[0xa, 0xb, 0xa, 0xc]), vec![0..2, 2..4]);
+        assert_eq!(runs(&[0xa, 0xa, 0xa]), vec![0..1, 1..2, 2..3]);
+        assert_eq!(runs(&[0xa, 0xb, 0xb, 0xa]), vec![0..2, 2..4]);
+        // At most a group's records a call.
+        let many: Vec<usize> = (1..=2100).collect();
+        assert_eq!(runs(&many), vec![0..1024, 1024..2048, 2048..2100]);
+        // Every transition in exactly one run, in order.
+        let mixed = [1, 2, 3, 1, 4, 5, 4, 1, 6];
+        let r = runs(&mixed);
+        assert_eq!(r.first().unwrap().start, 0);
+        assert_eq!(r.last().unwrap().end, mixed.len());
+        for w in r.windows(2) {
+            assert_eq!(w[0].end, w[1].start);
+        }
+        for run in &r {
+            let named = &mixed[run.clone()];
+            for (i, x) in named.iter().enumerate() {
+                assert!(!named[..i].contains(x), "{named:?}");
+            }
         }
     }
 }
