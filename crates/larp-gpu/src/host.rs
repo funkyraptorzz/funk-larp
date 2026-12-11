@@ -1842,13 +1842,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
             .name("larp-reaper".into())
             .spawn(move || {
                 background_thread();
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Normal priority (after MiniXS 429399a / LarpCeption@009337a): at
+                // BELOW_NORMAL the reaper starves under heavy subrender worker load,
+                // fills its bounded queue and delays VRAM/COM drops (and the senders
+                // then release inline on their own hot threads).
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
