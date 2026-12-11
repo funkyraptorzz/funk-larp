@@ -296,6 +296,12 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Host threadgroup dimensions `[x, y, z]` (if compute or mesh), used by
+    /// [`opt::RANGE`] to bound `threadIdInGroup` / `flattenedThreadIdInGroup`.
+    pub(crate) host_threads: Option<[u32; 3]>,
+    /// Required host wave size (if set), used by [`opt::RANGE`] to bound
+    /// `waveGetLaneIndex`.
+    pub(crate) wave_size: Option<u32>,
 }
 
 impl Module {

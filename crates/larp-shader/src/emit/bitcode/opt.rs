@@ -135,10 +135,10 @@ const CHEAP_REUSE_BLOCK_THRESHOLD: usize = 256;
 const CHEAP_REUSE_MAX_DEPTH: u32 = 2;
 /// [`HOIST`] moves heap handles only out of loops of at most this many
 /// blocks.
-const HOIST_HANDLE_MAX_BLOCKS: usize = 8;
+const HOIST_HANDLE_MAX_BLOCKS: usize = 24;
 /// [`HOIST`] moves the heap handles of a loop only where it has at most this
 /// many to move.
-const HOIST_HANDLE_MAX: usize = 2;
+const HOIST_HANDLE_MAX: usize = 4;
 /// [`HOIST`] moves the title's own buffer reads out of a loop (in a program
 /// that stores to no buffer) only while the dwords of them the program uses
 /// come to at most this many: each is then live across the whole loop in
@@ -410,6 +410,7 @@ enum KnownUndo {
 /// instruction loops compare integer IDs instead of matching `dx.op.` strings.
 struct FixedFuncs {
     buf_load: Vec<bool>,
+    cbv_load: Vec<bool>,
     annotate: Option<u32>,
     binding: Option<u32>,
 }
@@ -418,6 +419,14 @@ struct FixedFuncs {
 struct RangeFuncs {
     /// Per function: `dx.op.binary` on integers ([`Module::binary_funcs`]).
     binary: Vec<bool>,
+    /// `dx.op.threadIdInGroup.i32` (opcode 95).
+    thread_id_in_group: Option<u32>,
+    /// `dx.op.flattenedThreadIdInGroup.i32` (opcode 96).
+    flat_thread_id: Option<u32>,
+    /// `dx.op.waveGetLaneIndex` (opcode 112).
+    wave_lane: Option<u32>,
+    /// `dx.op.unaryBits.i32` (opcode 31 `countbits`).
+    unary_bits: Option<u32>,
     fixed: FixedFuncs,
 }
 
@@ -1075,19 +1084,21 @@ impl Module {
 
     fn fixed_funcs(&self) -> FixedFuncs {
         let mut buf_load = Vec::with_capacity(self.funcs.len());
+        let mut cbv_load = Vec::with_capacity(self.funcs.len());
         let mut annotate = None;
         let mut binding = None;
         for (idx, f) in self.funcs.iter().enumerate() {
             let name = f.name.as_str();
             let short = name.strip_prefix("dx.op.").unwrap_or(name);
             buf_load.push(short.starts_with("rawBufferLoad") || short.starts_with("bufferLoad"));
+            cbv_load.push(short.starts_with("cbufferLoadLegacy"));
             if name == "dx.op.annotateHandle" {
                 annotate = Some(idx as u32);
             } else if name == "dx.op.createHandleFromBinding" {
                 binding = Some(idx as u32);
             }
         }
-        FixedFuncs { buf_load, annotate, binding }
+        FixedFuncs { buf_load, cbv_load, annotate, binding }
     }
 
     /// Whether `i` is a buffer read [`Self::fixed_read`] takes: with `every`,
@@ -2516,6 +2527,37 @@ impl Module {
                 }
                 r.unwrap_or(full)
             }
+            Op::Call(f, ref args) => {
+                if Some(f) == rf.thread_id_in_group
+                    && args.len() == 2
+                    && self.int_k(args[0]) == Some((32, 95))
+                    && let (Some(t), Some((_, d))) = (self.host_threads, self.int_k(args[1]))
+                    && d < 3
+                {
+                    (0, u64::from(t[d as usize].saturating_sub(1)).min(all))
+                } else if Some(f) == rf.flat_thread_id
+                    && !args.is_empty()
+                    && self.int_k(args[0]) == Some((32, 96))
+                    && let Some([x, y, z]) = self.host_threads
+                {
+                    let total = u64::from(x) * u64::from(y) * u64::from(z);
+                    (0, total.saturating_sub(1).min(all))
+                } else if Some(f) == rf.wave_lane
+                    && !args.is_empty()
+                    && self.int_k(args[0]) == Some((32, 112))
+                {
+                    let w = u64::from(self.wave_size.unwrap_or(64));
+                    (0, w.saturating_sub(1).min(all))
+                } else if Some(f) == rf.unary_bits
+                    && args.len() == 2
+                    && self.int_k(args[0]) == Some((32, 31))
+                {
+                    // countbits returns 0..=32.
+                    (0, 32u64.min(all))
+                } else {
+                    full
+                }
+            }
             _ => full,
         };
         debug_assert!(r.0 <= r.1 && r.1 <= all);
@@ -2588,6 +2630,157 @@ impl Module {
         }
     }
 
+    fn range_funcs(&self) -> RangeFuncs {
+        let mut thread_id_in_group = None;
+        let mut flat_thread_id = None;
+        let mut wave_lane = None;
+        let mut unary_bits = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            match f.name.as_str() {
+                "dx.op.threadIdInGroup.i32" => thread_id_in_group = Some(idx as u32),
+                "dx.op.flattenedThreadIdInGroup.i32" => flat_thread_id = Some(idx as u32),
+                "dx.op.waveGetLaneIndex" => wave_lane = Some(idx as u32),
+                "dx.op.unaryBits.i32" => unary_bits = Some(idx as u32),
+                _ => {}
+            }
+        }
+        RangeFuncs {
+            binary: self.binary_funcs(),
+            thread_id_in_group,
+            flat_thread_id,
+            wave_lane,
+            unary_bits,
+            fixed: self.fixed_funcs(),
+        }
+    }
+
+    /// [`RANGE`]: refine a variable's span from a dominating branch comparison
+    /// `lhs p rhs` holding (`p` already negated on the false branch).
+    fn refine_branch_span(
+        &self,
+        spans: &[Option<Span>],
+        cond: V,
+        holds: bool,
+    ) -> Option<(u32, Span)> {
+        let V::Inst(ci) = cond else { return None };
+        let Op::Cmp(raw_p, lhs, rhs) = self.insts[ci as usize].op else {
+            return None;
+        };
+        if !(pred::EQ..=pred::SLE).contains(&raw_p) {
+            return None;
+        }
+        let p = if holds { raw_p } else { opposite(raw_p) };
+        let (v, p, k) = match (self.int_k(lhs), self.int_k(rhs)) {
+            (None, Some((bits, k))) => (lhs, p, (bits, k)),
+            (Some((bits, k)), None) => {
+                let flipped = match p {
+                    pred::IULT => pred::IUGT,
+                    pred::IULE => pred::IUGE,
+                    pred::IUGT => pred::IULT,
+                    pred::IUGE => pred::IULE,
+                    pred::SLT => pred::SGT,
+                    pred::SLE => pred::SGE,
+                    pred::SGT => pred::SLT,
+                    pred::SGE => pred::SLE,
+                    other => other,
+                };
+                (rhs, flipped, (bits, k))
+            }
+            _ => return None,
+        };
+        let V::Inst(vi) = v else { return None };
+        let (bits, k) = k;
+        let all = mask(bits);
+        let half = all >> 1;
+        let (lo, hi) = self.span_of(spans, v)?;
+        let (nlo, nhi) = match p {
+            pred::EQ => (lo.max(k), hi.min(k)),
+            pred::NE => {
+                if k == lo {
+                    (lo.saturating_add(1), hi)
+                } else if k == hi && hi > 0 {
+                    (lo, hi - 1)
+                } else {
+                    return None;
+                }
+            }
+            pred::IULT => (lo, hi.min(k.checked_sub(1)?)),
+            pred::IULE => (lo, hi.min(k)),
+            pred::IUGT => (lo.max(k.checked_add(1)?), hi),
+            pred::IUGE => (lo.max(k), hi),
+            // Signed comparisons tighten safely when both operand and constant are non-negative.
+            pred::SLT if hi <= half && k <= half => (lo, hi.min(k.checked_sub(1)?)),
+            pred::SLE if hi <= half && k <= half => (lo, hi.min(k)),
+            pred::SGT if k <= half => (lo.max(k.checked_add(1)?), hi.min(half)),
+            pred::SGE if k <= half => (lo.max(k), hi.min(half)),
+            _ => return None,
+        };
+        if nlo <= nhi && (nlo, nhi) != (lo, hi) {
+            Some((vi, (nlo, nhi)))
+        } else {
+            None
+        }
+    }
+
+    /// [`RANGE`]: per-block DFS step for [`Self::fold_ranges`], applying
+    /// single-predecessor branch refinements to the dominated subtree.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_ranges_block(
+        &mut self,
+        b: usize,
+        tree: &Tree,
+        rf: &RangeFuncs,
+        spans: &mut [Option<Span>],
+        repl: &mut [Option<V>],
+        changed: &mut bool,
+    ) {
+        for k in 0..self.blocks[b].phis.len() {
+            let p = self.blocks[b].phis[k];
+            map_operands(&mut self.insts[p as usize].op, |v| resolve(repl, v));
+            spans[p as usize] = self.span(spans, p, rf);
+        }
+        let body = std::mem::take(&mut self.blocks[b].body);
+        let mut kept = Vec::with_capacity(body.len());
+        for i in body {
+            map_operands(&mut self.insts[i as usize].op, |v| resolve(repl, v));
+            if let Some(v) = self.span_fold(spans, i, rf) {
+                repl[i as usize] = Some(v);
+                *changed = true;
+                continue;
+            }
+            spans[i as usize] = self.span(spans, i, rf);
+            kept.push(i);
+        }
+        self.blocks[b].body = kept;
+        if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+            self.blocks[b].term = Some(Term::CondBr(resolve(repl, c), t, f));
+        }
+        let branch = match self.blocks[b].term {
+            Some(Term::CondBr(c, t, f)) if t != f => Some((c, t, f)),
+            _ => None,
+        };
+        for &child in &tree.children[b] {
+            let refined = if let Some((c, t, f)) = branch
+                && tree.preds[child].len() == 1
+                && tree.preds[child][0] == b
+                && (child == t || child == f)
+            {
+                self.refine_branch_span(spans, c, child == t)
+            } else {
+                None
+            };
+            let saved = refined.map(|(vi, s)| {
+                let prev = spans[vi as usize];
+                spans[vi as usize] = Some(s);
+                (vi, prev)
+            });
+            self.fold_ranges_block(child, tree, rf, spans, repl, changed);
+            if let Some((vi, prev)) = saved {
+                spans[vi as usize] = prev;
+            }
+        }
+    }
+
     /// [`RANGE`]: one walk over the blocks, each after those that dominate
     /// it, noting each integer's interval and folding what the intervals
     /// decide. Returns whether anything changed.
@@ -2596,34 +2789,12 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
-        let rf = RangeFuncs { binary: self.binary_funcs(), fixed: self.fixed_funcs() };
+        let rf = self.range_funcs();
         let n = self.insts.len();
         let mut spans: Vec<Option<Span>> = vec![None; n];
         let mut repl: Vec<Option<V>> = vec![None; n];
         let mut changed = false;
-        for &b in &tree.order {
-            for k in 0..self.blocks[b].phis.len() {
-                let p = self.blocks[b].phis[k];
-                map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
-                spans[p as usize] = self.span(&spans, p, &rf);
-            }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
-                map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
-                if let Some(v) = self.span_fold(&spans, i, &rf) {
-                    repl[i as usize] = Some(v);
-                    changed = true;
-                    continue;
-                }
-                spans[i as usize] = self.span(&spans, i, &rf);
-                kept.push(i);
-            }
-            self.blocks[b].body = kept;
-            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
-            }
-        }
+        self.fold_ranges_block(0, &tree, &rf, &mut spans, &mut repl, &mut changed);
         if !changed {
             return false;
         }
@@ -2693,11 +2864,15 @@ impl Module {
         }
         let ff = self.fixed_funcs();
         let tables = ff.binding.is_some() && ff.buf_load.iter().any(|&l| l);
+        let has_cbv = ff.cbv_load.iter().any(|&l| l);
         let heap = self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap");
         let general = reads && ff.buf_load.iter().any(|&l| l) && !self.stores_to_buffers();
-        if !tables && heap.is_none() && !general {
+        if !tables && !has_cbv && heap.is_none() && !general {
             return false;
         }
+        let is_cbv_read = |m: &Self, i: u32| -> bool {
+            matches!(m.insts[i as usize].op, Op::Call(f, _) if ff.cbv_load[f as usize])
+        };
         let heap_handle = |m: &Self, i: u32| -> bool {
             let Op::Call(f, args) = &m.insts[i as usize].op else {
                 return false;
@@ -2824,16 +2999,26 @@ impl Module {
             let mut state: FxHashMap<u32, bool> = FxHashMap::default();
             let mut moved: Vec<u32> = Vec::new();
             for &b in &tree.order {
-                if !lp.body[b] || (large && !lp.latches.iter().all(|&l| dominates(b, l))) {
+                let every_iter = lp.latches.iter().all(|&l| dominates(b, l));
+                if !lp.body[b] || (large && !every_iter) {
                     continue;
                 }
                 for &i in &self.blocks[b].body {
-                    if !self.fixed_read(i, false, &ff) {
+                    let cbv = every_iter && is_cbv_read(self, i);
+                    if !self.fixed_read(i, false, &ff) && !cbv {
                         continue;
                     }
                     let mark = moved.len();
-                    if !self.hoist_chain(i, &lp.body, &block_of, &ff, &mut state, &mut moved, 0, false)
-                    {
+                    if !self.hoist_chain(
+                        i,
+                        &lp.body,
+                        &block_of,
+                        &ff,
+                        &mut state,
+                        &mut moved,
+                        0,
+                        cbv,
+                    ) {
                         // Operands of a read that stays stay with it.
                         for o in moved.drain(mark..) {
                             state.remove(&o);
@@ -5102,7 +5287,7 @@ mod tests {
                 (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
             k.m.terminate(entry, Term::Br(head));
             let i = k.m.phi(head, k.i32t);
-            let (zero, one, ten) = (k.m.i32(0), k.m.i32(1), k.m.i32(10));
+            let (zero, one, ten) = (k.m.i32(0), k.m.i32(1), k.m.i32((pad as u32 + 10).max(10)));
             for &slot in &slots[..invariant] {
                 let (_, r) = k.heap_read(head, slot);
                 k.keep(head, r);
@@ -5117,10 +5302,11 @@ mod tests {
             k.keep(side, r);
             // `pad` diamonds that each store (two blocks each, none fused).
             let mut last = side;
+            let pad_cond = k.any(entry, 99);
             for n in 0..pad as u32 {
                 let (arm, join) = (k.m.new_block(), k.m.new_block());
                 let kn = k.m.i32(n);
-                let c = k.m.cmp(last, pred::EQ, i, kn);
+                let c = k.m.cmp(last, pred::EQ, pad_cond, kn);
                 k.m.terminate(last, Term::CondBr(c, arm, join));
                 k.keep(arm, kn);
                 k.m.terminate(arm, Term::Br(join));
@@ -5191,6 +5377,91 @@ mod tests {
         assert!(!k.m.hoist(false), "not the first round: the title's reads stay");
         assert!(k.m.hoist(true));
         assert_eq!(k.kept_tex(head), vec![entry, head]);
+    }
+
+    #[test]
+    fn range_bounds_thread_id_wave_lane_and_countbits() {
+        let mut r = range_kit();
+        r.k.m.host_threads = Some([64, 1, 1]);
+        r.k.m.wave_size = Some(32);
+        let b = r.k.b;
+        let i32t = r.i32t;
+        let ft2 = r.k.m.func_ty(i32t, vec![i32t, i32t]);
+        let ft1 = r.k.m.func_ty(i32t, vec![i32t]);
+        let tid_f = r.k.m.function("dx.op.threadIdInGroup.i32", ft2, Some(Attr::ReadNone), false);
+        let lane_f = r.k.m.function("dx.op.waveGetLaneIndex", ft1, Some(Attr::ReadNone), false);
+        let bits_f = r.k.m.function("dx.op.unaryBits.i32", ft2, Some(Attr::ReadNone), false);
+        let (op95, zero, op112, op31) = (r.k.m.i32(95), r.k.m.i32(0), r.k.m.i32(112), r.k.m.i32(31));
+        let tid = r.k.m.call(b, tid_f, vec![op95, zero]);
+        let lane = r.k.m.call(b, lane_f, vec![op112]);
+        let any = r.any(0);
+        let cb = r.k.m.call(b, bits_f, vec![op31, any]);
+        let stride = r.k.m.i32(16);
+        let off = r.k.m.bin(b, Bin::Mul, tid, stride);
+        let c1 = r.clamp(b, 40, off, 0x7fff_ffc0);
+        let c2 = r.clamp(b, 40, lane, 31);
+        let c3 = r.clamp(b, 40, cb, 32);
+        r.keep(b, c1);
+        r.keep(b, c2);
+        r.keep(b, c3);
+        r.k.m.terminate(b, Term::Ret);
+        r.k.m.optimise(ALL);
+        r.k.m.write();
+        let kept: Vec<V> = stores(&r.k.m, b).into_iter().map(|s| s[0]).collect();
+        assert_eq!(kept, vec![off, lane, cb]);
+    }
+
+    #[test]
+    fn range_refines_spans_from_dominating_branch() {
+        let mut r = range_kit();
+        let entry = r.k.b;
+        let then_b = r.k.m.new_block();
+        let exit = r.k.m.new_block();
+        let x = r.any(0);
+        let limit = r.k.m.i32(1024);
+        let lt = r.k.m.cmp(entry, pred::IULT, x, limit);
+        r.k.m.terminate(entry, Term::CondBr(lt, then_b, exit));
+        let stride = r.k.m.i32(16);
+        let off = r.k.m.bin(then_b, Bin::Mul, x, stride);
+        let clamped = r.clamp(then_b, 40, off, 0x7fff_ffc0);
+        r.keep(then_b, clamped);
+        r.k.m.terminate(then_b, Term::Br(exit));
+        r.k.m.terminate(exit, Term::Ret);
+        r.k.m.optimise(ALL);
+        r.k.m.write();
+        // Inside `x < 1024`, `x * 16 <= 16368 <= 0x7fff_ffc0`, so the UMin clamp folds away.
+        let kept: Vec<V> = stores(&r.k.m, then_b).into_iter().map(|s| s[0]).collect();
+        assert_eq!(kept, vec![off]);
+    }
+
+    #[test]
+    fn hoist_moves_invariant_cbuffer_load_legacy_even_with_buffer_stores() {
+        let mut k = hoist_kit();
+        let entry = k.entry;
+        let i32t = k.i32t;
+        let i8t = k.m.int(8);
+        let p8 = k.m.ptr(i8t);
+        let ht = k.m.named_struct("dx.types.Handle", vec![p8]);
+        let cbv_ret = k.m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+        let cbv_ft = k.m.func_ty(cbv_ret, vec![i32t, ht, i32t]);
+        let cbv_f = k.m.function("dx.op.cbufferLoadLegacy.i32", cbv_ft, Some(Attr::ReadOnly), false);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        let i = k.counter(entry, head, head, exit);
+        let (op59, slot) = (k.m.i32(59), k.m.i32(4));
+        let cbv_h = k.srv;
+        let load = k.m.call(head, cbv_f, vec![op59, cbv_h, slot]);
+        let val = k.m.extract(head, load, 0);
+        let sum = k.m.bin(head, Bin::Add, val, i);
+        // Buffer store inside loop: CBV is still hardware read-only and must hoist.
+        k.keep(head, sum);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let is_cbv = |inst: u32| {
+            matches!(k.m.insts[inst as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.i32")
+        };
+        assert!(k.m.blocks[entry].body.iter().copied().any(is_cbv));
+        assert!(!k.m.blocks[head].body.iter().copied().any(is_cbv));
     }
 
     /// One place of the read-only view read in both arms of a branch in the
