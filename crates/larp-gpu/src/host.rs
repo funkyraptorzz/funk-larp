@@ -3703,6 +3703,11 @@ pub(crate) struct Recorder {
     /// A copy's `CopyAfter` wait, not yet recorded: [`HELD_NONE`], or
     /// which copies it is behind ([`HELD_COPY`], [`HELD_CONSTANTS`]).
     copy_after: std::sync::atomic::AtomicU8,
+    /// The bytes the buffer copies since the last recorded barrier read and
+    /// wrote, while `crate::barriers::HELD_COPY_SPANS` is held: a copy
+    /// disjoint from all of them needs no wait on them
+    /// (`crate::barriers::copy_before`). Read only while that is held.
+    spans: Mutex<Vec<crate::barriers::CopySpans>>,
 }
 
 /// Nothing held on a [`Recorder`].
@@ -3718,7 +3723,13 @@ pub(crate) const HELD_CONSTANTS: u8 = 2;
 
 impl Recorder {
     pub(crate) fn new(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Self {
-        Self { list, list7, copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE) }
+        Self { list, list7, copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE), spans: Mutex::new(Vec::new()) }
+    }
+
+    /// The spans of the copies behind a held `crate::barriers::HELD_COPY_SPANS`
+    /// (for `crate::barriers` only).
+    pub(crate) fn copy_spans(&self) -> std::sync::MutexGuard<'_, Vec<crate::barriers::CopySpans>> {
+        self.spans.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The list as `ID3D12GraphicsCommandList7`, a held copy wait recorded

@@ -487,7 +487,22 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// The global barriers `copies` need ahead of them on the list behind the
+/// submission: what the submission's lists wrote (shaders, copies), done
+/// before they read it ([`crate::barriers::COPY_BEFORE`]), none for no
+/// copies. `super::behind` records them in its one `Barrier` call ahead of
+/// all its copies, with the textures' barriers to the copy layout.
+pub(super) fn ahead(copies: &[Copy]) -> &'static [crate::barriers::Global] {
+    ahead_of(!copies.is_empty())
+}
+
+fn ahead_of(any: bool) -> &'static [crate::barriers::Global] {
+    if any { &[crate::barriers::COPY_BEFORE] } else { &[] }
+}
+
+/// Records `copies` on `list`, behind what the submission's shaders wrote:
+/// [`ahead`]'s barrier recorded before them, with nothing but other
+/// copies between.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
@@ -496,7 +511,6 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

@@ -120,6 +120,12 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Made by [`Shadow::owned_copy`] outside the title's alias pool: a
+    /// committed buffer, a standing card piece of its own, or a range of a
+    /// shared heap never placed before (`crate::ownedslab`). No other live
+    /// resource has its memory, so its bytes are named by `buffer` and an
+    /// offset alone ([`Shadow::exclusive`]).
+    exclusive: bool,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2024,6 +2030,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            exclusive: false,
             lines: None,
             uploaded: None,
             unzeroed: false,
@@ -2085,6 +2092,7 @@ impl Shadow {
         let mut card_made = None;
         let mut slab = None;
         let mut owned_slab = None;
+        let in_pool = pooled.is_some();
         let buffer = match pooled {
             Some(buffer) => {
                 if counting {
@@ -2131,6 +2139,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.slab = slab;
         shadow.owned_slab = owned_slab;
+        shadow.exclusive = !in_pool;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         if let Some(ns) = card_made {
             if window {
@@ -2166,6 +2175,14 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// Whether no other live resource shares `buffer`'s memory (made by
+    /// [`Shadow::owned_copy`] outside the alias pool): two ranges of such
+    /// copies overlap in memory only where they are ranges of one buffer
+    /// that overlap (`crate::barriers::copy_before`).
+    pub(crate) fn exclusive(&self) -> bool {
+        self.exclusive && self.owned() && !self.pieces
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
