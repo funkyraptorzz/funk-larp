@@ -379,8 +379,14 @@ pub(crate) struct Twin {
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
-    /// draws the twin into the plane.
-    pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// draws the twin into the plane. Made at the first ask for it
+    /// ([`twin_plane_resource`]: an unordered access view of the plane), so a
+    /// depth-stencil texture whose shaders only write its stencil never has
+    /// one (after MiniXS v2.1.1 `429399a`). Until then there is nothing
+    /// shaders wrote to draw into the plane ([`Twin::plane_if_made`]).
+    plane: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
+    /// The description [`Twin::plane`] is made with (`None`: no stencil plane).
+    plane_desc: Option<ResourceDesc>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -388,6 +394,49 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// The depth plane's twin if it was made, without making it.
+    pub(crate) fn plane_if_made(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane.get().and_then(Option::as_ref)
+    }
+
+    /// The depth plane's twin, made now if it is not there (none without a
+    /// stencil plane, or where the host refuses it, said).
+    fn ensure_plane(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane.get_or_init(|| make_plane_twin(self.plane_desc.as_ref()?)).as_ref()
+    }
+}
+
+/// The twin of a depth plane, of `d` (the host layout), in unordered access.
+fn make_plane_twin(d: &ResourceDesc) -> Option<std::sync::Arc<HostTexture>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let host = crate::host::host()?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: the description has the host layout, as in `host_texture`; the
+    // out pointer is ours.
+    let made = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            std::ptr::from_ref(d).cast(),
+            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+            None,
+            &mut texture,
+        )
+    };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+    }
+    texture.map(|texture| {
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+        crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+        crate::host::name(&texture, || format!("depth plane twin {}x{} f{}", d.width, d.height, d.format));
+        std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+    })
 }
 
 impl Drop for Twin {
@@ -435,14 +484,12 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
+    let plane = twin.ensure_plane()?;
     #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: as in `twin_resource`: the plane lives as long as the twin,
+    // which lives as long as the host copy.
+    Some(unsafe { &*std::ptr::from_ref(&plane.texture) })
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -546,44 +593,19 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
-            53
-        } else {
-            39
-        };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
-    } else {
-        None
-    };
+    // (made at the first ask for it: [`Twin::ensure_plane`])
+    let plane_desc = stencil.then(|| {
+        let mut plane = d;
+        plane.format = if (118..=120).contains(&desc.format) { 53 } else { 39 };
+        plane
+    });
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
-        plane,
+        plane: std::sync::OnceLock::new(),
+        plane_desc,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -1928,7 +1950,7 @@ pub(crate) fn census() -> Census {
                         c.twins[7] += t.colour.bytes;
                     }
                     let mut plane_asked = false;
-                    if let Some(p) = &t.plane {
+                    if let Some(p) = t.plane_if_made() {
                         all_bytes += p.bytes;
                         c.twins[2] += 1;
                         c.twins[3] += p.bytes;
@@ -1974,7 +1996,7 @@ pub(crate) fn census() -> Census {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
             format!(
