@@ -471,6 +471,13 @@ impl Module {
         }).collect()
     }
 
+    /// How many `cbufferLoadLegacy` calls there are (on any handle), before any clean-up.
+    #[cfg(test)]
+    pub(super) fn cbuffer_loads(&self) -> usize {
+        let is_load = |func: u32| self.funcs[func as usize].name.starts_with("dx.op.cbufferLoadLegacy.");
+        self.insts.iter().filter(|inst| matches!(&inst.op, Op::Call(func, _) if is_load(*func))).count()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

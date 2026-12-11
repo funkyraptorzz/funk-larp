@@ -888,6 +888,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: how many `cbufferLoadLegacy` calls the lowered IR has, before clean-up.
+    #[cfg(test)]
+    pub(super) cbuffer_loads: usize,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -4729,6 +4732,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let cbuffer_loads = self.s.m.cbuffer_loads();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4738,6 +4743,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            cbuffer_loads,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -9617,14 +9624,8 @@ impl<'a> Lower<'a> {
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            let dwords = self.cbuffer_dwords(h, addr, count);
+            let both: Vec<_> = dwords.into_iter().zip(raw.iter().copied()).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9697,35 +9698,33 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let Some(base) = constant else {
+            // At an offset the code computes: one load per row the dwords span.
+            for (k, x) in self.cbuffer_dwords(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        };
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
+            let byte = base + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
                 None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    let ri = self.s.m.i32(byte >> 4);
+                    let r = self.s.op(
+                        c,
+                        "cbufferLoadLegacy.i32",
+                        Attr::ReadOnly,
+                        self.s.t.cbuf_ret,
+                        59,
+                        &[h, ri],
+                    );
+                    rows.insert(byte >> 4, r);
+                    r
                 }
             };
+            let x = self.s.m.extract(c, row, (byte >> 2) & 3);
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -10063,6 +10062,63 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// The `count` dwords from a computed byte address `a` of a constant buffer: as
+    /// [`Self::cbuffer_dword`] at `a + 4k` each, from one load per row they span
+    /// ([`cbuffer_rows`], [`cbuffer_pick`]) instead of one per dword.
+    fn cbuffer_dwords(&mut self, h: V, a: V, count: u32) -> Vec<V> {
+        if count == 1 {
+            return vec![self.cbuffer_dword(h, a)];
+        }
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let rows: Vec<V> = cbuffer_rows(count)
+            .into_iter()
+            .map(|off| {
+                let at = if off == 0 {
+                    a
+                } else {
+                    let off = self.s.m.i32(off);
+                    self.s.m.bin(c, Bin::Add, a, off)
+                };
+                let ri = self.s.m.bin(c, Bin::LShr, at, four);
+                self.s.op(
+                    c,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, ri],
+                )
+            })
+            .collect();
+        // The first dword's place in its row, which every dword's place follows.
+        let (two, three) = (self.s.m.i32(2), self.s.m.i32(3));
+        let first = self.s.m.bin(c, Bin::LShr, a, two);
+        let first = self.s.m.bin(c, Bin::And, first, three);
+        let is: Vec<V> = (1..4)
+            .map(|i| {
+                let i = self.s.m.i32(i);
+                self.s.m.cmp(c, pred::EQ, first, i)
+            })
+            .collect();
+        let mut parts: HashMap<(usize, u32), V> = HashMap::new();
+        let mut part = |l: &mut Self, (slot, comp): (usize, u32)| {
+            *parts
+                .entry((slot, comp))
+                .or_insert_with(|| l.s.m.extract(c, rows[slot], comp))
+        };
+        (0..count)
+            .map(|k| {
+                let mut x = part(self, cbuffer_pick(count, k, 0));
+                for i in 1..4 {
+                    let e = part(self, cbuffer_pick(count, k, i));
+                    x = self.s.m.select(c, is[i as usize - 1], e, x);
+                }
+                x
+            })
+            .collect()
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -16799,6 +16855,26 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// The rows [`Lower::cbuffer_dwords`] loads for `count` (2 or more) dwords from byte `a`,
+/// as byte offsets from `a` (the row is `(a + off) >> 4`, wrapping as `a + 4k` does): the
+/// rows of dwords 0, 4, 8, ... (`a + 16i`), then the row of the last dword
+/// (`a + 4(count - 1)`), which is the next row or, from a row's start, the one before.
+/// Every one is a row some dword reads (none past what one load per dword would read).
+fn cbuffer_rows(count: u32) -> Vec<u32> {
+    let fixed = (count - 1) / 4 + 1;
+    (0..fixed).map(|i| 16 * i).chain([4 * (count - 1)]).collect()
+}
+
+/// Where dword `k` lies when the first lies at place `first` (0 to 3) of its row: the
+/// [`cbuffer_rows`] slot and the place in that row. Dword `k` is place `first + k` counting
+/// on from the first row's start: in slot `(first + k) / 4` while that is one of the
+/// fixed rows, else in the last slot (the next row).
+fn cbuffer_pick(count: u32, k: u32, first: u32) -> (usize, u32) {
+    let fixed = (count - 1) / 4 + 1;
+    let j = first + k;
+    ((j / 4).min(fixed) as usize, j % 4)
+}
+
 /// 16-bit float operations whose f32 result, from half operands and with no output
 /// modifier, is itself a half, an infinity or a NaN: an operand, a zero, or a whole number
 /// next to a half (every half from 1024 up is whole, every whole number up to 2048 a half).
@@ -17144,6 +17220,87 @@ mod float_shortcut_tests {
     }
 }
 
+/// [`Lower::cbuffer_dwords`]'s row plan against one load per dword ([`Lower::cbuffer_dword`]).
+#[cfg(test)]
+mod cbuffer_rows_tests {
+    use super::{cbuffer_pick, cbuffer_rows};
+
+    /// A constant buffer's row `r`, distinct in every dword.
+    fn row(r: u32) -> [u32; 4] {
+        [0, 1, 2, 3].map(|j| r.wrapping_mul(0x9E37_79B9) ^ j << 28 ^ j)
+    }
+
+    /// `count` dwords from byte `a`, one row load per dword (`cbuffer_dword` at `a + 4k`),
+    /// and the rows loaded.
+    fn per_dword(a: u32, count: u32) -> (Vec<u32>, Vec<u32>) {
+        (0..count)
+            .map(|k| {
+                let at = a.wrapping_add(4 * k);
+                (row(at >> 4)[(at >> 2 & 3) as usize], at >> 4)
+            })
+            .unzip()
+    }
+
+    /// The same dwords as `cbuffer_dwords` picks them: its rows, then by the first place.
+    fn per_row(a: u32, count: u32) -> (Vec<u32>, Vec<u32>) {
+        let rows: Vec<u32> = cbuffer_rows(count).iter().map(|&off| a.wrapping_add(off) >> 4).collect();
+        let first = a >> 2 & 3;
+        let dwords = (0..count)
+            .map(|k| {
+                // As emitted: every place's candidate, the one for `first` selected.
+                let cands = [0, 1, 2, 3].map(|i| {
+                    let (slot, comp) = cbuffer_pick(count, k, i);
+                    row(rows[slot])[comp as usize]
+                });
+                cands[first as usize]
+            })
+            .collect();
+        (dwords, rows)
+    }
+
+    fn addresses() -> Vec<u32> {
+        let mut v: Vec<u32> = (0..512).collect();
+        v.extend((0..64).map(|i| u32::MAX - i));
+        v.extend((0..64).map(|i| 0x8000_0000 - 32 + i));
+        let mut x = 0x2545_F491u32;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.push(x);
+        }
+        v
+    }
+
+    /// Every dword is the one a load per dword gives, at aligned and unaligned offsets
+    /// (low 2 bits too, which both ignore) and where `a + 4k` wraps past 2^32; every row
+    /// loaded is one those loads read; and the loads drop from `count` to the rows spanned.
+    #[test]
+    fn row_plan_gives_the_dwords_one_load_each_gives() {
+        for (count, loads) in [(2u32, 2usize), (4, 2), (8, 3), (16, 5)] {
+            assert_eq!(cbuffer_rows(count).len(), loads, "x{count}");
+            for a in addresses() {
+                let (want, read) = per_dword(a, count);
+                let (got, rows) = per_row(a, count);
+                assert_eq!(got, want, "x{count} a={a:#x}");
+                for r in &rows {
+                    assert!(read.contains(r), "x{count} a={a:#x}: row {r:#x} not read per dword");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_plan_shapes() {
+        assert_eq!(cbuffer_rows(4), [0, 12]);
+        assert_eq!(cbuffer_rows(8), [0, 16, 28]);
+        assert_eq!(cbuffer_rows(16), [0, 16, 32, 48, 60]);
+        // x4 from a row's start: every dword in slot 0; from place 3: one, then the next row.
+        assert_eq!((0..4).map(|k| cbuffer_pick(4, k, 0)).collect::<Vec<_>>(), [(0, 0), (0, 1), (0, 2), (0, 3)]);
+        assert_eq!((0..4).map(|k| cbuffer_pick(4, k, 3)).collect::<Vec<_>>(), [(0, 3), (1, 0), (1, 1), (1, 2)]);
+    }
+}
+
 #[cfg(test)]
 mod rcp_tests {
     use super::rcp_rounded_bits;
@@ -17375,6 +17532,117 @@ mod int_image_load_tests {
         let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
         super::TEST_USER_ZERO.set(None);
         (lowered.user_data, lowered.dxil)
+    }
+
+    /// A compute program that reads `count` dwords of its root constant buffer (a buffer
+    /// descriptor built around the address in user data `s[6:7]`) at the byte offset in its
+    /// root constant `s0` (`s_buffer_load_dwordxN` with soffset `s0`) and stores each: the
+    /// constant buffer loads it lowers to, beside the user data's own.
+    fn dynamic_cbuffer_loads(count: u32) -> usize {
+        let op = match count {
+            1 => 0x08,
+            2 => 0x09,
+            4 => 0x0A,
+            8 => 0x0B,
+            _ => 0x0C,
+        };
+        // s_buffer_load_dwordxN s[16:], s[12:15], s0
+        let load = [0x3D << 26 | op << 18 | 16 << 6 | 12 >> 1, 0];
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // s[12:15] = { s6, s7, -1, 0 }
+        words.extend([s_mov_b32(12, 6), s_mov_b32(13, 7), s_mov_b32(14, 0xC1), s_mov_b32(15, 0x80)]);
+        words.extend_from_slice(&load);
+        for k in 0..count as u8 {
+            words.push(vop1(0x001, 0, u16::from(16 + k)));
+            words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
+        }
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let l = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        l.cbuffer_loads - l.user_rows.len()
+    }
+
+    /// A dynamic-offset scalar constant buffer read loads each row its dwords span once
+    /// (the dwords themselves: `cbuffer_rows_tests`), not once per dword.
+    #[test]
+    fn dynamic_scalar_cbuffer_reads_load_each_row_once() {
+        for (count, loads) in [(1, 1), (2, 2), (4, 2), (8, 3), (16, 5)] {
+            assert_eq!(dynamic_cbuffer_loads(count), loads, "s_buffer_load_dwordx{count}");
+        }
     }
 
     #[test]
