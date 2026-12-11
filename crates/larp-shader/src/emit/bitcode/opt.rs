@@ -44,6 +44,11 @@
 //! - [`HOIST`]: a read of the host's own tables (as [`FIXED`]) inside a
 //!   loop whose place no iteration changes is made once, in the block that
 //!   enters the loop, with the clamp and shift of its index.
+//! - [`FPCLASS`]: the classes each float can be in (either zero, denormal,
+//!   normal, infinity, NaN), from constants, integer conversions, `abs`,
+//!   clamps, square roots, sines, exponentials and joins; a legacy multiply
+//!   (`0 × anything = +0`) whose operands cannot be zero keeps no guard,
+//!   and one where only one can keeps only that one's.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -96,9 +101,18 @@ pub const RANGE: u32 = 256;
 /// [`CHEAP_REUSE_BLOCK_THRESHOLD`] blocks only the reads of blocks every
 /// iteration runs move (none from a branch inside the loop).
 pub const HOIST: u32 = 512;
+/// The legacy multiplies (`0 × anything = +0`, `lower.rs` `legacy_mul`: a
+/// multiply, two compares with zero, an `or` and a `select`) whose
+/// operands the classes of their floats (zero, denormal, normal, infinity,
+/// NaN, each of either sign) show need less: the plain product where both
+/// are +0 or positive normals (M1) or neither is ever `== 0.0` (M2), and
+/// only the other operand's compare where one is never `== 0.0` (M3).
+/// Exact for every input whether the host flushes denormals or not, in its
+/// compares, its multiplies, both or neither.
+pub const FPCLASS: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST | FPCLASS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -525,7 +539,9 @@ impl Module {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST | FPCLASS)
+            != 0
+        {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -541,6 +557,9 @@ impl Module {
                 }
                 if passes & HOIST != 0 {
                     changed |= self.hoist();
+                }
+                if passes & FPCLASS != 0 {
+                    changed |= self.fold_fp_classes();
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
@@ -2697,6 +2716,468 @@ impl Module {
     }
 }
 
+/// [`FPCLASS`]: the classes a 32-bit float can be in, one bit each, the
+/// positive class of each pair on the even bit and its negative one above
+/// it. A denormal is its own class: whether the host flushes it (to the
+/// zero of its sign) is the driver's choice, per instruction as far as the
+/// title can tell, so every transfer below gives the classes of both.
+mod fpc {
+    pub const PZERO: u16 = 1 << 0;
+    pub const NZERO: u16 = 1 << 1;
+    pub const PDEN: u16 = 1 << 2;
+    pub const NDEN: u16 = 1 << 3;
+    pub const PNORM: u16 = 1 << 4;
+    pub const NNORM: u16 = 1 << 5;
+    pub const PINF: u16 = 1 << 6;
+    pub const NINF: u16 = 1 << 7;
+    pub const PNAN: u16 = 1 << 8;
+    pub const NNAN: u16 = 1 << 9;
+    /// Every float.
+    pub const ALL: u16 = 0x3ff;
+    pub const ZERO: u16 = PZERO | NZERO;
+    pub const NAN: u16 = PNAN | NNAN;
+    pub const INF: u16 = PINF | NINF;
+    /// The positive class of each pair.
+    pub const POS: u16 = 0x155;
+    /// Zeros, denormals and normals.
+    pub const FINITE: u16 = ZERO | PDEN | NDEN | PNORM | NNORM;
+    /// Never `== 0.0`, whether the compare flushes denormals or not.
+    pub const NONZERO: u16 = PNORM | NNORM | INF | NAN;
+    /// A legacy-multiply operand whose plain product is the legacy one
+    /// with any other such operand: +0, or a positive normal.
+    pub const PLAIN_POS: u16 = PZERO | PNORM;
+}
+
+/// [`FPCLASS`]: the class of the float with bits `bits`.
+fn fp_class_of_bits(bits: u32) -> u16 {
+    let (exp, man) = ((bits >> 23) & 0xff, bits & 0x7f_ffff);
+    let pos = match (exp, man) {
+        (0, 0) => fpc::PZERO,
+        (0, _) => fpc::PDEN,
+        (0xff, 0) => fpc::PINF,
+        (0xff, _) => fpc::PNAN,
+        _ => fpc::PNORM,
+    };
+    if bits >> 31 != 0 { pos << 1 } else { pos }
+}
+
+/// [`FPCLASS`]: each class with its sign flipped.
+fn fp_negate(c: u16) -> u16 {
+    ((c & fpc::POS) << 1) | ((c & !fpc::POS & fpc::ALL) >> 1)
+}
+
+/// [`FPCLASS`]: each class with its sign cleared.
+fn fp_abs(c: u16) -> u16 {
+    (c & fpc::POS) | ((c & !fpc::POS & fpc::ALL) >> 1)
+}
+
+/// [`FPCLASS`]: each class with its sign set.
+fn fp_neg_sign(c: u16) -> u16 {
+    (c & !fpc::POS & fpc::ALL) | ((c & fpc::POS) << 1)
+}
+
+/// [`FPCLASS`]: `c`, and the zero of its sign for each denormal (the host
+/// may flush an operand or a result of arithmetic).
+fn fp_flush(c: u16) -> u16 {
+    c | (c & (fpc::PDEN | fpc::NDEN)) >> 2
+}
+
+/// [`FPCLASS`]: the least and greatest value of each non-NaN class, by
+/// bit index (the zeros compare equal).
+fn fp_class_bounds(bit: u32) -> (f32, f32) {
+    let den_hi = f32::from_bits(0x007f_ffff);
+    let den_lo = f32::from_bits(1);
+    match 1u16 << bit {
+        fpc::PZERO => (0.0, 0.0),
+        fpc::NZERO => (-0.0, -0.0),
+        fpc::PDEN => (den_lo, den_hi),
+        fpc::NDEN => (-den_hi, -den_lo),
+        fpc::PNORM => (f32::MIN_POSITIVE, f32::MAX),
+        fpc::NNORM => (-f32::MAX, -f32::MIN_POSITIVE),
+        fpc::PINF => (f32::INFINITY, f32::INFINITY),
+        _ => (f32::NEG_INFINITY, f32::NEG_INFINITY),
+    }
+}
+
+/// [`FPCLASS`]: the classes of `dx.op.unary.f32` `opcode` of a value in
+/// `x` (every class for an operation not modelled).
+fn fp_unary_class(opcode: u64, x: u16) -> u16 {
+    let x = fp_flush(x);
+    let has = |m: u16| x & m != 0;
+    let nan_if = |m: u16| if has(m) { fpc::NAN } else { 0 };
+    let r = match opcode {
+        // FAbs.
+        6 => fp_abs(x),
+        // Saturate: [0, 1], a NaN gives 0.
+        7 => {
+            let mut r = 0;
+            if has(fpc::PZERO) {
+                r |= fpc::PZERO;
+            }
+            if has(fpc::PDEN) {
+                r |= fpc::PDEN | fpc::PZERO;
+            }
+            if has(fpc::PNORM | fpc::PINF) {
+                r |= fpc::PNORM;
+            }
+            if has(fpc::NZERO | fpc::NDEN | fpc::NNORM | fpc::NINF | fpc::NAN) {
+                r |= fpc::ZERO;
+            }
+            r
+        }
+        // Cos, Sin: in [-1, 1]; NaN of an infinity or a NaN.
+        12 | 13 => fpc::FINITE | nan_if(fpc::INF | fpc::NAN),
+        // Exp (2^x): never negative; NaN of a NaN only.
+        21 => {
+            let r = if has(!fpc::NAN & fpc::ALL) {
+                fpc::PZERO | fpc::PDEN | fpc::PNORM | fpc::PINF
+            } else {
+                0
+            };
+            r | nan_if(fpc::NAN)
+        }
+        // Frc: in [0, 1].
+        22 => fpc::ZERO | fpc::PDEN | fpc::PNORM | nan_if(fpc::INF | fpc::NAN),
+        // Sqrt.
+        24 => {
+            let mut r = x & (fpc::ZERO | fpc::PNORM | fpc::PINF);
+            if has(fpc::PDEN) {
+                r |= fpc::PNORM;
+            }
+            r | nan_if(fpc::NDEN | fpc::NNORM | fpc::NINF | fpc::NAN)
+        }
+        _ => fpc::ALL,
+    };
+    fp_flush(r)
+}
+
+/// [`FPCLASS`]: the classes of `dx.op.binary.f32` FMax (`max`) or FMin
+/// of values in `a` and `b`, where `k` is `b`'s value if it is a constant.
+/// Either operand is the result where the other is NaN (as D3D's).
+fn fp_max_min_class(max: bool, a: u16, b: u16, k: Option<f32>) -> u16 {
+    let (a, b) = (fp_flush(a), fp_flush(b));
+    let r = match k {
+        Some(k) if !k.is_nan() => {
+            // A denormal bound may be flushed: either value bounds.
+            let kf = f32::from_bits(k.to_bits() & 0x8000_0000);
+            let (k_lo, k_hi) = if k.is_subnormal() {
+                (k.min(kf), k.max(kf))
+            } else {
+                (k, k)
+            };
+            let mut r = fp_flush(fp_class_of_bits(k.to_bits()));
+            for bit in 0..8 {
+                if a & 1 << bit == 0 {
+                    continue;
+                }
+                let (lo, hi) = fp_class_bounds(bit);
+                if (max && hi >= k_lo) || (!max && lo <= k_hi) {
+                    r |= 1 << bit;
+                }
+            }
+            r
+        }
+        _ => {
+            let nan = if a & fpc::NAN != 0 && b & fpc::NAN != 0 {
+                fpc::NAN
+            } else {
+                0
+            };
+            ((a | b) & !fpc::NAN) | nan
+        }
+    };
+    fp_flush(r)
+}
+
+/// [`FPCLASS`]: what a legacy multiply (`0 × anything = +0`, `lower.rs`
+/// `legacy_mul`) of operands in these classes may be made as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyMul {
+    /// The plain product: both operands +0 or positive normals (M1), or
+    /// neither ever compares equal to zero (M2).
+    Plain,
+    /// One operand never compares equal to zero: only the other one's
+    /// guard (M3), by operand index.
+    GuardOf(usize),
+}
+
+/// [`FPCLASS`]: the rewrite of a legacy multiply of operands in `a` and
+/// `b`, if any. A denormal is never taken for a non-zero (a compare may
+/// flush it) nor for a plain operand of M1 (a compare may flush it where
+/// the multiply does not: legacy +0, plain a denormal or a normal).
+fn legacy_mul_rewrite(a: u16, b: u16) -> Option<LegacyMul> {
+    let within = |c: u16, m: u16| c & !m == 0;
+    if within(a | b, fpc::PLAIN_POS) {
+        return Some(LegacyMul::Plain);
+    }
+    match (within(a, fpc::NONZERO), within(b, fpc::NONZERO)) {
+        (true, true) => Some(LegacyMul::Plain),
+        (true, false) => Some(LegacyMul::GuardOf(1)),
+        (false, true) => Some(LegacyMul::GuardOf(0)),
+        (false, false) => None,
+    }
+}
+
+impl Module {
+    fn is_f32(&self, ty: Ty) -> bool {
+        matches!(self.types[ty.0 as usize], TypeDef::Float)
+    }
+
+    /// Per function: whether it is `dx.op.unary.f32` (1) or
+    /// `dx.op.binary.f32` (2), without effects.
+    fn float_op_funcs(&self) -> Vec<u8> {
+        self.funcs
+            .iter()
+            .map(|f| match (f.name.as_str(), f.attr) {
+                ("dx.op.unary.f32", Some(Attr::ReadNone)) => 1,
+                ("dx.op.binary.f32", Some(Attr::ReadNone)) => 2,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    /// [`FPCLASS`]: the classes of the float `v` (`classes` by
+    /// instruction, `None` where not yet known: every class).
+    fn fp_class(&self, classes: &[Option<u16>], v: V) -> u16 {
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Float(bits)) if self.is_f32(ty) => fp_class_of_bits(bits),
+                _ => fpc::ALL,
+            },
+            V::Inst(i) => classes[i as usize].unwrap_or(fpc::ALL),
+            _ => fpc::ALL,
+        }
+    }
+
+    /// [`FPCLASS`]: the classes of the float whose bits are the i32 `v`:
+    /// a constant's, a float's bits, and those with the sign bit cleared,
+    /// set or flipped (the lowering's `abs`/`neg` on bits, `max_min`).
+    fn fp_class_of_int(&self, classes: &[Option<u16>], v: V, depth: u32) -> u16 {
+        if let Some((32, x)) = self.int_k(v) {
+            return fp_class_of_bits(x as u32);
+        }
+        let V::Inst(i) = v else { return fpc::ALL };
+        if depth == 0 || self.int_bits(self.insts[i as usize].ty) != Some(32) {
+            return fpc::ALL;
+        }
+        let of = |x: V| self.fp_class_of_int(classes, x, depth - 1);
+        let k = |x: V| self.int_k(x).map(|(_, k)| k);
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) if self.is_f32(self.type_of(x)) => self.fp_class(classes, x),
+            Op::Bin(op @ (Bin::And | Bin::Or | Bin::Xor), x, y) => {
+                let (x, kk) = match (k(x), k(y)) {
+                    (_, Some(kk)) => (x, kk),
+                    (Some(kk), _) => (y, kk),
+                    _ => return fpc::ALL,
+                };
+                match (op, kk) {
+                    (Bin::And, 0x7fff_ffff) => fp_abs(of(x)),
+                    (Bin::Or, 0x8000_0000) => fp_neg_sign(of(x)),
+                    (Bin::Xor, 0x8000_0000) => fp_negate(of(x)),
+                    _ => fpc::ALL,
+                }
+            }
+            Op::Select(_, t, f) => of(t) | of(f),
+            _ => fpc::ALL,
+        }
+    }
+
+    /// [`FPCLASS`]: the bits `a` and `b` of two floats where `t`, picked by
+    /// `c`, is one of their zeros: the lowering's `max_min` picks the bits
+    /// of `a & b` or `a | b` where `(a | b) & 0x7fffffff == 0` (both are
+    /// zeros, so the sign is one of theirs).
+    fn fp_zero_pick(&self, c: V, t: V) -> Option<(V, V)> {
+        let inst = |v: V| match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        };
+        let pair = |v: V, ops: &[Bin]| match inst(v) {
+            Some(&Op::Bin(op, x, y)) if ops.contains(&op) => {
+                Some(if x <= y { (x, y) } else { (y, x) })
+            }
+            _ => None,
+        };
+        let Some(&Op::Cast(Cast::Bitcast, s)) = inst(t) else {
+            return None;
+        };
+        let sign = pair(s, &[Bin::And, Bin::Or])?;
+        let Some(&Op::Cmp(pred::EQ, e, zero)) = inst(c) else {
+            return None;
+        };
+        if self.int_k(zero) != Some((32, 0)) {
+            return None;
+        }
+        let Some(&Op::Bin(Bin::And, x, y)) = inst(e) else {
+            return None;
+        };
+        let either = match (self.int_k(x), self.int_k(y)) {
+            (_, Some((32, 0x7fff_ffff))) => x,
+            (Some((32, 0x7fff_ffff)), _) => y,
+            _ => return None,
+        };
+        (pair(either, &[Bin::Or]) == Some(sign)).then_some(sign)
+    }
+
+    /// [`FPCLASS`]: the classes of float instruction `i`'s result from its
+    /// operands'. A join of a value not yet walked (a loop's back edge) is
+    /// every class.
+    fn fp_class_inst(&self, classes: &[Option<u16>], i: u32, funcs: &[u8]) -> u16 {
+        let c = |v: V| self.fp_class(classes, v);
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => self.fp_class_of_int(classes, x, 8),
+            Op::Cast(Cast::UiToFp, _) => fpc::PZERO | fpc::PNORM,
+            Op::Cast(Cast::SiToFp, _) => fpc::PZERO | fpc::PNORM | fpc::NNORM,
+            // The lowering's negation: `-0.0 - x`.
+            Op::Bin(Bin::Sub, k, x) if self.float_k(k).map(f32::to_bits) == Some(0x8000_0000) => {
+                fp_flush(fp_negate(fp_flush(c(x))))
+            }
+            Op::Select(s, t, f) => match self.fp_zero_pick(s, t) {
+                Some((a, b)) => {
+                    let of = |x: V| self.fp_class_of_int(classes, x, 8);
+                    (of(a) | of(b)) & fpc::ZERO | c(f)
+                }
+                None => c(t) | c(f),
+            },
+            Op::Phi(ref incoming) => incoming
+                .iter()
+                .filter(|&&(v, _)| v != V::Inst(i))
+                .fold(0, |r, &(v, _)| r | c(v)),
+            Op::Call(f, ref args) if funcs[f as usize] == 1 && args.len() == 2 => {
+                match self.int_k(args[0]) {
+                    Some((_, opcode)) => fp_unary_class(opcode, c(args[1])),
+                    None => fpc::ALL,
+                }
+            }
+            Op::Call(f, ref args) if funcs[f as usize] == 2 && args.len() == 3 => {
+                let max = match self.int_k(args[0]) {
+                    Some((_, 35)) => true,
+                    Some((_, 36)) => false,
+                    _ => return fpc::ALL,
+                };
+                let (a, b) = (args[1], args[2]);
+                match (self.float_k(a), self.float_k(b)) {
+                    (_, Some(k)) => fp_max_min_class(max, c(a), c(b), Some(k)),
+                    (Some(k), _) => fp_max_min_class(max, c(b), c(a), Some(k)),
+                    _ => fp_max_min_class(max, c(a), c(b), None),
+                }
+            }
+            _ => fpc::ALL,
+        }
+    }
+
+    /// [`FPCLASS`]: the parts of a legacy multiply `select(a == 0 | b == 0,
+    /// +0, a * b)` at instruction `i`: the product, `a`, `b`, and the
+    /// compares of `a` and of `b`.
+    fn legacy_mul_parts(&self, i: u32) -> Option<(V, [V; 2], [V; 2])> {
+        let inst = |v: V| match v {
+            V::Inst(i) => Some(&self.insts[i as usize]),
+            _ => None,
+        };
+        let r = &self.insts[i as usize];
+        let Op::Select(z, zero, m) = r.op else {
+            return None;
+        };
+        if !self.is_f32(r.ty) || self.float_k(zero).map(f32::to_bits) != Some(0) {
+            return None;
+        }
+        let Op::Bin(Bin::Mul, a, b) = inst(m)?.op else {
+            return None;
+        };
+        let Op::Bin(Bin::Or, x, y) = inst(z)?.op else {
+            return None;
+        };
+        let compared = |c: V| match inst(c)?.op {
+            Op::Cmp(pred::OEQ, v, k) if self.float_k(k).map(f32::to_bits) == Some(0) => Some(v),
+            _ => None,
+        };
+        let (cx, cy) = (compared(x)?, compared(y)?);
+        if (cx, cy) == (a, b) {
+            Some((m, [a, b], [x, y]))
+        } else if (cx, cy) == (b, a) {
+            Some((m, [a, b], [y, x]))
+        } else {
+            None
+        }
+    }
+
+    /// [`FPCLASS`]: one walk over the blocks, each after those that
+    /// dominate it, noting each float's classes and rewriting the legacy
+    /// multiplies they allow ([`legacy_mul_rewrite`]). Returns whether
+    /// anything changed.
+    fn fold_fp_classes(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let funcs = self.float_op_funcs();
+        if !funcs.contains(&1)
+            && !funcs.contains(&2)
+            && !self
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, Op::Select(..)) && self.is_f32(i.ty))
+        {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.insts.len();
+        let mut classes: Vec<Option<u16>> = vec![None; n];
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut changed = false;
+        for &b in &tree.order {
+            for k in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[k];
+                map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
+                if self.is_f32(self.insts[p as usize].ty) {
+                    classes[p as usize] = Some(self.fp_class_inst(&classes, p, &funcs));
+                }
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
+                if let Some((m, ops, cmps)) = self.legacy_mul_parts(i) {
+                    let [ca, cb] = ops.map(|v| self.fp_class(&classes, v));
+                    match legacy_mul_rewrite(ca, cb) {
+                        Some(LegacyMul::Plain) => {
+                            repl[i as usize] = Some(m);
+                            changed = true;
+                            continue;
+                        }
+                        Some(LegacyMul::GuardOf(k)) => {
+                            if let Op::Select(z, _, _) = &mut self.insts[i as usize].op {
+                                if *z != cmps[k] {
+                                    *z = cmps[k];
+                                    changed = true;
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if self.is_f32(self.insts[i as usize].ty) {
+                    classes[i as usize] = Some(self.fp_class_inst(&classes, i, &funcs));
+                }
+                kept.push(i);
+            }
+            self.blocks[b].body = kept;
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        if !changed {
+            return false;
+        }
+        // Joins read values from blocks walked after them.
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
+    }
+}
+
 /// [`RANGE`]: an unsigned interval `[lo, hi]` of an integer's bits.
 type Span = (u64, u64);
 
@@ -4462,5 +4943,530 @@ mod tests {
         assert!(!k.m.hoistable_op(inst(div)), "division by zero is undefined");
         assert!(k.m.hoistable_op(inst(add)));
         assert!(!k.m.hoistable_op(inst(x)), "an extract of a read is not moved alone");
+    }
+
+    // ---- FPCLASS ----
+
+    /// [`FPCLASS`]: representatives of every class, each of either sign: the
+    /// zeros, the least, a middle and the greatest denormal, the least
+    /// normals, normals whose products underflow or overflow, one, the
+    /// greatest normal, the infinities, quiet and signalling NaNs.
+    fn fp_reps() -> Vec<f32> {
+        [
+            0u32,
+            1,
+            0x40_0000,
+            0x7f_ffff,
+            0x0080_0000,
+            0x0080_0001,
+            0x1f80_0000,
+            0x3f80_0000,
+            0x5f80_0000,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0x7fc0_0000,
+            0x7f80_0001,
+            0x7fff_ffff,
+        ]
+        .iter()
+        .flat_map(|&p| [p, p | 0x8000_0000])
+        .map(f32::from_bits)
+        .collect()
+    }
+
+    /// A host's handling of denormals: in its compares, and in its
+    /// arithmetic (operands and result). Every combination: D3D12 leaves
+    /// 32-bit denormals to the driver.
+    #[derive(Debug, Clone, Copy)]
+    struct FpMode {
+        cmp_ftz: bool,
+        mul_ftz: bool,
+    }
+
+    const FP_MODES: [FpMode; 4] = [
+        FpMode {
+            cmp_ftz: false,
+            mul_ftz: false,
+        },
+        FpMode {
+            cmp_ftz: true,
+            mul_ftz: true,
+        },
+        FpMode {
+            cmp_ftz: true,
+            mul_ftz: false,
+        },
+        FpMode {
+            cmp_ftz: false,
+            mul_ftz: true,
+        },
+    ];
+
+    /// A denormal flushed to the zero of its sign, where `on`.
+    fn ftz(x: f32, on: bool) -> f32 {
+        if on && x.is_subnormal() {
+            f32::from_bits(x.to_bits() & 0x8000_0000)
+        } else {
+            x
+        }
+    }
+
+    fn host_mul(a: f32, b: f32, m: FpMode) -> f32 {
+        ftz(ftz(a, m.mul_ftz) * ftz(b, m.mul_ftz), m.mul_ftz)
+    }
+
+    fn host_is_zero(a: f32, m: FpMode) -> bool {
+        ftz(a, m.cmp_ftz) == 0.0
+    }
+
+    /// `lower.rs` `legacy_mul`: `select(a == 0 | b == 0, +0, a * b)`.
+    fn model_legacy_mul(a: f32, b: f32, m: FpMode) -> u32 {
+        if host_is_zero(a, m) || host_is_zero(b, m) {
+            0
+        } else {
+            host_mul(a, b, m).to_bits()
+        }
+    }
+
+    /// The legacy multiply as [`FPCLASS`] rewrites it.
+    fn model_rewritten(rw: LegacyMul, a: f32, b: f32, m: FpMode) -> u32 {
+        match rw {
+            LegacyMul::Plain => host_mul(a, b, m).to_bits(),
+            LegacyMul::GuardOf(k) if host_is_zero([a, b][k], m) => 0,
+            LegacyMul::GuardOf(_) => host_mul(a, b, m).to_bits(),
+        }
+    }
+
+    /// Whether `rw` gives the legacy product's bits for every pair of
+    /// representatives of classes `ca` and `cb` (bit indices) in `modes`.
+    fn rewrite_exact(rw: LegacyMul, ca: u32, cb: u32, modes: &[FpMode]) -> bool {
+        let reps = fp_reps();
+        let of = |c: u32| {
+            reps.iter()
+                .copied()
+                .filter(move |x| fp_class_of_bits(x.to_bits()) == 1 << c)
+        };
+        modes.iter().all(|&m| {
+            of(ca)
+                .all(|a| of(cb).all(|b| model_legacy_mul(a, b, m) == model_rewritten(rw, a, b, m)))
+        })
+    }
+
+    #[test]
+    fn fpclass_legacy_mul_rewrites_are_bit_exact_for_every_class_pair() {
+        let reps = fp_reps();
+        let mut covered = 0u16;
+        for x in &reps {
+            covered |= fp_class_of_bits(x.to_bits());
+        }
+        assert_eq!(covered, fpc::ALL, "a representative of every class");
+        let kinds = [
+            LegacyMul::Plain,
+            LegacyMul::GuardOf(0),
+            LegacyMul::GuardOf(1),
+        ];
+        // Per rewrite and class of `a`: the classes of `b` it is exact with.
+        let mut exact = [[0u16; 10]; 3];
+        for (k, &rw) in kinds.iter().enumerate() {
+            for ca in 0..10 {
+                for cb in 0..10 {
+                    if rewrite_exact(rw, ca, cb, &FP_MODES) {
+                        exact[k][ca as usize] |= 1 << cb;
+                    }
+                }
+            }
+        }
+        // Every pair of class sets the pass may see: where it rewrites,
+        // every pair of members is exact under every mode.
+        let mut fired = [0u32; 3];
+        for a in 1..=fpc::ALL {
+            for b in 1..=fpc::ALL {
+                let Some(rw) = legacy_mul_rewrite(a, b) else {
+                    continue;
+                };
+                let k = kinds
+                    .iter()
+                    .position(|&x| x == rw)
+                    .expect("a known rewrite");
+                fired[k] += 1;
+                for ca in 0..10 {
+                    if a & 1 << ca != 0 {
+                        assert_eq!(
+                            b & !exact[k][ca],
+                            0,
+                            "{rw:?} of classes {a:#05x} × {b:#05x} is not exact for class {ca}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            fired.iter().all(|&n| n > 0),
+            "every rewrite fires somewhere: {fired:?}"
+        );
+        // M1 / M2 / M3 on single classes.
+        use fpc::*;
+        assert_eq!(legacy_mul_rewrite(PZERO, PNORM), Some(LegacyMul::Plain));
+        assert_eq!(
+            legacy_mul_rewrite(PZERO | PNORM, PZERO),
+            Some(LegacyMul::Plain)
+        );
+        assert_eq!(
+            legacy_mul_rewrite(NNORM | PINF | NAN, PNORM | NINF),
+            Some(LegacyMul::Plain)
+        );
+        assert_eq!(legacy_mul_rewrite(NAN, ALL), Some(LegacyMul::GuardOf(1)));
+        assert_eq!(
+            legacy_mul_rewrite(ZERO, PNORM | PINF),
+            Some(LegacyMul::GuardOf(0))
+        );
+        for unproven in [ALL, NZERO, PDEN, NDEN, PZERO | PINF, PZERO | NAN] {
+            assert_eq!(
+                legacy_mul_rewrite(unproven, PZERO | PNORM),
+                None,
+                "{unproven:#05x}"
+            );
+        }
+        // A positive denormal is no M1 operand: a host whose compares flush
+        // it and whose multiplies keep it gives +0 legacy, a denormal plain.
+        let pden = PDEN.trailing_zeros();
+        let pnorm = PNORM.trailing_zeros();
+        assert!(rewrite_exact(LegacyMul::Plain, pden, pnorm, &FP_MODES[..2]));
+        assert!(!rewrite_exact(
+            LegacyMul::Plain,
+            pden,
+            pnorm,
+            &FP_MODES[2..3]
+        ));
+        // Nor is -0 (the legacy product of -0 and a positive is +0).
+        assert!(!rewrite_exact(
+            LegacyMul::Plain,
+            NZERO.trailing_zeros(),
+            pnorm,
+            &FP_MODES
+        ));
+        // Nor an infinity (0 × inf: legacy +0, plain NaN).
+        assert!(!rewrite_exact(
+            LegacyMul::Plain,
+            PZERO.trailing_zeros(),
+            6,
+            &FP_MODES
+        ));
+    }
+
+    #[test]
+    fn fpclass_transfers_hold_for_every_representative() {
+        let reps = fp_reps();
+        let class = |x: f32| fp_class_of_bits(x.to_bits());
+        let within = |got: f32, set: u16, what: &str, x: f32| {
+            assert_eq!(
+                class(got) & !set,
+                0,
+                "{what}({x:e} = {:#010x}) = {got:e} ({:#05x}) outside {set:#05x}",
+                x.to_bits(),
+                class(got)
+            );
+        };
+        let unary: [(u64, fn(f32) -> f32); 7] = [
+            (6, f32::abs),
+            (7, |x| x.max(0.0).min(1.0)),
+            (12, f32::cos),
+            (13, f32::sin),
+            (21, f32::exp2),
+            (22, |x| x - x.floor()),
+            (24, f32::sqrt),
+        ];
+        for on in [false, true] {
+            for &x in &reps {
+                let cx = class(x);
+                for &(op, f) in &unary {
+                    let got = ftz(f(ftz(x, on)), on);
+                    within(got, fp_unary_class(op, cx), &format!("unary {op}"), x);
+                }
+                // Negation as the lowering makes it, and on bits.
+                within(
+                    ftz(-0.0 - ftz(x, on), on),
+                    fp_flush(fp_negate(fp_flush(cx))),
+                    "neg",
+                    x,
+                );
+                within(
+                    f32::from_bits(x.to_bits() ^ 0x8000_0000),
+                    fp_negate(cx),
+                    "xor",
+                    x,
+                );
+                within(
+                    f32::from_bits(x.to_bits() & 0x7fff_ffff),
+                    fp_abs(cx),
+                    "and",
+                    x,
+                );
+                within(
+                    f32::from_bits(x.to_bits() | 0x8000_0000),
+                    fp_neg_sign(cx),
+                    "or",
+                    x,
+                );
+                for &y in &reps {
+                    let cy = class(y);
+                    let (fx, fy) = (ftz(x, on), ftz(y, on));
+                    // D3D's FMax / FMin: the other operand where one is NaN;
+                    // either zero of two.
+                    for (max, got) in [(true, fx.max(fy)), (false, fx.min(fy))] {
+                        let got = ftz(got, on);
+                        within(got, fp_max_min_class(max, cx, cy, None), "max/min", x);
+                        within(got, fp_max_min_class(max, cx, cy, Some(y)), "max/min k", x);
+                        let other = if max { fy.max(fx) } else { fy.min(fx) };
+                        within(
+                            ftz(other, on),
+                            fp_max_min_class(max, cx, cy, Some(y)),
+                            "k max/min",
+                            x,
+                        );
+                    }
+                }
+            }
+        }
+        for n in [0u32, 1, 7, 0x8000_0000, 0xffff_ffff] {
+            assert_eq!(class(n as f32) & !(fpc::PZERO | fpc::PNORM), 0);
+            assert_eq!(
+                class(n as i32 as f32) & !(fpc::PZERO | fpc::PNORM | fpc::NNORM),
+                0
+            );
+        }
+        // What the M rules lean on.
+        assert_eq!(
+            fp_unary_class(24, fpc::PZERO | fpc::PNORM),
+            fpc::PZERO | fpc::PNORM
+        );
+        assert_eq!(
+            fp_unary_class(6, fpc::PZERO | fpc::PNORM | fpc::NNORM),
+            fpc::PZERO | fpc::PNORM
+        );
+        assert_eq!(
+            fp_max_min_class(true, fpc::ALL, 0, Some(1.0)),
+            fpc::PNORM | fpc::PINF
+        );
+        assert_eq!(
+            fp_max_min_class(false, fpc::ALL, 0, Some(-0.5)),
+            fpc::NNORM | fpc::NINF
+        );
+        assert_eq!(fp_unary_class(13, fpc::FINITE) & (fpc::INF | fpc::NAN), 0);
+    }
+
+    /// A module for [`FPCLASS`]: [`kit`] with `dx.op.unary.f32` and
+    /// `dx.op.binary.f32`, and floats of any bits read from a buffer.
+    struct FpKit {
+        k: Kit,
+        unary: V,
+        binary: V,
+        f32t: Ty,
+        i32t: Ty,
+        n: u32,
+    }
+
+    fn fp_kit() -> FpKit {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let f32t = k.m.float();
+        let uty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        k.m.ptr(uty);
+        let unary =
+            k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
+        let bty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        k.m.ptr(bty);
+        let binary =
+            k.m.function("dx.op.binary.f32", bty, Some(Attr::ReadNone), false);
+        FpKit {
+            k,
+            unary,
+            binary,
+            f32t,
+            i32t,
+            n: 0,
+        }
+    }
+
+    impl FpKit {
+        /// An i32 of any bits.
+        fn int(&mut self) -> V {
+            self.n += 1;
+            let (a, b) = (self.k.m.i32(self.n), self.k.m.i32(0));
+            self.k.m.call(self.k.b, self.k.reads, vec![a, b])
+        }
+        /// A float of any bits.
+        fn any(&mut self) -> V {
+            let x = self.int();
+            self.k.m.cast(self.k.b, Cast::Bitcast, x, self.f32t)
+        }
+        fn conv(&mut self, op: Cast) -> V {
+            let x = self.int();
+            self.k.m.cast(self.k.b, op, x, self.f32t)
+        }
+        fn k(&mut self, x: f32) -> V {
+            self.k.m.f32(x.to_bits())
+        }
+        fn unary(&mut self, op: u32, x: V) -> V {
+            let op = self.k.m.i32(op);
+            self.k.m.call(self.k.b, self.unary, vec![op, x])
+        }
+        fn binary(&mut self, op: u32, x: V, y: V) -> V {
+            let op = self.k.m.i32(op);
+            self.k.m.call(self.k.b, self.binary, vec![op, x, y])
+        }
+        /// `lower.rs` `legacy_mul`, in block `b`.
+        fn legacy(&mut self, b: usize, x: V, y: V) -> V {
+            let m = &mut self.k.m;
+            let p = m.bin(b, Bin::Mul, x, y);
+            let zero = m.f32(0);
+            let xz = m.cmp(b, pred::OEQ, x, zero);
+            let yz = m.cmp(b, pred::OEQ, y, zero);
+            let z = m.bin(b, Bin::Or, xz, yz);
+            m.select(b, z, zero, p)
+        }
+        fn keep(&mut self, b: usize, v: V) {
+            let x = self.k.m.cast(b, Cast::Bitcast, v, self.i32t);
+            let z = self.k.m.i32(0);
+            self.k.m.call(b, self.k.writes, vec![x, z]);
+        }
+    }
+
+    /// How a stored legacy product is made after the passes: its guard's
+    /// compares (0: the plain product), and the operand a single compare
+    /// tests.
+    fn fp_guards(m: &Module, stored: V) -> (usize, Option<V>) {
+        let op = |v: V| match v {
+            V::Inst(i) => m.insts[i as usize].op.clone(),
+            _ => panic!("not an instruction: {v:?}"),
+        };
+        let Op::Cast(Cast::Bitcast, f) = op(stored) else {
+            panic!("not a float's bits")
+        };
+        match op(f) {
+            Op::Bin(Bin::Mul, ..) => (0, None),
+            Op::Select(z, ..) => match op(z) {
+                Op::Cmp(pred::OEQ, x, _) => (1, Some(x)),
+                Op::Bin(Bin::Or, ..) => (2, None),
+                other => panic!("guard {other:?}"),
+            },
+            other => panic!("product {other:?}"),
+        }
+    }
+
+    fn fp_case_module(passes: u32) -> (Module, Vec<(usize, Option<V>)>, Vec<Option<V>>) {
+        let mut f = fp_kit();
+        let b = f.k.b;
+        let u = f.conv(Cast::UiToFp);
+        let u2 = f.conv(Cast::UiToFp);
+        let s = f.conv(Cast::SiToFp);
+        let (x, y) = (f.any(), f.any());
+        let sq = f.unary(24, u2);
+        let one = f.k(1.0);
+        let hi = f.binary(35, x, one);
+        let half = f.k(-0.5);
+        let lo = f.binary(36, y, half);
+        let sat = f.unary(7, x);
+        let abs_s = f.unary(6, s);
+        let ex = f.unary(21, x);
+        let nz = f.k(-0.0);
+        let neg = f.k.m.bin(b, Bin::Sub, nz, u);
+        // May be NaN (and a zero): sqrt of a signed integer.
+        let sq_s = f.unary(24, s);
+        // May be -0 or +0: a pick of -0 or uitofp.
+        let pick = {
+            let n = f.int();
+            let m = &mut f.k.m;
+            let zero = m.i32(0);
+            let c = m.cmp(b, pred::EQ, n, zero);
+            let nz = m.f32(0x8000_0000);
+            m.select(b, c, nz, u)
+        };
+        // `max_min` of two non-constants: FMax, and the pick of a zero
+        // whose sign is that of both.
+        let mm = {
+            let r = f.binary(35, u, u2);
+            let m = &mut f.k.m;
+            let i32t = f.i32t;
+            let ia = m.cast(b, Cast::Bitcast, u, i32t);
+            let ib = m.cast(b, Cast::Bitcast, u2, i32t);
+            let either = m.bin(b, Bin::Or, ia, ib);
+            let magnitude = m.i32(0x7fff_ffff);
+            let either = m.bin(b, Bin::And, either, magnitude);
+            let zero = m.i32(0);
+            let zeros = m.cmp(b, pred::EQ, either, zero);
+            let sign = m.bin(b, Bin::And, ia, ib);
+            let signed = m.cast(b, Cast::Bitcast, sign, f.f32t);
+            m.select(b, zeros, signed, r)
+        };
+        // (operands, the operand a single kept compare tests)
+        let cases: [(V, V, Option<V>); 13] = [
+            (u, sq, None),      // M1: uitofp × sqrt(uitofp)
+            (hi, lo, None),     // M2: max(x, 1) × min(y, -0.5)
+            (hi, x, Some(x)),   // M3
+            (x, hi, Some(x)),   // M3, other side
+            (x, y, None),       // loads
+            (sq_s, u, None),    // may be NaN and +0: no rule
+            (pick, u, None),    // may be -0
+            (sat, u, None),     // saturate may give a denormal
+            (s, u, None),       // sitofp may be negative
+            (neg, u, None),     // -uitofp
+            (abs_s, u, None),   // M1: |sitofp|
+            (ex, hi, Some(ex)), // M3: 2^x may be 0
+            (mm, u, None),      // M1: max of two uitofp
+        ];
+        let mut kept = Vec::new();
+        for &(p, q, _) in &cases {
+            let r = f.legacy(b, p, q);
+            f.keep(b, r);
+        }
+        f.k.m.terminate(b, Term::Ret);
+        f.k.m.optimise(passes);
+        f.k.m.write();
+        for st in stores(&f.k.m, b) {
+            kept.push(fp_guards(&f.k.m, st[0]));
+        }
+        (f.k.m, kept, cases.iter().map(|c| c.2).collect())
+    }
+
+    #[test]
+    fn fpclass_strips_legacy_mul_guards_of_provable_operands_only() {
+        let (_, got, single) = fp_case_module(ALL);
+        let want = [0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 0, 1, 0];
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want);
+        for (n, (g, s)) in got.iter().zip(&single).enumerate() {
+            if g.0 == 1 {
+                assert_eq!(g.1, *s, "case {n} keeps the other operand's compare");
+            }
+        }
+        // Without the pass every guard stays.
+        let (_, got, _) = fp_case_module(ALL & !FPCLASS);
+        assert!(got.iter().all(|g| g.0 == 2), "{got:?}");
+    }
+
+    #[test]
+    fn fpclass_loop_carried_values_are_every_class() {
+        let mut f = fp_kit();
+        let entry = f.k.b;
+        let head = f.k.m.new_block();
+        let exit = f.k.m.new_block();
+        let u = f.conv(Cast::UiToFp);
+        f.k.m.terminate(entry, Term::Br(head));
+        let f32t = f.f32t;
+        let p = f.k.m.phi(head, f32t);
+        // p × u: u is M1-plain, p is u on entry but a NaN-able product on
+        // later iterations.
+        let r = f.legacy(head, p, u);
+        let inf = f.k(f32::INFINITY);
+        let r2 = f.k.m.bin(head, Bin::Mul, r, inf);
+        f.k.m.set_phi(p, vec![(u, entry), (r2, head)]);
+        let c = f.k.m.cmp(head, pred::OLT, r, inf);
+        f.k.m.terminate(head, Term::CondBr(c, head, exit));
+        f.keep(exit, r);
+        f.k.m.terminate(exit, Term::Ret);
+        f.k.m.optimise(ALL);
+        f.k.m.write();
+        let st = stores(&f.k.m, exit);
+        assert_eq!(fp_guards(&f.k.m, st[0][0]).0, 2);
     }
 }

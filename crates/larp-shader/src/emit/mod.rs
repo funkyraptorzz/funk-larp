@@ -191,7 +191,14 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it. 128 exact clean-up of the blocks' graph
+///   (`LARP_OPT_CFG_MERGE=0` takes it out). 256 (`RANGE`) clamps and
+///   comparisons of integers decided by the interval each lies in. 512
+///   (`HOIST`) reads of the host's own tables a loop's iterations all make
+///   alike, made once before the loop. 1024 (`FPCLASS`) legacy multiplies
+///   (`0 × anything = +0`) whose operands' float classes (zero, denormal,
+///   normal, infinity, NaN) show the zero guards, or one of them, give
+///   nothing: the plain product, or the one guard left.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
