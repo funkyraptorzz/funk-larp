@@ -3664,13 +3664,74 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 const HELD_LATELY: usize = 64;
 const _: () = assert!(HELD_LATELY == 64);
 
+/// A host list's D3D12 command list, with the wait after a copy on the card
+/// (`crate::barriers::Wait::CopyAfter`) held back until something other
+/// than another such copy is recorded: a copy that follows waits only on
+/// the copies before it (`crate::barriers::wait`), anything else gets the
+/// full wait first. Every way to the list but [`Recorder::raw7`] (its
+/// `Deref`, [`Recorder::list7`]) records a held wait before it is used, so
+/// nothing but `crate::barriers::wait`'s own copy waits is recorded behind
+/// a copy without it.
+pub(crate) struct Recorder {
+    list: ID3D12GraphicsCommandList,
+    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
+    /// (`crate::barriers`): cast once when the list is made.
+    list7: ID3D12GraphicsCommandList7,
+    /// A copy's `CopyAfter` wait, not yet recorded.
+    copy_after: std::sync::atomic::AtomicBool,
+}
+
+impl Recorder {
+    pub(crate) fn new(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Self {
+        Self { list, list7, copy_after: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// The list as `ID3D12GraphicsCommandList7`, a held copy wait recorded
+    /// first.
+    pub(crate) fn list7(&self) -> &ID3D12GraphicsCommandList7 {
+        self.flush();
+        &self.list7
+    }
+
+    /// The list as `ID3D12GraphicsCommandList7` with a held copy wait left
+    /// held: for `crate::barriers::wait` only.
+    pub(crate) fn raw7(&self) -> &ID3D12GraphicsCommandList7 {
+        &self.list7
+    }
+
+    /// Holds a copy's `CopyAfter` wait back ([`Recorder`]).
+    pub(crate) fn hold_copy_after(&self) {
+        self.copy_after.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a copy's `CopyAfter` wait was held, no longer held.
+    pub(crate) fn take_copy_after(&self) -> bool {
+        self.copy_after.swap(false, Ordering::Relaxed)
+    }
+
+    /// Records a held `CopyAfter` wait, if one is.
+    pub(crate) fn flush(&self) {
+        if self.take_copy_after() {
+            crate::barriers::record_copy_after(&self.list7);
+        }
+    }
+}
+
+impl std::ops::Deref for Recorder {
+    type Target = ID3D12GraphicsCommandList;
+
+    /// The list, a held copy wait recorded first ([`Recorder`]).
+    fn deref(&self) -> &ID3D12GraphicsCommandList {
+        self.flush();
+        &self.list
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// The list, through which every command is recorded ([`Recorder`]).
+    pub(crate) list: Recorder,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8203,8 +8264,7 @@ impl Host {
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
-                list,
-                list7,
+                list: Recorder::new(list, list7),
                 deferred: Mutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
                 scratch: Mutex::default(),
@@ -12549,6 +12609,9 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        // (a closed list holds no copy wait, [`HostList::close`]; nothing
+        // held from before is recorded into the new recording)
+        self.list.take_copy_after();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -19903,6 +19966,8 @@ pub(crate) mod pix_test_support {
         BeginEvent(String),
         EndEvent,
         Close,
+        /// A global barrier recorded by `Barrier`: sync and access, before and after.
+        Global([u32; 2], [u32; 2]),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -19918,6 +19983,8 @@ pub(crate) mod pix_test_support {
         offset_of!(ID3D12GraphicsCommandList_Vtbl, BeginEvent) / size_of::<*const ()>();
     const SLOT_END_EVENT: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, EndEvent) / size_of::<*const ()>();
+    const SLOT_BARRIER: usize =
+        offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>();
 
     #[repr(C)]
     struct MockD3D12List {
@@ -20049,6 +20116,30 @@ pub(crate) mod pix_test_support {
             .push(MockListPixOp::EndEvent);
     }
 
+    unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        // SAFETY: `count` groups, as `ID3D12GraphicsCommandList7::Barrier` is given.
+        let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
+        let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
+        for g in groups {
+            if g.Type != D3D12_BARRIER_TYPE_GLOBAL {
+                obj.failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("Barrier: a group of type {}", g.Type.0));
+                continue;
+            }
+            // SAFETY: a global group's `NumBarriers` global barriers.
+            let globals = unsafe { std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, g.NumBarriers as usize) };
+            ops.extend(globals.iter().map(|b| {
+                MockListPixOp::Global(
+                    [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                    [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                )
+            }));
+        }
+    }
+
     unsafe extern "system" fn mock_unexpected(this: *mut c_void) -> usize {
         UNEXPECTED_MOCK_CALLS.fetch_add(1, Ordering::Relaxed);
         if !this.is_null() {
@@ -20070,6 +20161,7 @@ pub(crate) mod pix_test_support {
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
         t[SLOT_END_EVENT] = mock_end_event as *const ();
+        t[SLOT_BARRIER] = mock_barrier as *const ();
         t
     }
 
@@ -20093,8 +20185,7 @@ pub(crate) mod pix_test_support {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
-            list,
-            list7,
+            list: Recorder::new(list, list7),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

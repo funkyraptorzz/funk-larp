@@ -999,12 +999,18 @@ impl Wait {
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
-/// barrier ([`Wait::global`]).
+/// barrier ([`Wait::global`]), the copies' folded where copies follow one
+/// another ([`copy_wait`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
+    let global = copy_wait(&list.list, wait);
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || match global {
+            Some(g) if g == wait.global() => format!("wait (ours, {}): global {}", wait.name(), g.text()),
+            Some(g) => format!("wait (ours, {}, behind a copy): global {}", wait.name(), g.text()),
+            None => format!("wait (ours, {}): held for what follows", wait.name()),
+        };
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -1015,7 +1021,45 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    if let Some(global) = global {
+        record(list.list.raw7(), &[global], &[]);
+    }
+}
+
+/// Between two copies on the card with nothing recorded between them: the
+/// copies after wait on the copies before (read after write, write after
+/// write and write after read of any range), and on nothing else. What came
+/// before the first copy was waited on by its [`Wait::CopyBefore`], whose
+/// sync after (copy) holds every copy behind it, the second too.
+pub(crate) const COPY_TO_COPY: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+};
+
+/// The global barrier to record now for `wait` on `list`, if any:
+/// - [`Wait::CopyAfter`] is held back on the list (none now): what is
+///   recorded next records it first ([`crate::host::Recorder`]),
+/// - [`Wait::CopyBefore`] behind a held one (only copies' waits were
+///   recorded since the copy) is [`COPY_TO_COPY`] in place of the two,
+/// - any other records a held one first, then its own.
+fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
+    match wait {
+        Wait::CopyAfter => {
+            list.hold_copy_after();
+            None
+        }
+        Wait::CopyBefore if list.take_copy_after() => Some(COPY_TO_COPY),
+        _ => {
+            list.flush();
+            Some(wait.global())
+        }
+    }
+}
+
+/// Records a [`Wait::CopyAfter`] held back on `list7`
+/// ([`crate::host::Recorder::flush`]).
+pub(crate) fn record_copy_after(list7: &ID3D12GraphicsCommandList7) {
+    record(list7, &[Wait::CopyAfter.global()], &[]);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -1077,7 +1121,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
-    record(&list.list7, &[EXPOSURE_WAIT], &[]);
+    record(list.list.list7(), &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1153,7 +1197,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(list.list.list7(), &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1194,7 +1238,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(list.list.list7(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1793,5 +1837,115 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    mod copy_waits {
+        use super::super::*;
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+        fn op(g: Global) -> MockListPixOp {
+            MockListPixOp::Global(g.sync, g.access)
+        }
+
+        /// `n` copies on the card one after another, each between its own
+        /// waits as `crate::list` records them.
+        fn copies(list: &HostList, n: usize) {
+            for _ in 0..n {
+                wait(list, Wait::CopyBefore);
+                wait(list, Wait::CopyAfter);
+            }
+        }
+
+        #[test]
+        fn one_copy_waits_before_and_after() {
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn copies_in_a_row_wait_only_on_each_other_between() {
+            for n in 2..=4 {
+                let (list, log) = mock_host_list();
+                copies(&list, n);
+                list.close();
+                log.assert_no_failures();
+                let mut want = vec![op(Wait::CopyBefore.global())];
+                want.extend(std::iter::repeat_n(op(COPY_TO_COPY), n - 1));
+                want.extend([op(Wait::CopyAfter.global()), MockListPixOp::Close]);
+                assert_eq!(*log.ops.lock().unwrap(), want, "{n} copies");
+            }
+        }
+
+        #[test]
+        fn copy_to_copy_waits_on_copies_alone() {
+            assert_eq!(COPY_TO_COPY.sync, [SYNC_COPY, SYNC_COPY]);
+            assert_eq!(COPY_TO_COPY.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST; 2]);
+            // (what the full waits it stands for order between two copies)
+            assert_eq!(Wait::CopyAfter.global().sync[0], SYNC_COPY);
+            assert_eq!(Wait::CopyBefore.global().sync[1], SYNC_COPY);
+            assert_eq!(Wait::CopyAfter.global().access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
+        }
+
+        #[test]
+        fn anything_but_a_copy_records_the_wait_after_the_copy_first() {
+            // Any command recorded through the list.
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            list.pix_set_marker("draw");
+            copies(&list, 1);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::SetMarker("draw".to_owned()),
+                    // (not folded: the marker came between)
+                    op(Wait::CopyBefore.global()),
+                ]
+            );
+
+            // A wait of the layer's own other than a copy's.
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            wait(&list, Wait::ClampAfter);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), op(Wait::ClampAfter.global())]
+            );
+
+            // A global barrier through the list as `ID3D12GraphicsCommandList7` (the
+            // title's barriers, the exposure wait, full waits).
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            record(list.list.list7(), &[FULL], &[]);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), op(FULL)]
+            );
+        }
+
+        #[test]
+        fn a_reopened_list_records_no_wait_held_from_before() {
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            // (as at a reset of a list not closed: the recording is thrown away)
+            assert!(list.list.take_copy_after());
+            assert!(!list.list.take_copy_after());
+            list.pix_set_marker("next");
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), MockListPixOp::SetMarker("next".to_owned())]
+            );
+        }
     }
 }
