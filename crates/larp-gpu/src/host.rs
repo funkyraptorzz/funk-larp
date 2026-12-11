@@ -20007,11 +20007,15 @@ pub(crate) mod pix_test_support {
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
         failures: Arc<Mutex<Vec<String>>>,
+        /// `Barrier` calls recorded.
+        barrier_calls: Arc<AtomicU32>,
     }
 
     pub(crate) struct MockListLog {
         pub(crate) ops: Arc<Mutex<Vec<MockListPixOp>>>,
         pub(crate) failures: Arc<Mutex<Vec<String>>>,
+        /// `Barrier` calls recorded (each may hold several global barriers).
+        pub(crate) barrier_calls: Arc<AtomicU32>,
     }
 
     static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -20133,6 +20137,7 @@ pub(crate) mod pix_test_support {
 
     unsafe extern "system" fn mock_barrier(this: *mut c_void, count: u32, groups: *const D3D12_BARRIER_GROUP) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.barrier_calls.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `count` groups, as `ID3D12GraphicsCommandList7::Barrier` is given.
         let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
         let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
@@ -20191,11 +20196,13 @@ pub(crate) mod pix_test_support {
     pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let failures = Arc::new(Mutex::new(Vec::new()));
+        let barrier_calls = Arc::new(AtomicU32::new(0));
         let raw = Box::into_raw(Box::new(MockD3D12List {
             vtbl: &raw const MOCK_VTBL.0,
             refs: AtomicU32::new(2),
             ops: Arc::clone(&ops),
             failures: Arc::clone(&failures),
+            barrier_calls: Arc::clone(&barrier_calls),
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
@@ -20241,7 +20248,7 @@ pub(crate) mod pix_test_support {
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
         };
-        (host_list, MockListLog { ops, failures })
+        (host_list, MockListLog { ops, failures, barrier_calls })
     }
 
     #[test]
