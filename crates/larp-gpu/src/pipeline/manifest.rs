@@ -49,13 +49,22 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 25] = [
+const RUNTIME_ONLY: [&str; 35] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
+    "LARP_BG_PREWARM",
+    "LARP_BG_PREWARM_THREADS",
+    "LARP_HEAP_AHEAD",
+    "LARP_SHED_DXIL",
+    "LARP_CATALOG_MMAP",
+    "LARP_TEXHEAP_FIT",
+    "LARP_TIGHT_ALIGNMENT",
+    "LARP_PATCH_INSERTQ",
+    "LARP_OPT_FENCE_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
@@ -85,6 +94,7 @@ const RUNTIME_ONLY: [&str; 25] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_INPUT_SCRIPT",
     // The performance overlay: drawn with its own pipeline
     // (`crate::overlay::perf`), made outside the blob cache.
     "LARP_PERF_OVERLAY",
