@@ -2752,11 +2752,35 @@ fn fast_build_mode() -> FastBuildMode {
     })
 }
 
+/// Static bottom-level builds [`adjust_build_flags`] turned from `PREFER_FAST_BUILD` to
+/// `PREFER_FAST_TRACE` (reported per frame with `LARP_CARD_TIMES`): 0 means the title never
+/// asks fast build of a static bottom level and the default rule changes nothing.
+static STATIC_TRACED: AtomicU64 = AtomicU64::new(0);
+
+/// The D3D12 build flags the host builds a structure of title `flags` with (D3D12 values:
+/// 0x01 `ALLOW_UPDATE`, 0x02 `ALLOW_COMPACTION`, 0x04 `PREFER_FAST_TRACE`, 0x08
+/// `PREFER_FAST_BUILD`, 0x10 `MINIMIZE_MEMORY`, 0x20 `PERFORM_UPDATE`).
+///
+/// Default `off`: a static bottom level (neither `ALLOW_UPDATE` nor `PERFORM_UPDATE`) that
+/// asks `PREFER_FAST_BUILD` is built `PREFER_FAST_TRACE` instead — it is built once and traced
+/// every ray-traced frame it lives. The two preferences are mutually exclusive in D3D12; both
+/// combine validly with `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`, which are kept. Top levels
+/// and updatable bottom levels keep the title's flags exactly, so in-place update
+/// compatibility ([`update_compatible`]) is untouched. Applied in [`host_inputs`] alone, so
+/// prebuild, sizing and build always agree.
 fn adjust_build_flags(mode: FastBuildMode, top: bool, flags: u32) -> u32 {
     const ALLOW_UPDATE: u32 = 0x01;
     const PREFER_FAST_TRACE: u32 = 0x04;
     const PREFER_FAST_BUILD: u32 = 0x08;
     const PERFORM_UPDATE: u32 = 0x20;
+    if mode == FastBuildMode::Off {
+        let static_bottom = !top && (flags & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0;
+        return if static_bottom && flags & PREFER_FAST_BUILD != 0 {
+            (flags & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE
+        } else {
+            flags
+        };
+    }
     let apply = match mode {
         FastBuildMode::Off => false,
         FastBuildMode::Tlas => top,
@@ -3379,6 +3403,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            if fast_build_mode() == FastBuildMode::Off && inputs.Flags.0 as u32 != flags {
+                STATIC_TRACED.fetch_add(1, Ordering::Relaxed);
+            }
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
@@ -5683,8 +5710,40 @@ mod live_parts_tests {
         // Updatable dynamic BLAS (ALLOW_UPDATE | PREFER_FAST_TRACE = 0x5) switches to 0x9 on both build and update!
         assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x05), 0x09);
         assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x25), 0x29);
-        // Off leaves everything unchanged.
+        // Off leaves TLAS unchanged.
         assert_eq!(adjust_build_flags(FastBuildMode::Off, true, 0x04), 0x04);
+    }
+
+    #[test]
+    fn off_mode_builds_static_blas_fast_trace_and_keeps_the_rest_exact() {
+        use super::{FastBuildMode, adjust_build_flags};
+        let off = FastBuildMode::Off;
+
+        // Static BLAS asking fast build: fast trace instead, other bits kept.
+        assert_eq!(adjust_build_flags(off, false, 0x08), 0x04);
+        assert_eq!(adjust_build_flags(off, false, 0x0A), 0x06); // + ALLOW_COMPACTION
+        assert_eq!(adjust_build_flags(off, false, 0x18), 0x14); // + MINIMIZE_MEMORY
+        assert_eq!(adjust_build_flags(off, false, 0x1A), 0x16);
+        // Never both preferences on any static BLAS input.
+        for f in (0..0x20u32).filter(|f| f & 0x01 == 0) {
+            assert_ne!(adjust_build_flags(off, false, f) & 0x0C, 0x0C, "{f:#x}");
+        }
+        // Static BLAS already fast trace, or with no preference: unchanged.
+        for f in [0x00u32, 0x02, 0x04, 0x06, 0x14, 0x16] {
+            assert_eq!(adjust_build_flags(off, false, f), f, "{f:#x}");
+        }
+        // Updatable BLAS (build and update) and TLAS keep the title's flags exactly.
+        for f in [0x01u32, 0x05, 0x09, 0x0B, 0x25, 0x29, 0x2B] {
+            assert_eq!(adjust_build_flags(off, false, f), f, "{f:#x}");
+        }
+        for f in [0x04u32, 0x08, 0x09, 0x0A, 0x29] {
+            assert_eq!(adjust_build_flags(off, true, f), f, "{f:#x}");
+        }
+        // Opt-in LARP_RT_FAST_BUILD modes are untouched by the default rule.
+        assert_eq!(adjust_build_flags(FastBuildMode::Tlas, false, 0x08), 0x08);
+        assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x08), 0x08);
+        assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x09), 0x09);
+        assert_eq!(adjust_build_flags(FastBuildMode::All, false, 0x06), 0x0A);
     }
 }
 
@@ -5707,12 +5766,14 @@ pub(crate) fn profile_report(frames: f64) {
     let upd_no_struct = take(C_UPDATE_WITHOUT);
     let larger = take(C_LARGER);
     let scratch_short = take(C_SCRATCH_SHORT);
+    let static_traced = STATIC_TRACED.swap(0, Ordering::Relaxed) as f64 / frames;
     if tops + updates + builds + rehydrates == 0.0 {
         return;
     }
     tracing::info!(
         "rt builds/frame: TLAS={tops:.2}, BLAS_update={updates:.2}, BLAS_build={builds:.2}, rehydrate={rehydrates:.2} \
-         (in_place={in_place:.2}, upd_no_struct={upd_no_struct:.2}, larger={larger:.2}, scratch_short={scratch_short:.2}); \
+         (in_place={in_place:.2}, upd_no_struct={upd_no_struct:.2}, larger={larger:.2}, scratch_short={scratch_short:.2}, \
+         static_traced={static_traced:.2}); \
          flags seen: tlas={:#x} blas={:#x} rehydrate={:#x}",
         SEEN_FLAGS[0].load(Ordering::Relaxed),
         SEEN_FLAGS[1].load(Ordering::Relaxed),
