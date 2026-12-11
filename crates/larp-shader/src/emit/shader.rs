@@ -830,6 +830,9 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();
