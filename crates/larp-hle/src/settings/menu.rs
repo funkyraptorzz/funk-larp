@@ -1458,8 +1458,8 @@ mod release_tests {
         // The ultra modes join where they fit.
         assert_eq!(text(super::next_upscale(def.choices, 0.77)), "balanced");
         assert_eq!(text(super::next_upscale(def.choices, 1.0 / 3.0)), "native");
-        // The default (performance) steps to native.
-        assert_eq!(text(super::next_upscale(def.choices, f64::from(larp_gpu::dlss::DEFAULT_SCALE))), "native");
+        // The default (quality) steps to balanced.
+        assert_eq!(text(super::next_upscale(def.choices, f64::from(larp_gpu::dlss::DEFAULT_SCALE))), "balanced");
     }
 
     #[test]
