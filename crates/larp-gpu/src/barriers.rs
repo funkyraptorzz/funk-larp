@@ -88,12 +88,19 @@
 //! it as one global barrier of the two ([`Global::union`], which orders
 //! what each orders and the first's before scope before the second's
 //! after scope: what two calls in a row order), and a copy's wait before
-//! it is recorded with it. A call with texture barriers is never folded
-//! with another (a layout change is ordered after its own barrier's
-//! before scope only), nor are two globals D3D12 takes in no one barrier.
-//! The legacy transitions of one title call are one call, a texture named
-//! again starting another ([`title_transitions`]).
-//! `LARP_DEDUP_BARRIERS=0` folds nothing.
+//! it is recorded with it. Any other title call is held too, as a batch
+//! of global and texture barriers ([`hold_batch`]); a title call right
+//! behind it joins it in one `Barrier` call only where none of its
+//! barriers waits for one of the batch (its SyncBefore and their
+//! SyncAfter share no stage, [`chains`]) and it names no texture the
+//! batch names: two such calls order nothing of each other, so one call
+//! orders exactly what the two did. Otherwise the batch is recorded first
+//! and nothing is widened or narrowed. Two globals D3D12 takes in no one
+//! barrier are not folded. A barrier from one read to another is passed
+//! like any other: it may order later work behind earlier writes through
+//! the barriers before it. The legacy transitions of one title call are
+//! one call, a texture named again starting another
+//! ([`title_transitions`]). `LARP_DEDUP_BARRIERS=0` folds nothing.
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
@@ -796,31 +803,7 @@ impl Read {
     /// Every entry's ordering is kept or widened, never narrowed.
     /// Opt out with `LARP_DEDUP_BARRIERS=0`.
     fn dedup_globals(&mut self) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| std::env::var_os("LARP_DEDUP_BARRIERS").is_none_or(|v| v != "0"));
-        if !on || self.kept.len() <= 1 {
-            return;
-        }
-        if self.kept.contains(&FULL) {
-            self.kept.clear();
-            self.kept.push(FULL);
-            return;
-        }
-        let mut write = 0;
-        for read in 0..self.kept.len() {
-            let g = self.kept[read];
-            if self.kept[..write].contains(&g) {
-                continue;
-            }
-            match (0..write).find_map(|w| self.kept[w].union(&g).map(|u| (w, u))) {
-                Some((w, u)) => self.kept[w] = u,
-                None => {
-                    self.kept[write] = g;
-                    write += 1;
-                }
-            }
-        }
-        self.kept.truncate(write);
+        dedup_globals_in(&mut self.kept);
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -890,6 +873,34 @@ impl Read {
             self.keep(g);
         }
     }
+}
+
+/// [`Read::dedup_globals`] of the global barriers `kept` of one `Barrier`
+/// call.
+fn dedup_globals_in(kept: &mut Vec<Global>) {
+    if !folding() || kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        kept.clear();
+        kept.push(FULL);
+        return;
+    }
+    let mut write = 0;
+    for read in 0..kept.len() {
+        let g = kept[read];
+        if kept[..write].contains(&g) {
+            continue;
+        }
+        match (0..write).find_map(|w| kept[w].union(&g).map(|u| (w, u))) {
+            Some((w, u)) => kept[w] = u,
+            None => {
+                kept[write] = g;
+                write += 1;
+            }
+        }
+    }
+    kept.truncate(write);
 }
 
 /// The ops line of a title call `(count, groups)` that [`read`] read into
@@ -1137,7 +1148,7 @@ fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
             Held::None => Some(wait.global()),
             Held::Copy(HELD_CONSTANTS) if wait == Wait::ConstantsBefore => None,
             Held::Copy(_) => Some(COPY_TO_COPY),
-            held @ Held::Global(_) => Some(fold_now(list, held, wait.global())),
+            held @ (Held::Global(_) | Held::Batch(_)) => Some(fold_now(list, held, wait.global())),
         },
         _ => {
             list.flush();
@@ -1146,23 +1157,164 @@ fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
     }
 }
 
-/// Records what is held back on `list7` ([`crate::host::Recorder::flush`],
-/// which took it): a held global barrier ([`hold_global`]) where one is,
-/// else a copy's [`Wait::CopyAfter`].
-pub(crate) fn record_copy_after(list7: &ID3D12GraphicsCommandList7) {
-    let held = take_held_global(list7.as_raw() as usize).unwrap_or(Wait::CopyAfter.global());
-    record(list7, &[held], &[]);
+/// Records what is held back on `list7`, of kind `held`
+/// ([`crate::host::Recorder::flush`], which took it): a held global
+/// barrier ([`hold_global`]), a held batch ([`hold_batch`]), else a
+/// copy's [`Wait::CopyAfter`].
+pub(crate) fn record_held(list7: &ID3D12GraphicsCommandList7, held: u8) {
+    let key = list7.as_raw() as usize;
+    match held {
+        HELD_BATCH => {
+            let b = take_held_batch(key).unwrap_or_else(Batch::full);
+            record(list7, &b.globals, &b.textures);
+        }
+        HELD_GLOBAL => record(list7, &[take_held_global(key).unwrap_or(FULL)], &[]),
+        _ => record(list7, &[Wait::CopyAfter.global()], &[]),
+    }
+}
+
+/// Drops what is held for `list7` in the tables here ([`HELD_GLOBALS`],
+/// [`HELD_BATCHES`]): its recording was thrown away
+/// (`crate::host::HostList::open`), and a batch's textures are held by
+/// the list only until then.
+pub(crate) fn forget_held(list7: &ID3D12GraphicsCommandList7) {
+    let key = list7.as_raw() as usize;
+    take_held_global(key);
+    take_held_batch(key);
 }
 
 /// The held state of a [`crate::host::Recorder`] for a global barrier
 /// held back on it: its value is in [`HELD_GLOBALS`]. (The host's own are
 /// `crate::host::HELD_NONE`, `HELD_COPY`, `HELD_CONSTANTS`.)
 const HELD_GLOBAL: u8 = 3;
+/// The held state for a batch of barriers held back ([`hold_batch`]):
+/// its value is in [`HELD_BATCHES`].
+const HELD_BATCH: u8 = 4;
 const _: () = assert!(
     HELD_GLOBAL != crate::host::HELD_NONE
         && HELD_GLOBAL != crate::host::HELD_COPY
         && HELD_GLOBAL != crate::host::HELD_CONSTANTS
+        && HELD_BATCH != crate::host::HELD_NONE
+        && HELD_BATCH != crate::host::HELD_COPY
+        && HELD_BATCH != crate::host::HELD_CONSTANTS
+        && HELD_BATCH != HELD_GLOBAL
 );
+
+/// Global and texture barriers of title calls in a row, held back as one
+/// `Barrier` call ([`hold_batch`]).
+#[derive(Default)]
+struct Batch {
+    globals: Vec<Global>,
+    textures: Vec<Texture>,
+}
+
+// SAFETY: a batch's textures borrow host textures that the list it is
+// held for keeps alive until it is reset (`crate::host::HostList::stated`,
+// told of each before it is held); it is recorded only into that list, and
+// dropped unrecorded when the list is opened again ([`forget_held`]). The
+// pointers are not dereferenced on the thread that moves it.
+unsafe impl Send for Batch {}
+
+impl Batch {
+    /// What stands for a held batch whose value is missing (nothing makes
+    /// one): [`FULL`], never less.
+    fn full() -> Self {
+        Self { globals: vec![FULL], textures: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.globals.is_empty() && self.textures.is_empty()
+    }
+}
+
+/// The batches held back on lists ([`hold_batch`]), by the list's
+/// `ID3D12GraphicsCommandList7` pointer, as [`HELD_GLOBALS`].
+static HELD_BATCHES: std::sync::Mutex<Vec<(usize, Batch)>> = std::sync::Mutex::new(Vec::new());
+/// Entries in [`HELD_BATCHES`]: none, no lock.
+static HELD_BATCHES_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The batch held for the list at `key`, no longer held there.
+fn take_held_batch(key: usize) -> Option<Batch> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HELD_BATCHES_N.load(Relaxed) == 0 {
+        return None;
+    }
+    let mut held = HELD_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|h| h.0 == key)?;
+    let (_, b) = held.swap_remove(at);
+    HELD_BATCHES_N.store(held.len(), Relaxed);
+    Some(b)
+}
+
+/// Holds batch `b` (not empty) back on `list` (nothing held there): the
+/// next command through the list records it first.
+fn hold_batch_value(list: &crate::host::Recorder, b: Batch) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let key = list.raw7().as_raw() as usize;
+    {
+        let mut held = HELD_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        match held.iter_mut().find(|h| h.0 == key) {
+            Some(h) => h.1 = b,
+            None => held.push((key, b)),
+        }
+        HELD_BATCHES_N.store(held.len(), Relaxed);
+    }
+    list.hold_copy_after(HELD_BATCH);
+}
+
+/// The sync bits that each name one stage of the pipeline (INDEX_INPUT
+/// through EXECUTE_INDIRECT); every other bit (ALL, DRAW, ALL_SHADING,
+/// NON_PIXEL_SHADING, the raytracing structure and video bits, SPLIT) is
+/// taken as overlapping every stage.
+const SYNC_STAGES: u32 = 0xffc;
+
+/// Whether a barrier with sync before `before` behind one with sync after
+/// `after` waits for it (the specification's sequential barriers: the
+/// later barrier's SyncBefore names work in the earlier's SyncAfter).
+/// Where it does not, the two in one `Barrier` call order just what the
+/// two calls ordered: neither waits for the other either way.
+fn chains(after: u32, before: u32) -> bool {
+    after != SYNC_NONE && before != SYNC_NONE && (after & before != 0 || (after | before) & !SYNC_STAGES != 0)
+}
+
+/// Whether the barriers `globals` and `textures` of a call may go into one
+/// `Barrier` call with batch `held` recorded before them with no command
+/// between: none of them waits for a barrier of the batch ([`chains`]),
+/// none names a texture the batch names (D3D12 takes no two barriers of a
+/// subresource in a call, and a second layout change is ordered after the
+/// first only by a call of its own), and the call stays within a title
+/// call's most records.
+fn joins(held: &Batch, globals: &[Global], textures: &[Texture]) -> bool {
+    let afters = held.globals.iter().map(|g| g.sync[1]).chain(held.textures.iter().map(|t| t.sync[1]));
+    let befores = || globals.iter().map(|g| g.sync[0]).chain(textures.iter().map(|t| t.sync[0]));
+    held.textures.len() + textures.len() <= MOST_RECORDS as usize
+        && !textures.iter().any(|t| held.textures.iter().any(|h| h.resource == t.resource))
+        && !afters.into_iter().any(|a| befores().any(|b| chains(a, b)))
+}
+
+/// The barriers of a title call (`read`'s kept globals and textures, not
+/// both none), held back on `list` for what follows with what was held
+/// there: a held copy wait or global barrier is folded into a call of
+/// globals alone where [`hold_into`] folds it; a held batch, or what is
+/// still held, takes the call in where it [`joins`] it, and is recorded
+/// as its own call first where it does not. A run of title calls with no
+/// command and no barrier wait between them becomes one `Barrier` call.
+fn hold_batch(list: &crate::host::Recorder, read: &mut Read) {
+    hold_into(list, read);
+    let mut batch = match take_held(list) {
+        Held::None => Batch::default(),
+        Held::Batch(b) => b,
+        held => Batch { globals: held.global().into_iter().collect(), textures: Vec::new() },
+    };
+    if !batch.is_empty() && !joins(&batch, &read.kept, &read.textures) {
+        record(list.raw7(), &batch.globals, &batch.textures);
+        batch = Batch::default();
+    }
+    batch.globals.extend_from_slice(&read.kept);
+    batch.textures.extend_from_slice(&read.textures);
+    dedup_globals_in(&mut batch.globals);
+    hold_batch_value(list, batch);
+}
 
 /// The global barriers held back on lists ([`hold_global`]), by the
 /// list's `ID3D12GraphicsCommandList7` pointer. An entry stands while its
@@ -1216,7 +1368,6 @@ fn hold_global(list: &crate::host::Recorder, g: Global) {
 }
 
 /// What a list held back, taken from it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Held {
     None,
     /// A copy's [`Wait::CopyAfter`], behind copies of the kind
@@ -1224,25 +1375,30 @@ enum Held {
     Copy(u8),
     /// A global barrier ([`hold_global`]).
     Global(Global),
+    /// Barriers of title calls in a row ([`hold_batch`]).
+    Batch(Batch),
 }
 
 impl Held {
-    /// The global barrier it stands for, if any.
-    fn global(self) -> Option<Global> {
+    /// The global barrier it stands for, if it is one ([`Held::Batch`] is
+    /// none: [`fold_now`] records it).
+    fn global(&self) -> Option<Global> {
         match self {
-            Held::None => None,
+            Held::None | Held::Batch(_) => None,
             Held::Copy(_) => Some(Wait::CopyAfter.global()),
-            Held::Global(g) => Some(g),
+            Held::Global(g) => Some(*g),
         }
     }
 }
 
-/// What `list` holds back, no longer held. (A held global whose value is
-/// missing, which nothing makes, is [`FULL`]: never less.)
+/// What `list` holds back, no longer held. (A held global or batch whose
+/// value is missing, which nothing makes, is [`FULL`]: never less.)
 fn take_held(list: &crate::host::Recorder) -> Held {
+    let key = list.raw7().as_raw() as usize;
     match list.take_held() {
         crate::host::HELD_NONE => Held::None,
-        HELD_GLOBAL => Held::Global(take_held_global(list.raw7().as_raw() as usize).unwrap_or(FULL)),
+        HELD_GLOBAL => Held::Global(take_held_global(key).unwrap_or(FULL)),
+        HELD_BATCH => Held::Batch(take_held_batch(key).unwrap_or_else(Batch::full)),
         kind => Held::Copy(kind),
     }
 }
@@ -1260,6 +1416,10 @@ fn folding() -> bool {
 /// them, so all the two calls in a row order), or, where D3D12 takes no
 /// such barrier, `held` recorded now and `g` alone.
 fn fold_now(list: &crate::host::Recorder, held: Held, g: Global) -> Global {
+    if let Held::Batch(b) = &held {
+        record(list.raw7(), &b.globals, &b.textures);
+        return g;
+    }
     let Some(h) = held.global() else {
         return g;
     };
@@ -1286,6 +1446,18 @@ fn pend(list: &crate::host::Recorder, g: Global) {
         return;
     }
     let held = take_held(list);
+    // A held batch takes `g` in where `g` waits for none of it ([`joins`]).
+    if let Held::Batch(mut b) = held {
+        if joins(&b, &[g], &[]) {
+            b.globals.push(g);
+            dedup_globals_in(&mut b.globals);
+            hold_batch_value(list, b);
+            return;
+        }
+        record(list.raw7(), &b.globals, &b.textures);
+        hold_global(list, g);
+        return;
+    }
     let g = fold_now(list, held, g);
     hold_global(list, g);
 }
@@ -1446,8 +1618,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
                 pend(&list.list, read.kept[0]);
+            } else if folding() {
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                // Held for what follows ([`hold_batch`]): a title call right
+                // behind that waits for none of it joins the one call. A
+                // twin's copy behind the call goes through the list, which
+                // records the batch first.
+                hold_batch(&list.list, read);
             } else {
-                hold_into(&list.list, read);
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
                 record(list.list.list7(), &read.kept, &read.textures);
@@ -1485,7 +1664,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// after its own barrier's before scope only, and one in a later call
 /// after the held barrier too.
 fn hold_into(list: &crate::host::Recorder, read: &mut Read) {
-    if read.kept.is_empty() || !read.textures.is_empty() {
+    // (A held batch is [`hold_batch`]'s to fold or record.)
+    if read.kept.is_empty() || !read.textures.is_empty() || list.held() == HELD_BATCH {
         return;
     }
     let Some(h) = take_held(list).global() else {
@@ -1586,6 +1766,21 @@ pub(crate) fn sync_wait(list: &HostList) {
     pend(&list.list, FULL);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
+}
+
+/// A legacy `ResourceBarrier` call of the title's that comes to unordered
+/// access barriers naming no host resource alone (`crate::list` `barrier`:
+/// a buffer's, which has host copies only, or a title texture's, which
+/// enhanced barriers drive): [`FULL`], held for what follows ([`pend`]).
+/// A UAV barrier of no resource orders earlier unordered access before
+/// later unordered access; FULL orders all work and every access, so
+/// never less, and folds with the global barriers around it into one
+/// `Barrier` call where the legacy call was a call of its own.
+pub(crate) fn uav_wait(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    other_barrier(list);
+    pend(&list.list, FULL);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into
@@ -2134,6 +2329,29 @@ mod tests {
         assert_ne!(EXPOSURE_WAIT, FULL);
     }
 
+    /// A buffer barrier from one read to another is no hazard of its own,
+    /// but it is passed: it may be what orders later work behind earlier
+    /// writes. Compute writes, a barrier to pixel shaders' reads, a draw
+    /// reads; this one, pixel reads to compute reads, holds the next
+    /// dispatch behind the draw and so behind the first dispatch's writes
+    /// (the specification's sequential barriers). Dropped, that dispatch
+    /// could start before the writes are done: the first barrier does not
+    /// hold compute work.
+    #[test]
+    fn read_to_read_buffer_barriers_are_passed() {
+        let srv = ACCESS_SHADER_RESOURCE;
+        for g in [
+            Global { sync: [0x10, SYNC_COMPUTE_SHADING], access: [srv, srv] },
+            Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_SOURCE, srv] },
+            Global { sync: [SYNC_ALL_SHADING, SYNC_EXECUTE_INDIRECT], access: [srv, ACCESS_INDIRECT_ARGUMENT] },
+        ] {
+            let mut r = Read::default();
+            r.take(g);
+            assert_eq!(r.kept, vec![g]);
+            assert_eq!(r.dropped, [0, 0]);
+        }
+    }
+
     #[test]
     fn dedup_globals_removes_exact_duplicates_and_collapses_full() {
         let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
@@ -2646,6 +2864,200 @@ mod tests {
                 *log.ops.lock().unwrap(),
                 vec![op(Wait::CopyBefore.global()), MockListPixOp::SetMarker("next".to_owned())]
             );
+        }
+
+        // Title calls with texture barriers in a row ([`hold_batch`]).
+
+        /// A texture barrier on the (never dereferenced) resource `at`.
+        fn tex(at: usize, sync: [u32; 2], layout: [u32; 2]) -> Texture {
+            Texture {
+                sync,
+                access: [ACCESS_COMMON; 2],
+                layout,
+                resource: at as *mut core::ffi::c_void,
+                sub: WHOLE,
+                flags: 0,
+            }
+        }
+
+        fn tex_op(t: &Texture) -> MockListPixOp {
+            MockListPixOp::Texture(t.sync, t.layout, t.resource as usize)
+        }
+
+        /// A title call of `globals` and `textures` as [`title_groups`]
+        /// records it once read.
+        fn texture_call(list: &HostList, globals: &[Global], textures: &[Texture]) {
+            let mut read = Read { kept: globals.to_vec(), ..Default::default() };
+            read.textures.extend_from_slice(textures);
+            hold_batch(&list.list, &mut read);
+        }
+
+        /// Compute writes, then pixel shaders read; render target writes,
+        /// then copies read: neither waits for the other's after scope.
+        const COMPUTE_TO_PIXEL: [u32; 2] = [SYNC_COMPUTE_SHADING, 0x10];
+        const TARGET_TO_COPY: [u32; 2] = [0x40, SYNC_COPY];
+        /// Pixel shaders read, then compute writes: waits for COMPUTE_TO_PIXEL.
+        const PIXEL_TO_COMPUTE: [u32; 2] = [0x10, SYNC_COMPUTE_SHADING];
+
+        #[test]
+        fn chains_is_the_overlap_of_after_and_before_scopes() {
+            assert!(!chains(0x10, 0x40));
+            assert!(!chains(SYNC_COPY, SYNC_COMPUTE_SHADING));
+            assert!(chains(0x10, 0x10 | 0x40));
+            // NONE waits for and is waited on by nothing.
+            assert!(!chains(SYNC_NONE, SYNC_ALL));
+            assert!(!chains(SYNC_ALL, SYNC_NONE));
+            // ALL, DRAW, ALL_SHADING, NON_PIXEL_SHADING and unknown bits
+            // overlap every stage.
+            for wide in [SYNC_ALL, 0x2, SYNC_ALL_SHADING, 0x2000, 0x80_0000, 0x8000_0000] {
+                assert!(chains(wide, SYNC_COPY), "{wide:#x}");
+                assert!(chains(SYNC_COPY, wide), "{wide:#x}");
+            }
+        }
+
+        #[test]
+        fn texture_calls_on_distinct_textures_waiting_for_none_are_one_call() {
+            let (list, log) = mock_host_list();
+            let a = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            let b = tex(0x2000, TARGET_TO_COPY, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
+            texture_call(&list, &[], &[a]);
+            texture_call(&list, &[], &[b]);
+            // (held for what follows)
+            assert_eq!(calls(&log), 0);
+            list.pix_set_marker("draw");
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![tex_op(&a), tex_op(&b), MockListPixOp::SetMarker("draw".to_owned())]
+            );
+            assert_eq!(calls(&log), 1);
+        }
+
+        #[test]
+        fn texture_calls_on_the_same_texture_stay_two_calls_in_order() {
+            let (list, log) = mock_host_list();
+            let a = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            // (no chain by sync, but the same texture's next layout change)
+            let b = tex(0x1000, TARGET_TO_COPY, [LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE]);
+            texture_call(&list, &[], &[a]);
+            texture_call(&list, &[], &[b]);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![tex_op(&a), tex_op(&b), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 2);
+        }
+
+        #[test]
+        fn a_texture_call_that_waits_for_the_held_one_stays_a_call_of_its_own() {
+            let (list, log) = mock_host_list();
+            let a = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            let b = tex(0x2000, PIXEL_TO_COMPUTE, [LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS]);
+            texture_call(&list, &[], &[a]);
+            texture_call(&list, &[], &[b]);
+            list.close();
+            log.assert_no_failures();
+            // Unchanged scopes, in order, two calls.
+            assert_eq!(*log.ops.lock().unwrap(), vec![tex_op(&a), tex_op(&b), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 2);
+        }
+
+        #[test]
+        fn a_held_global_joins_a_texture_call_only_where_it_does_not_wait_for_it() {
+            // Compute writes a buffer read by pixel shaders; then a target
+            // is taken to a copy's read: one call, nothing narrowed.
+            let g = Global { sync: COMPUTE_TO_PIXEL, access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+            let t = tex(0x1000, TARGET_TO_COPY, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
+            let (list, log) = mock_host_list();
+            title_call(&list, g);
+            texture_call(&list, &[], &[t]);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(g), tex_op(&t), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 1);
+
+            // A texture whose before scope is the global's after scope
+            // waits for it: recorded after it, as before.
+            let t = tex(0x1000, PIXEL_TO_COMPUTE, [LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS]);
+            let (list, log) = mock_host_list();
+            title_call(&list, g);
+            texture_call(&list, &[], &[t]);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(g), tex_op(&t), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 2);
+
+            // The copy's wait after (ALL after) is waited for by anything.
+            let t = tex(0x1000, TARGET_TO_COPY, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            texture_call(&list, &[], &[t]);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), tex_op(&t), MockListPixOp::Close]
+            );
+            assert_eq!(calls(&log), 3);
+        }
+
+        #[test]
+        fn a_global_call_behind_a_held_batch_joins_it_only_where_it_does_not_wait_for_it() {
+            let t = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            let free = Global { sync: TARGET_TO_COPY, access: [0x4, ACCESS_COPY_SOURCE] };
+            let (list, log) = mock_host_list();
+            texture_call(&list, &[], &[t]);
+            title_call(&list, free);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(free), tex_op(&t), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 1);
+
+            // The title's full wait waits for everything: two calls.
+            let (list, log) = mock_host_list();
+            texture_call(&list, &[], &[t]);
+            sync_wait(&list);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![tex_op(&t), op(FULL), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 2);
+
+            // A copy's wait before is recorded behind the batch.
+            let (list, log) = mock_host_list();
+            texture_call(&list, &[], &[t]);
+            copies(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![tex_op(&t), op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn a_reopened_list_drops_a_held_batch() {
+            let (list, log) = mock_host_list();
+            let t = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            texture_call(&list, &[], &[t]);
+            // (as `HostList::open`: the recording is thrown away)
+            assert!(list.list.take_copy_after());
+            forget_held(list.list.raw7());
+            assert!(take_held_batch(list.list.raw7().as_raw() as usize).is_none());
+            list.pix_set_marker("next");
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::SetMarker("next".to_owned())]);
+            assert_eq!(calls(&log), 0);
+        }
+
+        #[test]
+        fn legacy_uav_waits_in_a_row_are_one_full_wait() {
+            let (list, log) = mock_host_list();
+            uav_wait(&list);
+            title_call(&list, READ_AFTER_COMPUTE);
+            uav_wait(&list);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(FULL), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 1);
         }
 
         // Calls of global barriers in a row, with no command between.

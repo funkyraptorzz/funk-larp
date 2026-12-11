@@ -3754,10 +3754,19 @@ impl Recorder {
         self.take_held() != HELD_NONE
     }
 
-    /// Records a held `CopyAfter` wait, if one is.
+    /// What is held back ([`HELD_NONE`] for nothing), left held: for
+    /// `crate::barriers` only.
+    pub(crate) fn held(&self) -> u8 {
+        self.copy_after.load(Ordering::Relaxed)
+    }
+
+    /// Records what is held back (a copy's `CopyAfter` wait, a global
+    /// barrier, a batch of barriers: `crate::barriers::record_held`), if
+    /// anything is.
     pub(crate) fn flush(&self) {
-        if self.take_copy_after() {
-            crate::barriers::record_copy_after(&self.list7);
+        let held = self.take_held();
+        if held != HELD_NONE {
+            crate::barriers::record_held(&self.list7, held);
         }
     }
 }
@@ -12683,7 +12692,9 @@ impl HostList {
     pub(crate) fn open(&self) {
         // (a closed list holds no copy wait, [`HostList::close`]; nothing
         // held from before is recorded into the new recording)
-        self.list.take_copy_after();
+        if self.list.take_copy_after() {
+            crate::barriers::forget_held(self.list.raw7());
+        }
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -20052,6 +20063,9 @@ pub(crate) mod pix_test_support {
         Close,
         /// A global barrier recorded by `Barrier`: sync and access, before and after.
         Global([u32; 2], [u32; 2]),
+        /// A texture barrier recorded by `Barrier`: sync and layout, before
+        /// and after, and the resource pointer.
+        Texture([u32; 2], [u32; 2], usize),
     }
 
     const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
@@ -20211,6 +20225,20 @@ pub(crate) mod pix_test_support {
         let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
         let mut ops = obj.ops.lock().unwrap_or_else(|e| e.into_inner());
         for g in groups {
+            if g.Type == D3D12_BARRIER_TYPE_TEXTURE {
+                // SAFETY: a texture group's `NumBarriers` texture barriers.
+                let textures =
+                    unsafe { std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, g.NumBarriers as usize) };
+                ops.extend(textures.iter().map(|b| {
+                    MockListPixOp::Texture(
+                        [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                        [b.LayoutBefore.0 as u32, b.LayoutAfter.0 as u32],
+                        // SAFETY: reads the pointer only, no reference taken.
+                        unsafe { std::mem::transmute_copy::<_, usize>(&b.pResource) },
+                    )
+                }));
+                continue;
+            }
             if g.Type != D3D12_BARRIER_TYPE_GLOBAL {
                 obj.failures
                     .lock()
