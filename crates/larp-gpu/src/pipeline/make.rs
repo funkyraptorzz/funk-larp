@@ -411,7 +411,10 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                let name = s.container_bytes().and_then(|b| entry_name(&b).map(str::to_owned));
+                format!("{} {} {}", s.stage, s.hash, name.as_deref().unwrap_or("?"))
+            })
             .collect();
         named.join(", ")
     }
@@ -2317,6 +2320,8 @@ fn progress() {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     crate::cpus::WARM_OVER.store(true, Ordering::Relaxed);
+                    // (before the collection, so the allocator returns the DXIL's pages)
+                    super::shed_dxil();
                     larp_core::allocator::collect_force();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
