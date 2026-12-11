@@ -421,20 +421,18 @@ pub fn rewrap(container: &[u8], bitcode: &[u8]) -> Option<Vec<u8>> {
     Some(super::container::build(&parts))
 }
 
-/// `LARP_DXC_OPT`: off unless set to something other than `0`, `off`,
-/// `false` or `no` (`1`). Off by default until an A/B on hardware shows a
-/// frame-time gain: on 513 corpus programs the NVIDIA driver (RTX 5070 Ti,
-/// 621.47) took as long to compile the optimised programs as ours, and it
-/// costs ~35 ms a program (optimiser and validator) on a cold cache.
+/// `LARP_DXC_OPT`: on by default when `dxcompiler.dll` and `dxil.dll` are
+/// available; set to `0`, `off`, `false`, or `no` to disable for A/B testing.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_switch(std::env::var("LARP_DXC_OPT").ok().as_deref()))
 }
 
 fn parse_switch(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| !v.is_empty() && !["0", "off", "false", "no"].iter().any(|n| v.eq_ignore_ascii_case(n)))
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => true,
+        Some(v) => !["0", "off", "false", "no"].iter().any(|n| v.eq_ignore_ascii_case(n)),
+    }
 }
 
 /// What became of one program ([`optimise_with`]).
@@ -563,8 +561,8 @@ mod tests {
 
     #[test]
     fn switch_parses() {
-        assert!(!parse_switch(None));
-        assert!(!parse_switch(Some("")));
+        assert!(parse_switch(None));
+        assert!(parse_switch(Some("")));
         assert!(parse_switch(Some("1")));
         assert!(parse_switch(Some("on")));
         for off in ["0", "off", "OFF", "false", "no", " 0 "] {
