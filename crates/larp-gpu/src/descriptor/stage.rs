@@ -175,8 +175,8 @@ struct Heap {
     next: Apart<AtomicU32>,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
-    /// Slots given back.
-    free: Apart<Mutex<Vec<u32>>>,
+    /// Slots given back, handed out lowest first ([`FreeSlots`]).
+    free: Apart<Mutex<FreeSlots>>,
     /// Of each staging slot, the serial of the set of views of per-frame
     /// memory ([`FrameSet`]) that has it while the view there stands; 0:
     /// none (a slot of a kept view, a free one, or a view a change met).
@@ -191,6 +191,80 @@ struct Heap {
 unsafe impl Send for Heap {}
 // SAFETY: as above.
 unsafe impl Sync for Heap {}
+
+/// The staging slots given back ([`Staged`]'s drop, an ended set's), a bit
+/// per slot (set: free), handed out lowest slot first.
+///
+/// A plain list handed back the slots last given back first, in the order
+/// views ended: kept views end one at a time as their entries are let go or
+/// met by a change, and the recording threads' sets end together. After a
+/// few frames every block a thread took held slots from all over the
+/// region (2^18 slots, 8 MB of descriptors), so the views one draw's tables
+/// name, made one after another on one thread, each lay on a descriptor
+/// cache line of its own (NVIDIA's TEX header cache, TSL1, and its L2
+/// lines). Lowest first, a block is the lowest free slots in ascending
+/// order: the runs a whole set gave back come back whole, and the live
+/// views stay packed at the low end of the region.
+///
+/// Which free slot is handed out is free to choose: a slot is given back
+/// only once no live list may name it (the module notes, "The order of
+/// lists").
+struct FreeSlots {
+    bits: Box<[u64]>,
+    /// How many slots the region has.
+    slots: u32,
+    /// The free slots.
+    len: usize,
+    /// No word below this has a free slot.
+    low: usize,
+}
+
+impl FreeSlots {
+    fn new(slots: u32) -> Self {
+        FreeSlots { bits: vec![0; (slots as usize).div_ceil(64)].into_boxed_slice(), slots, len: 0, low: usize::MAX }
+    }
+
+    /// `slot` is free. (Given back twice, it is still handed out once; one
+    /// past the region is not taken.)
+    fn put(&mut self, slot: u32) {
+        if slot >= self.slots {
+            return;
+        }
+        let (word, bit) = (slot as usize / 64, 1u64 << (slot % 64));
+        let w = &mut self.bits[word];
+        if *w & bit == 0 {
+            *w |= bit;
+            self.len += 1;
+            self.low = self.low.min(word);
+        }
+    }
+
+    /// Takes the lowest `most` free slots (all if fewer) onto `into`, the
+    /// lowest last: popped, they come in ascending order.
+    fn take(&mut self, most: usize, into: &mut Vec<u32>) {
+        let from = into.len();
+        let mut word = self.low;
+        while into.len() - from < most && self.len > 0 && word < self.bits.len() {
+            let w = &mut self.bits[word];
+            while *w != 0 && into.len() - from < most {
+                into.push(word as u32 * 64 + w.trailing_zeros());
+                *w &= *w - 1;
+                self.len -= 1;
+            }
+            if *w == 0 {
+                word += 1;
+            }
+        }
+        self.low = if self.len == 0 { usize::MAX } else { word };
+        into[from..].reverse();
+    }
+
+    /// The free slots (the report, diagnostics builds).
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
 
 /// The region of the shader-visible view heap made first
 /// (`super::host::HostHeap::new`).
@@ -215,7 +289,7 @@ pub(crate) fn use_region(
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
-        free: Apart(Mutex::new(Vec::new())),
+        free: Apart(Mutex::new(FreeSlots::new(slots))),
         base,
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
@@ -268,7 +342,7 @@ unsafe impl Sync for Staged {}
 impl Drop for Staged {
     fn drop(&mut self) {
         if let Some(heap) = heap() {
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).put(self.slot);
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
@@ -469,7 +543,10 @@ impl Drop for Ended {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in slots {
+                free.put(slot);
+            }
         }
         drop(framed);
         // A running submission may still read them.
@@ -2041,12 +2118,7 @@ impl Mine {
         if let Some(slot) = self.slots.pop() {
             return Some(slot);
         }
-        {
-            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
-            let n = free.len().min(BLOCK as usize);
-            let at = free.len() - n;
-            self.slots.extend(free.drain(at..));
-        }
+        heap.free.lock().unwrap_or_else(|e| e.into_inner()).take(BLOCK as usize, &mut self.slots);
         if self.slots.is_empty() {
             let first = heap.next.fetch_add(BLOCK, Relaxed);
             if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
@@ -2060,7 +2132,9 @@ impl Mine {
                 });
                 return None;
             }
-            self.slots.extend(first..first + BLOCK);
+            // Popped from the end: handed out ascending, as
+            // [`FreeSlots::take`] leaves them.
+            self.slots.extend((first..first + BLOCK).rev());
         }
         self.slots.pop()
     }
@@ -2605,6 +2679,42 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slots given back scattered and out of order come back lowest first,
+    /// ascending as popped, each once.
+    #[test]
+    fn free_slots_hand_out_lowest_first_in_ascending_runs() {
+        let mut free = FreeSlots::new(1 << 18);
+        // As retirement gives them back: a set's run backwards, single kept
+        // views far apart, a slot twice.
+        for slot in (1000..1300).rev().chain([200_000, 70, 131_071, 5, 70]) {
+            free.put(slot);
+        }
+        assert_eq!(free.len(), 304);
+        let mut block = Vec::new();
+        free.take(BLOCK as usize, &mut block);
+        assert_eq!(block.len(), BLOCK as usize);
+        let popped: Vec<u32> = std::iter::from_fn(|| block.pop()).collect();
+        let want: Vec<u32> = [5, 70].into_iter().chain(1000..1254).collect();
+        assert_eq!(popped, want);
+        assert_eq!(free.len(), 48);
+        // One given back below what is left is next.
+        free.put(6);
+        free.take(BLOCK as usize, &mut block);
+        let popped: Vec<u32> = std::iter::from_fn(|| block.pop()).collect();
+        let want: Vec<u32> = [6].into_iter().chain(1254..1300).chain([131_071, 200_000]).collect();
+        assert_eq!(popped, want);
+        assert_eq!(free.len(), 0);
+        free.take(BLOCK as usize, &mut block);
+        assert!(block.is_empty());
+        // Past the region: not taken.
+        let mut small = FreeSlots::new(100);
+        small.put(127);
+        small.put(99);
+        small.take(4, &mut block);
+        assert_eq!(block, [99]);
+        assert_eq!(small.len(), 0);
+    }
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
