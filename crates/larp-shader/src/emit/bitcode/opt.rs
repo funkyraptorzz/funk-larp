@@ -584,8 +584,15 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
+        let sync_effects = |effects: &mut Option<Vec<Effect>>, funcs: &[Func]| {
+            if let Some(e) = effects.as_mut() {
+                while e.len() < funcs.len() {
+                    e.push(effect(&funcs[e.len()]));
+                }
+            }
+        };
         let mut dead_clean = false;
         if passes & RAYQ != 0 {
             self.coalesce_ray_queries();
@@ -596,7 +603,8 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
-            for round in 0..4 {
+            for round in 0..6 {
+                sync_effects(&mut effects, &self.funcs);
                 let mut changed = if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                     let effects = effects.as_deref().expect("effects computed");
                     self.merge(passes, effects)
@@ -616,6 +624,11 @@ impl Module {
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
+                    changed |= self.simplify_select_trees();
+                    changed |= self.fold_bitfield_extracts();
+                    changed |= self.fold_uniform_wave_reads();
+                    changed |= self.collapse_invariant_wave_waterfalls();
+                    changed |= self.rewrite_interval_scan_loops();
                     let pruned = self.prune();
                     changed |= pruned;
                     if changed {
@@ -624,6 +637,7 @@ impl Module {
                     if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
+                        sync_effects(&mut effects, &self.funcs);
                         let effects = effects.as_deref().expect("effects computed");
                         reached = Some(self.drop_dead_insts(effects));
                         dead_clean = true;
@@ -647,8 +661,15 @@ impl Module {
                 }
             }
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && !self.blocks.is_empty()
+            && self.retype_float_joins()
+        {
+            dead_clean = false;
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
+                sync_effects(&mut effects, &self.funcs);
                 let effects = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(effects);
             }
@@ -3698,6 +3719,8 @@ impl Module {
 
 #[path = "fpclass.rs"]
 mod fpclass;
+#[path = "wave_idioms.rs"]
+mod wave_idioms;
 #[cfg(test)]
 use fpclass::{
     LegacyMul, fp_abs, fp_class_of_bits, fp_flush, fp_max_min_class, fp_neg_sign, fp_negate,
