@@ -41,6 +41,85 @@ struct MeshDynamicPlan {
     /// `(v_out, p_out)` across the threadgroup when counts are not provably
     /// threadgroup-uniform.
     broadcast_slot: Option<u32>,
+    /// Loops before `pre_b` whose latch is an unconditional back edge: their
+    /// iteration limit ([`LOOP_LIMIT`]) would otherwise end the lane at the
+    /// latch (`abort_block`), skipping `setMeshOutputCounts` and its barrier.
+    /// Instead the limit stops the lane at an exiting branch that dominates
+    /// every latch, so it leaves the loop by the program's own exit and still
+    /// reaches `pre_b`. Keyed by that exiting block: `(header, exit on taken)`.
+    limit_exits: HashMap<usize, Vec<(usize, bool)>>,
+    /// The latches of those loops (they count but never abort).
+    soft_latches: HashSet<usize>,
+}
+
+/// For each unconditional back edge (`Jump` latch) reachable before `pre_b`,
+/// the exiting branch the iteration limit can leave the loop by instead of
+/// ending the lane: a `Branch` block of the loop's body, dominating all of
+/// its latches, with one successor outside the body, neither successor a back
+/// edge. `None` if some such loop has none (or the CFG is irreducible there).
+fn mesh_limit_exits(
+    st: &Structured,
+    pre: &[bool],
+    st_idom: &[usize],
+    st_preds: &[Vec<usize>],
+    back: &dyn Fn(usize, usize) -> bool,
+) -> Option<(HashMap<usize, Vec<(usize, bool)>>, HashSet<usize>)> {
+    let n = st.exits.len();
+    let mut latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for u in (0..n).filter(|&u| pre[u]) {
+        if let LaneExit::Jump(t) = st.exits[u]
+            && back(u, t)
+        {
+            latches.entry(t).or_default().push(u);
+        }
+    }
+    let mut exits: HashMap<usize, Vec<(usize, bool)>> = HashMap::new();
+    let mut soft = HashSet::new();
+    for (h, ls) in latches {
+        // The natural loop of `h`: every block reaching a latch without `h`.
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = Vec::new();
+        for &l in &ls {
+            if !dominates_in(st_idom, h, l) {
+                return None;
+            }
+            if !body[l] {
+                body[l] = true;
+                stack.push(l);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            for &q in &st_preds[u] {
+                if !body[q] {
+                    body[q] = true;
+                    stack.push(q);
+                }
+            }
+        }
+        let e = (0..n).find_map(|b| {
+            let LaneExit::Branch {
+                taken, not_taken, ..
+            } = st.exits[b]
+            else {
+                return None;
+            };
+            let out = match (body[taken], body[not_taken]) {
+                (true, false) => false,
+                (false, true) => true,
+                _ => return None,
+            };
+            (body[b]
+                && pre[b]
+                && !back(b, taken)
+                && !back(b, not_taken)
+                && ls.iter().all(|&l| dominates_in(st_idom, b, l)))
+            .then_some((b, out))
+        })?;
+        exits.entry(e.0).or_default().push((h, e.1));
+        soft.extend(ls);
+    }
+    Some((exits, soft))
 }
 
 /// Immediate dominators and RPO order over the structurised DXIL CFG
@@ -252,11 +331,15 @@ fn find_mesh_dynamic_plan(
         }
         place
     };
+    // Every block a lane can run before `pre_b` (not through it) must lead on:
+    // no lane may end (a console `s_endpgm`) before the counts and their
+    // barrier. A loop there is fine as long as no lane leaves the program from
+    // it: see `mesh_limit_exits`.
+    let mut pre = vec![false; p.blocks.len()];
     {
-        let mut vis = vec![false; p.blocks.len()];
         let mut stack = Vec::new();
         if pre_b != 0 {
-            vis[0] = true;
+            pre[0] = true;
             stack.push(0usize);
         }
         while let Some(u) = stack.pop() {
@@ -264,19 +347,20 @@ fn find_mesh_dynamic_plan(
             if succs.is_empty() {
                 return None;
             }
-            if let LaneExit::Jump(t) = st.exits[u]
-                && (st_rpo[t] <= st_rpo[u] || ir_rpo[t] <= ir_rpo[u])
-            {
-                return None;
-            }
             for &s in succs {
-                if s != pre_b && !vis[s] {
-                    vis[s] = true;
+                // (the lowering finds back edges by the IR's order: both must agree)
+                if (st_rpo[s] <= st_rpo[u]) != (ir_rpo[s] <= ir_rpo[u]) {
+                    return None;
+                }
+                if s != pre_b && !pre[s] {
+                    pre[s] = true;
                     stack.push(s);
                 }
             }
         }
     }
+    let back = |u: usize, t: usize| ir_rpo[t] <= ir_rpo[u];
+    let (limit_exits, soft_latches) = mesh_limit_exits(st, &pre, &st_idom, &st_preds, &back)?;
     if pre_insts
         .iter()
         .any(|i| matches!(i.fields, Fields::Exp { .. }))
@@ -840,6 +924,8 @@ fn find_mesh_dynamic_plan(
         p_val,
         bad_bool: bad_bool_out,
         broadcast_slot,
+        limit_exits,
+        soft_latches,
     })
 }
 
@@ -7745,8 +7831,16 @@ impl<'a> Lower<'a> {
             let s1 = self.s.m.i32(slot + 1);
             let p0 = self.s.m.element(self.cur, lds, s0);
             let p1 = self.s.m.element(self.cur, lds, s1);
-            v_out = self.s.m.load(self.cur, p0);
-            p_out = self.s.m.load(self.cur, p1);
+            let v_in = self.s.m.load(self.cur, p0);
+            let p_in = self.s.m.load(self.cur, p1);
+            // Thread 0 wrote these in range, and every thread reaches this
+            // barrier (no lane ends before `pre_b`, `limit_exits`); clamp the
+            // values read back anyway, so `setMeshOutputCounts` never sees
+            // more than the declared maxima whatever the slot held.
+            let v_lt = self.s.m.cmp(self.cur, pred::IULT, v_in, max_v);
+            v_out = self.s.m.select(self.cur, v_lt, v_in, max_v);
+            let p_lt = self.s.m.cmp(self.cur, pred::IULT, p_in, max_p);
+            p_out = self.s.m.select(self.cur, p_lt, p_in, max_p);
         }
 
         let void = self.s.t.void;
@@ -16238,6 +16332,24 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t)
+                    && self.rpo[t] <= self.rpo[b]
+                    && self.mesh_dynamic.as_ref().is_some_and(|d| d.soft_latches.contains(&b)) =>
+            {
+                // Before the dynamic mesh counts: the limit stops the lane at
+                // the loop's exit (`limit_exits`), never here, so it still
+                // reaches `setMeshOutputCounts` and its barrier.
+                let (phi, _) = self.counters[&t];
+                let one = self.s.m.i32(1);
+                let next = self.s.m.bin(self.cur, Bin::Add, phi, one);
+                self.counters
+                    .get_mut(&t)
+                    .expect("header")
+                    .1
+                    .push((next, self.cur));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -16347,6 +16459,34 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // A loop before the dynamic mesh counts whose latch does not
+                // abort (`soft_latches`): the lane leaves here once the loop
+                // ran its limit.
+                let mut cond = cond;
+                let exits = self
+                    .mesh_dynamic
+                    .as_ref()
+                    .and_then(|d| d.limit_exits.get(&b).cloned())
+                    .unwrap_or_default();
+                for (h, out_taken) in exits {
+                    let Some(&(phi, _)) = self.counters.get(&h) else {
+                        continue;
+                    };
+                    // (`taken` may be swapped for a negated condition: go by the block)
+                    let LaneExit::Branch { taken: t0, not_taken: f0, .. } = self.x.st.exits[b]
+                    else {
+                        unreachable!("a branch")
+                    };
+                    let out = if out_taken { t0 } else { f0 };
+                    let limit = self.s.m.i32(self.loop_limit());
+                    if out == taken {
+                        let stop = self.s.m.cmp(self.cur, pred::IUGE, phi, limit);
+                        cond = self.s.m.bin(self.cur, Bin::Or, cond, stop);
+                    } else {
+                        let ok = self.s.m.cmp(self.cur, pred::IULT, phi, limit);
+                        cond = self.s.m.bin(self.cur, Bin::And, cond, ok);
+                    }
+                }
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -16411,13 +16551,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.loop_limit());
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
@@ -16435,6 +16569,16 @@ impl<'a> Lower<'a> {
             .1
             .push((next, self.cur));
         over
+    }
+
+    /// The iteration limit of this stage's loops (see `count_iteration`).
+    fn loop_limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -18521,5 +18665,149 @@ mod uav_fence_tests {
         let t = vec![vec![Write, Barrier]];
         let f = uav_fenced_barriers(&t, &[vec![]], &[true]);
         assert_eq!(f, HashSet::from([(0, 1)]));
+    }
+}
+
+#[cfg(test)]
+mod mesh_dynamic_tests {
+    //! `find_mesh_dynamic_plan` with a loop before the allocation request:
+    //! console mesh programs of one 32-lane wave, encoded as RDNA2 words.
+    use super::{MeshDynamicPlan, find_mesh_dynamic_plan};
+    use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+    use std::collections::HashMap;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const M0: u32 = 124;
+    const fn sop1_mov(sdst: u32, src: u32) -> u32 {
+        0xBE80_0300 | sdst << 16 | src
+    }
+    const fn sop2(op: u32, sdst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | src1 << 8 | src0
+    }
+    const fn sopc(op: u32, src0: u32, src1: u32) -> u32 {
+        0xBF00_0000 | op << 16 | src1 << 8 | src0
+    }
+    const fn sopp(op: u32, imm: i16) -> u32 {
+        0xBF80_0000 | op << 16 | imm as u16 as u32
+    }
+    /// `v_readfirstlane_b32 s<sdst>, v0`: one lane's value, not the group's.
+    const fn readfirstlane_v0(sdst: u32) -> u32 {
+        0x7E00_0000 | sdst << 17 | 2 << 9 | 256
+    }
+    /// `v_cmpx_eq_u32 exec, 0, v0`: lane 0 alone sends the request.
+    const CMPX_LANE0: u32 = 0x7C00_0000 | 0xD2 << 17 | 128;
+
+    /// `prefix`, then a loop the wave leaves once `s20` (counting from 0)
+    /// reaches `s8` (read from a lane, not a literal: the
+    /// loop keeps its iteration limit), whose latch jumps back
+    /// unconditionally; then counts `(v, 1)` into M0 and lane 0's
+    /// `s_sendmsg(GS_ALLOC_REQ)`.
+    fn program(prefix: &[u32], lane_count: bool) -> Vec<u32> {
+        let mut w = prefix.to_vec();
+        w.push(readfirstlane_v0(8));
+        w.push(sop1_mov(20, 128));
+        // L: s_add_u32 s20, s20, 1; s_cmp_ge_u32 s20, s8; s_cbranch_scc1 OUT; s_branch L
+        w.push(sop2(0x00, 20, 20, 129));
+        w.push(sopc(0x09, 20, 8));
+        w.push(sopp(5, 1));
+        w.push(sopp(2, -4));
+        // OUT:
+        w.push(if lane_count { readfirstlane_v0(21) } else { sop1_mov(21, 131) });
+        w.push(sop1_mov(22, 129));
+        w.push(sop2(0x1E, 23, 22, 140));
+        w.push(sop2(0x10, 24, 21, 23));
+        w.extend([CMPX_LANE0, sopp(8, 2)]);
+        w.extend([sop1_mov(M0, 24), sopp(0x10, 9)]);
+        w.push(S_ENDPGM);
+        w
+    }
+
+    fn native(words: &[u32]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn plan_of(words: &[u32]) -> Option<MeshDynamicPlan> {
+        let native = native(words);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let StageIo::Ms(ms) = &native.io else { unreachable!() };
+        let mut lds = 0;
+        find_mesh_dynamic_plan(&p, &st, &io, ms, &HashMap::new(), &mut lds)
+    }
+
+    /// Translated as `emit` does, and validated where `dxil.dll` is.
+    fn emits(words: &[u32]) {
+        let native = native(words);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        assert_eq!(shader.stage, HwStage::Ms);
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+
+    /// A loop before the request whose latch jumps back: dynamic counts, the
+    /// limit leaving by the loop's own exit (never ending the lane before the
+    /// counts' barrier), one lane's count broadcast through LDS.
+    #[test]
+    fn a_loop_before_the_request_keeps_dynamic_counts_with_its_limit_at_the_exit() {
+        let words = program(&[], true);
+        let plan = plan_of(&words).expect("dynamic counts");
+        assert_eq!(plan.soft_latches.len(), 1, "{plan:?}");
+        assert_eq!(plan.limit_exits.len(), 1, "{plan:?}");
+        let (&e, hs) = plan.limit_exits.iter().next().unwrap();
+        assert_eq!(hs.len(), 1);
+        // the exit is the loop's header, which leaves on `taken` (SCC1)
+        assert_eq!(hs[0], (e, true));
+        assert!(plan.broadcast_slot.is_some(), "one lane's count: {plan:?}");
+        emits(&words);
+    }
+
+    /// The same with a count the whole group shares: no broadcast, no barrier.
+    #[test]
+    fn a_loop_before_the_request_with_a_group_count_needs_no_barrier() {
+        let words = program(&[], false);
+        let plan = plan_of(&words).expect("dynamic counts");
+        assert_eq!(plan.soft_latches.len(), 1, "{plan:?}");
+        assert!(plan.broadcast_slot.is_none(), "{plan:?}");
+        emits(&words);
+    }
+
+    /// A per-lane `s_endpgm` before the request (lanes with `v0 != 0` end):
+    /// those lanes would never reach the counts' barrier, so the program
+    /// keeps the static counts.
+    #[test]
+    fn an_early_end_before_the_request_keeps_static_counts() {
+        // v_cmpx_eq_u32 exec, 0, v0; s_cbranch_execz +1 (to the end); s_branch +1; s_endpgm
+        let prefix = [CMPX_LANE0, sopp(8, 1), sopp(2, 1), S_ENDPGM];
+        let words = program(&prefix, true);
+        assert!(plan_of(&words).is_none());
+        emits(&words);
+        // the same without the early end has dynamic counts (the control)
+        let control = [sopp(2, 0)];
+        assert!(plan_of(&program(&control, true)).is_some());
     }
 }
