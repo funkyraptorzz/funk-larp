@@ -2749,7 +2749,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
-        if crate::host::host().is_none() {
+        if crate::host::host().is_none() || !graphics_on(list) {
             return;
         }
         let next_depth = crate::descriptor::dsv_record(depth);
@@ -2987,6 +2987,14 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // A compute list (`crate::queues::async_compute`) has no graphics
+        // fixed-function state: setting any (targets, topology, viewports,
+        // scissors, blend factor, stencil reference, depth bounds) is a
+        // graphics command a compute list may not record, and a title's
+        // compute list sets none of it to set again.
+        if list.is_compute() {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3171,6 +3179,9 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if !graphics_on(list) {
+            return false;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -7874,23 +7885,48 @@ impl CastUse {
     }
 }
 
-/// Fixed-function state, straight onto the host list.
+/// Whether graphics-only commands may go into `list`: not into a compute
+/// list (`HostList::is_compute`), where D3D12 removes the device for them.
+/// A title's compute list records none; one that does is said once and the
+/// command left out.
+fn graphics_on(list: &HostList) -> bool {
+    if list.is_compute() {
+        once!("async compute: a graphics command on a compute list is left out (LARP_ASYNC_COMPUTE=0 keeps it)");
+        return false;
+    }
+    true
+}
+
+/// Fixed-function state, straight onto the host list (none onto a compute
+/// list, [`graphics_on`]).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if !graphics_on(list) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if !graphics_on(list) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if !graphics_on(list) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if !graphics_on(list) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
@@ -7898,6 +7934,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if !graphics_on(list) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
@@ -7909,6 +7948,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 fn emit_topology(list: &HostList, topology: u32) {
+    if !graphics_on(list) {
+        return;
+    }
     let host = match topology {
         RECTANGLES => 4,
         TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -7950,6 +7992,41 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 #[cfg(test)]
 mod fixed_state_tests {
     use super::*;
+
+    /// A host list cut at a wait (`crate::list::cut`) or left by NGX is set
+    /// again ([`State::replay`]): a compute list (`LARP_ASYNC_COMPUTE`) gets
+    /// no graphics command (its mock fails `OMSetRenderTargets`, and every
+    /// other graphics command is a call the mock does not expect).
+    #[test]
+    fn a_compute_list_is_set_again_with_no_graphics_command() {
+        let (list, log) = crate::host::pix_test_support::mock_host_list_of(true);
+        let mut state = State::default();
+        state.topology_set = true;
+        state.viewports.push(D3D12_VIEWPORT { Width: 8.0, Height: 8.0, MaxDepth: 1.0, ..Default::default() });
+        state.scissors.push(RECT { left: 0, top: 0, right: 8, bottom: 8 });
+        state.blend = Some([1.0; 4]);
+        state.stencil = Some(1);
+        state.replay(&list);
+        state.after_foreign(&list);
+        // The title's own calls on it, too.
+        state.set_viewports(&list, &[D3D12_VIEWPORT { Width: 4.0, Height: 4.0, MaxDepth: 1.0, ..Default::default() }]);
+        state.set_scissors(&list, &[RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+        state.set_topology(&list, 5);
+        state.set_stencil_ref(&list, 2);
+        state.set_blend_factor(&list, Some(&[0.5; 4]));
+        log.assert_no_failures();
+        // The pipeline, root signatures and heaps are still set again by the next dispatch.
+        assert_eq!((state.host_pipeline, state.host_roots, state.host_heaps), (0, [0; 2], [0; 2]));
+    }
+
+    /// The same on a direct list sets the targets again (none set: none).
+    #[test]
+    fn a_direct_list_is_set_again_with_its_targets() {
+        let (list, log) = crate::host::pix_test_support::mock_host_list_of(false);
+        let mut state = State::default();
+        state.replay(&list);
+        log.assert_no_failures();
+    }
 
     #[test]
     fn f32_array_eq_is_bitwise_exact() {
