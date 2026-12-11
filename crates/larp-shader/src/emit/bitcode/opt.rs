@@ -123,6 +123,12 @@ const CHEAP_REUSE_BLOCK_THRESHOLD: usize = 256;
 /// Maximum dominator-tree depth delta for cross-block [`REUSE`] of cheap
 /// values when the [`CHEAP_REUSE_BLOCK_THRESHOLD`] cap is active.
 const CHEAP_REUSE_MAX_DEPTH: u32 = 2;
+/// [`HOIST`] moves heap handles only out of loops of at most this many
+/// blocks.
+const HOIST_HANDLE_MAX_BLOCKS: usize = 8;
+/// [`HOIST`] moves the heap handles of a loop only where it has at most this
+/// many to move.
+const HOIST_HANDLE_MAX: usize = 2;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -2614,7 +2620,9 @@ impl Module {
     /// block once its operands do: arithmetic defined for every input (no
     /// division or remainder, shifts only by a constant below the width),
     /// casts, and the pure calls that make a host table's handle or clamp
-    /// its index (`dx.op.binary`).
+    /// its index (`dx.op.binary`), or make a heap handle (its index is
+    /// clamped into the heap, `shader.rs` `heap_handle`, and a handle made
+    /// and not used reads nothing).
     fn hoistable_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => false,
@@ -2631,7 +2639,8 @@ impl Module {
                 func.attr == Some(Attr::ReadNone)
                     && (name.starts_with("binary.")
                         || name == "annotateHandle"
-                        || name == "createHandleFromBinding")
+                        || name == "createHandleFromBinding"
+                        || name == "createHandleFromHeap")
             }
             _ => false,
         }
@@ -2640,15 +2649,30 @@ impl Module {
     /// [`HOIST`]: moves the reads of the host's tables whose place no
     /// iteration changes to their loop's preheader, innermost loops first
     /// (a read moved out of an inner loop may then leave the outer one).
-    /// Returns whether anything moved.
+    /// In loops of at most [`HOIST_HANDLE_MAX_BLOCKS`] blocks, also the heap
+    /// handles (`annotateHandle` of `createHandleFromHeap`) of blocks every
+    /// iteration runs whose index no iteration changes, where there are at
+    /// most [`HOIST_HANDLE_MAX`] of them: a handle live across a small loop
+    /// in place of one made each iteration, and never more, so a large
+    /// shader's registers stay as they were. Returns whether anything moved.
     fn hoist(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let ff = self.fixed_funcs();
-        if ff.binding.is_none() || !ff.buf_load.iter().any(|&l| l) {
+        let tables = ff.binding.is_some() && ff.buf_load.iter().any(|&l| l);
+        let heap = self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap");
+        if !tables && heap.is_none() {
             return false;
         }
+        let heap_handle = |m: &Self, i: u32| -> bool {
+            let Op::Call(f, args) = &m.insts[i as usize].op else {
+                return false;
+            };
+            Some(*f) == ff.annotate
+                && matches!(args.get(1), Some(&V::Inst(h))
+                    if matches!(m.insts[h as usize].op, Op::Call(g, _) if Some(g as usize) == heap))
+        };
         let tree = self.dominator_tree();
         let n = self.blocks.len();
         // Dominance by the tree's preorder intervals.
@@ -2743,6 +2767,43 @@ impl Module {
                             state.remove(&o);
                         }
                     }
+                }
+            }
+            // Heap handles of a small loop, made every iteration: all of
+            // them or none (more than the cap would be more registers live
+            // across the loop; a later round must not move the rest).
+            if heap.is_some() && lp.size <= HOIST_HANDLE_MAX_BLOCKS {
+                let (mut try_state, mut try_moved) = (state.clone(), Vec::new());
+                let mut handles = 0;
+                for &b in &tree.order {
+                    if !lp.body[b] || !lp.latches.iter().all(|&l| dominates(b, l)) {
+                        continue;
+                    }
+                    for &i in &self.blocks[b].body {
+                        if !heap_handle(self, i) {
+                            continue;
+                        }
+                        let mark = try_moved.len();
+                        let ok = self.hoist_chain(
+                            i,
+                            &lp.body,
+                            &block_of,
+                            &ff,
+                            &mut try_state,
+                            &mut try_moved,
+                            0,
+                        );
+                        if !ok {
+                            for o in try_moved.drain(mark..) {
+                                try_state.remove(&o);
+                            }
+                        } else if try_moved.len() > mark {
+                            handles += 1;
+                        }
+                    }
+                }
+                if handles <= HOIST_HANDLE_MAX {
+                    moved.append(&mut try_moved);
                 }
             }
             if moved.is_empty() {
@@ -4751,6 +4812,9 @@ mod tests {
         load: V,
         store: V,
         binary: V,
+        heap: V,
+        ann: V,
+        props_ty: Ty,
     }
 
     fn hoist_kit() -> HoistKit {
@@ -4783,6 +4847,9 @@ mod tests {
         let bin_fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
         m.ptr(bin_fty);
         let binary = m.function("dx.op.binary.i32", bin_fty, Some(Attr::ReadNone), false);
+        let heap_fty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(heap_fty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_fty, Some(Attr::ReadNone), false);
         let entry = m.new_block();
         let handle = |m: &mut Module, slot: u32, space: u32, class: u8| {
             let (r, s, c) = (m.i32(slot), m.i32(space), m.i8(class));
@@ -4804,6 +4871,9 @@ mod tests {
             load,
             store,
             binary,
+            heap,
+            ann,
+            props_ty,
         }
     }
 
@@ -4824,6 +4894,31 @@ mod tests {
             let byte = self.m.bin(block, Bin::Shl, slot, two);
             let table = self.table;
             self.read(block, table, byte)
+        }
+        /// `shader.rs` `heap_handle` of a view at heap `index` (clamped into
+        /// the heap) in `block`, annotated; and a read through it.
+        fn heap_read(&mut self, block: usize, index: V) -> (V, V) {
+            let (umin, limit) = (self.m.i32(40), self.m.i32(1_000_000));
+            let binary = self.binary;
+            let index = self.m.call(block, binary, vec![umin, index, limit]);
+            let (op, f) = (self.m.i32(218), self.m.bool(false));
+            let heap = self.heap;
+            let h = self.m.call(block, heap, vec![op, index, f, f]);
+            let (op, k11, k0) = (self.m.i32(216), self.m.i32(11), self.m.i32(0));
+            let props = self.m.aggregate(self.props_ty, &[k11, k0]);
+            let ann = self.ann;
+            let h = self.m.call(block, ann, vec![op, h, props]);
+            let off = self.m.i32(0);
+            (h, self.read(block, h, off))
+        }
+        /// The heap handles (`createHandleFromHeap`) of `block`.
+        fn heap_handles(&self, block: usize) -> usize {
+            let V::Func(heap) = self.heap else { unreachable!() };
+            self.m.blocks[block]
+                .body
+                .iter()
+                .filter(|&&i| matches!(self.m.insts[i as usize].op, Op::Call(f, _) if f == heap))
+                .count()
         }
         /// A value of any bits, read from the writable buffer in `block`.
         fn any(&mut self, block: usize, n: u32) -> V {
@@ -5037,6 +5132,66 @@ mod tests {
         assert!(!k.m.hoistable_op(inst(div)), "division by zero is undefined");
         assert!(k.m.hoistable_op(inst(add)));
         assert!(!k.m.hoistable_op(inst(x)), "an extract of a read is not moved alone");
+    }
+
+    /// A small loop's heap handles of an index made before it move to the
+    /// preheader where there are at most [`HOIST_HANDLE_MAX`] of them; one of
+    /// an index the loop changes, one in a branch inside the loop, all those
+    /// of a loop with more, and those of a loop of more than
+    /// [`HOIST_HANDLE_MAX_BLOCKS`] blocks stay. The reads through them stay
+    /// where they were.
+    #[test]
+    fn hoist_moves_few_invariant_heap_handles_out_of_small_loops() {
+        // entry -> head (handles, branch) -> side -> pad.. -> latch -> head | exit
+        let build = |invariant: usize, pad: usize| {
+            let mut k = hoist_kit();
+            let entry = k.entry;
+            let slots: Vec<V> = (0..invariant as u32 + 1).map(|n| k.any(entry, n)).collect();
+            let (head, side, latch, exit) =
+                (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(entry, Term::Br(head));
+            let i = k.m.phi(head, k.i32t);
+            let (zero, one, ten) = (k.m.i32(0), k.m.i32(1), k.m.i32(10));
+            for &slot in &slots[..invariant] {
+                let (_, r) = k.heap_read(head, slot);
+                k.keep(head, r);
+            }
+            // Varying: the index is the counter.
+            let (_, r) = k.heap_read(head, i);
+            k.keep(head, r);
+            let c = k.m.cmp(head, pred::EQ, i, zero);
+            k.m.terminate(head, Term::CondBr(c, side, latch));
+            // Only some iterations: in a branch.
+            let (_, r) = k.heap_read(side, slots[invariant]);
+            k.keep(side, r);
+            // `pad` diamonds that each store (two blocks each, none fused).
+            let mut last = side;
+            for n in 0..pad as u32 {
+                let (arm, join) = (k.m.new_block(), k.m.new_block());
+                let kn = k.m.i32(n);
+                let c = k.m.cmp(last, pred::EQ, i, kn);
+                k.m.terminate(last, Term::CondBr(c, arm, join));
+                k.keep(arm, kn);
+                k.m.terminate(arm, Term::Br(join));
+                last = join;
+            }
+            k.m.terminate(last, Term::Br(latch));
+            let next = k.m.bin(latch, Bin::Add, i, one);
+            let more = k.m.cmp(latch, pred::IULT, next, ten);
+            k.m.terminate(latch, Term::CondBr(more, head, exit));
+            k.m.set_phi(i, vec![(zero, entry), (next, latch)]);
+            k.m.terminate(exit, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            (k.heap_handles(entry), k.heap_handles(head), k.heap_handles(side))
+        };
+        // One invariant handle: it moves; the counter's and the branch's stay.
+        assert_eq!(build(1, 0), (1, 1, 1));
+        // Two move; three are more than the cap: none moves.
+        assert_eq!(build(2, 0), (2, 1, 1));
+        assert_eq!(build(HOIST_HANDLE_MAX + 1, 0), (0, HOIST_HANDLE_MAX + 2, 1));
+        // A loop of more than eight blocks (3 + 2 x 4) keeps its handles.
+        assert_eq!(build(1, HOIST_HANDLE_MAX_BLOCKS / 2), (0, 2, 1));
     }
 
     /// `lower.rs` `v_max_i32` / `v_min_i32`: `select(a p b, a, b)`.
