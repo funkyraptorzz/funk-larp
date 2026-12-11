@@ -392,6 +392,13 @@ struct FixedFuncs {
     binding: Option<u32>,
 }
 
+/// What [`RANGE`] knows of the module's functions.
+struct RangeFuncs {
+    /// Per function: `dx.op.binary` on integers ([`Module::binary_funcs`]).
+    binary: Vec<bool>,
+    fixed: FixedFuncs,
+}
+
 /// Precomputed per-function category for [`Module::usage`].
 #[derive(Clone, Copy)]
 enum UsageCall {
@@ -1056,11 +1063,10 @@ impl Module {
         FixedFuncs { buf_load, annotate, binding }
     }
 
-    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
-    /// any buffer read where the program stores to none (`every`), else a
-    /// read of one of the host's own tables, which no view of the title's
-    /// lies in.
-    fn fixed_read(&self, i: u32, every: bool, ff: &FixedFuncs) -> bool {
+    /// Whether `i` is a buffer read [`Self::fixed_read`] takes: with `every`,
+    /// any; else one of the host's own tables (`table`: that one, else any of
+    /// them).
+    fn host_table_read(&self, i: u32, every: bool, table: Option<u8>, ff: &FixedFuncs) -> bool {
         let call = |v: V, expected_fn: Option<u32>| -> Option<&[V]> {
             let target = expected_fn?;
             let V::Inst(a) = v else { return None };
@@ -1079,7 +1085,7 @@ impl Module {
             return true;
         }
         // The handle's binding: (first, last, space, class), class 0 an SRV.
-        let binding = || -> Option<bool> {
+        let binding = || -> Option<u64> {
             let annotated = call(*args.get(1)?, ff.annotate)?;
             let made = call(*annotated.get(1)?, ff.binding)?;
             let V::Const(bind) = *made.get(1)? else {
@@ -1093,9 +1099,22 @@ impl Module {
                 _ => None,
             };
             let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
-            Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
+            let slot = field(0)?;
+            (tables.contains(&slot) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
+                .then_some(slot)
         };
-        binding().unwrap_or(false)
+        match table {
+            Some(t) => binding() == Some(u64::from(t)),
+            None => binding().is_some(),
+        }
+    }
+
+    /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
+    /// any buffer read where the program stores to none (`every`), else a
+    /// read of one of the host's own tables, which no view of the title's
+    /// lies in.
+    fn fixed_read(&self, i: u32, every: bool, ff: &FixedFuncs) -> bool {
+        self.host_table_read(i, every, None, ff)
     }
 
     /// Whether `i` is a cheap 1-cycle ALU, cast, extract, or descriptor-handle
@@ -2305,6 +2324,63 @@ impl Module {
             .collect()
     }
 
+    /// [`RANGE`]: instruction `i` as the larger or the smaller of two
+    /// integers, `(max, signed, a, b)`: `dx.op.binary` IMax 37, IMin 38,
+    /// UMax 39, UMin 40, or the select `lower.rs` makes of `v_max_i32`,
+    /// `v_min_u32`, `v_med3_i32` and the like (`select(a p b, a, b)`, or
+    /// with the arms swapped, the other one). Ties pick either: they are
+    /// the same value.
+    fn min_max(&self, i: u32, rf: &RangeFuncs) -> Option<(bool, bool, V, V)> {
+        match self.insts[i as usize].op {
+            Op::Call(f, ref args) if rf.binary[f as usize] && args.len() == 3 => {
+                let (max, signed) = match self.int_k(args[0])?.1 {
+                    37 => (true, true),
+                    38 => (false, true),
+                    39 => (true, false),
+                    40 => (false, false),
+                    _ => return None,
+                };
+                Some((max, signed, args[1], args[2]))
+            }
+            Op::Select(V::Inst(c), t, f) => {
+                let Op::Cmp(p, a, b) = self.insts[c as usize].op else {
+                    return None;
+                };
+                let greater = match p {
+                    pred::IUGT | pred::IUGE | pred::SGT | pred::SGE => true,
+                    pred::IULT | pred::IULE | pred::SLT | pred::SLE => false,
+                    _ => return None,
+                };
+                let signed = (pred::SGT..=pred::SLE).contains(&p);
+                if (t, f) == (a, b) {
+                    Some((greater, signed, a, b))
+                } else if (t, f) == (b, a) {
+                    Some((!greater, signed, a, b))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// [`RANGE`]: whether `v` is the dword `lower.rs` `shift_at` reads from
+    /// the host's table of raw view shifts (`SLOT_SHIFTS`): the extract of
+    /// its first component, as an integer or bitcast from a float.
+    fn is_view_shift(&self, v: V, rf: &RangeFuncs) -> bool {
+        let mut v = v;
+        if let V::Inst(c) = v
+            && let Op::Cast(Cast::Bitcast, x) = self.insts[c as usize].op
+        {
+            v = x;
+        }
+        let V::Inst(e) = v else { return false };
+        let Op::Extract(V::Inst(load), 0) = self.insts[e as usize].op else {
+            return false;
+        };
+        self.host_table_read(load, false, Some(SLOT_SHIFTS), &rf.fixed)
+    }
+
     /// [`RANGE`]: the interval of the integer `v` (`spans` by instruction,
     /// `None` where not yet known: every value of its width).
     fn span_of(&self, spans: &[Option<Span>], v: V) -> Option<Span> {
@@ -2327,7 +2403,7 @@ impl Module {
     /// [`RANGE`]: the interval of instruction `i`'s integer result from its
     /// operands' (every value of its width where they say nothing). A join
     /// of a value not yet walked (a loop's back edge) is every value.
-    fn span(&self, spans: &[Option<Span>], i: u32, binary: &[bool]) -> Option<Span> {
+    fn span(&self, spans: &[Option<Span>], i: u32, rf: &RangeFuncs) -> Option<Span> {
         let inst = &self.insts[i as usize];
         let bits = self.int_bits(inst.ty)?;
         let all = mask(bits);
@@ -2336,6 +2412,28 @@ impl Module {
         // Every bit at or below the highest of `x`.
         let smear = |x: u64| if x == 0 { 0 } else { u64::MAX >> x.leading_zeros() };
         let width = u64::from(bits);
+        if let Some((max, signed, a, b)) = self.min_max(i, rf) {
+            let ((la, ha), (lb, hb)) = (s(a), s(b));
+            let half = all >> 1;
+            let r = match (max, signed && (ha > half || hb > half)) {
+                // Unsigned, or signed where neither may be negative.
+                (true, false) => (la.max(lb), ha.max(hb)),
+                (false, false) => (la.min(lb), ha.min(hb)),
+                // A signed max with one side never negative is never
+                // negative: at least that side, at most its top or the
+                // other side's top below the sign.
+                (true, true) if hb <= half => (lb, hb.max(ha.min(half))),
+                (true, true) if ha <= half => (la, ha.max(hb.min(half))),
+                _ => full,
+            };
+            return Some(r);
+        }
+        // The host writes each dword of its table of raw view shifts as
+        // `start % 16` of the view (`larp-gpu` `descriptor::host`
+        // `raw_window`: 0, 4, 8 or 12), or 0.
+        if self.is_view_shift(V::Inst(i), rf) {
+            return Some((0, all.min(15)));
+        }
         let r = match inst.op {
             Op::Bin(op, a, b) => {
                 let ((la, ha), (lb, hb)) = (s(a), s(b));
@@ -2391,14 +2489,6 @@ impl Module {
                 }
                 r.unwrap_or(full)
             }
-            Op::Call(f, ref args) if binary[f as usize] && args.len() == 3 => {
-                let ((la, ha), (lb, hb)) = (s(args[1]), s(args[2]));
-                match self.int_k(args[0]).map(|k| k.1) {
-                    Some(39) => (la.max(lb), ha.max(hb)),
-                    Some(40) => (la.min(lb), ha.min(hb)),
-                    _ => full,
-                }
-            }
             _ => full,
         };
         debug_assert!(r.0 <= r.1 && r.1 <= all);
@@ -2407,23 +2497,27 @@ impl Module {
 
     /// [`RANGE`]: the value instruction `i` is known to have from its
     /// operands' intervals, if any.
-    fn span_fold(&mut self, spans: &[Option<Span>], i: u32, binary: &[bool]) -> Option<V> {
-        match self.insts[i as usize].op {
-            Op::Call(f, ref args) if binary[f as usize] && args.len() == 3 => {
-                let (a, b) = (args[1], args[2]);
-                let opcode = self.int_k(args[0])?.1;
-                let (la, ha) = self.span_of(spans, a)?;
-                let (lb, hb) = self.span_of(spans, b)?;
-                match opcode {
-                    // UMin: the operand no greater than every value of the other.
-                    40 if ha <= lb => Some(a),
-                    40 if hb <= la => Some(b),
-                    // UMax: the one no less.
-                    39 if la >= hb => Some(a),
-                    39 if lb >= ha => Some(b),
-                    _ => None,
-                }
+    fn span_fold(&mut self, spans: &[Option<Span>], i: u32, rf: &RangeFuncs) -> Option<V> {
+        if let Some((max, signed, a, b)) = self.min_max(i, rf) {
+            let (la, ha) = self.span_of(spans, a)?;
+            let (lb, hb) = self.span_of(spans, b)?;
+            // Signed, both must be non-negative: they then order as unsigned.
+            let half = mask(self.int_bits(self.type_of(a))?) >> 1;
+            if signed && (ha > half || hb > half) {
+                return None;
             }
+            return match max {
+                // Min: the operand no greater than every value of the other
+                // (a clamp the operand already lies within).
+                false if ha <= lb => Some(a),
+                false if hb <= la => Some(b),
+                // Max: the one no less.
+                true if la >= hb => Some(a),
+                true if lb >= ha => Some(b),
+                _ => None,
+            };
+        }
+        match self.insts[i as usize].op {
             Op::Cmp(p, a, b) if (pred::EQ..=pred::SLE).contains(&p) => {
                 let bits = self.int_bits(self.type_of(a))?;
                 let all = mask(bits);
@@ -2475,7 +2569,7 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
-        let binary = self.binary_funcs();
+        let rf = RangeFuncs { binary: self.binary_funcs(), fixed: self.fixed_funcs() };
         let n = self.insts.len();
         let mut spans: Vec<Option<Span>> = vec![None; n];
         let mut repl: Vec<Option<V>> = vec![None; n];
@@ -2484,18 +2578,18 @@ impl Module {
             for k in 0..self.blocks[b].phis.len() {
                 let p = self.blocks[b].phis[k];
                 map_operands(&mut self.insts[p as usize].op, |v| resolve(&repl, v));
-                spans[p as usize] = self.span(&spans, p, &binary);
+                spans[p as usize] = self.span(&spans, p, &rf);
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| resolve(&repl, v));
-                if let Some(v) = self.span_fold(&spans, i, &binary) {
+                if let Some(v) = self.span_fold(&spans, i, &rf) {
                     repl[i as usize] = Some(v);
                     changed = true;
                     continue;
                 }
-                spans[i as usize] = self.span(&spans, i, &binary);
+                spans[i as usize] = self.span(&spans, i, &rf);
                 kept.push(i);
             }
             self.blocks[b].body = kept;
@@ -4943,6 +5037,146 @@ mod tests {
         assert!(!k.m.hoistable_op(inst(div)), "division by zero is undefined");
         assert!(k.m.hoistable_op(inst(add)));
         assert!(!k.m.hoistable_op(inst(x)), "an extract of a read is not moved alone");
+    }
+
+    /// `lower.rs` `v_max_i32` / `v_min_i32`: `select(a p b, a, b)`.
+    fn pick(m: &mut Module, block: usize, p: u8, a: V, b: V) -> V {
+        let t = m.cmp(block, p, a, b);
+        m.select(block, t, a, b)
+    }
+
+    /// `lower.rs` `v_med3_i32 a, b, d`.
+    fn med3_i32(m: &mut Module, block: usize, a: V, b: V, d: V) -> V {
+        let lo = pick(m, block, pred::SLT, a, b);
+        let hi = pick(m, block, pred::SGT, a, b);
+        let t = pick(m, block, pred::SLT, hi, d);
+        pick(m, block, pred::SGT, lo, t)
+    }
+
+    fn selects_and_cmps(m: &Module, block: usize) -> (usize, usize) {
+        let ops = m.blocks[block].body.iter().map(|&i| &m.insts[i as usize].op);
+        ops.fold((0, 0), |(s, c), op| match op {
+            Op::Select(..) => (s + 1, c),
+            Op::Cmp(..) => (s, c + 1),
+            _ => (s, c),
+        })
+    }
+
+    /// The signed clamp `v_med3_i32 x & 7, 0, 7` of the open world's hottest
+    /// compute program: the eight compares and selects all go (`x & 7` lies
+    /// in [0, 7]); a clamp of a value that may be negative or past 7 stays.
+    #[test]
+    fn range_folds_signed_clamps_of_values_already_inside() {
+        let mut k = hoist_kit();
+        let b = k.entry;
+        let x = k.any(b, 0);
+        let (k0, k7) = (k.m.i32(0), k.m.i32(7));
+        let low3 = k.m.bin(b, Bin::And, x, k7);
+        let clamped = med3_i32(&mut k.m, b, low3, k0, k7);
+        k.keep(b, clamped);
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(stores(&k.m, b)[0][4], low3, "the clamp of x & 7 is x & 7");
+        assert_eq!(selects_and_cmps(&k.m, b), (0, 0));
+
+        for (bound, what) in [(None, "any value (negative ones)"), (Some(15), "x & 15 (past 7)")] {
+            let mut k = hoist_kit();
+            let b = k.entry;
+            let x = k.any(b, 0);
+            let (k0, k7) = (k.m.i32(0), k.m.i32(7));
+            let x = match bound {
+                Some(m) => {
+                    let m = k.m.i32(m);
+                    k.m.bin(b, Bin::And, x, m)
+                }
+                None => x,
+            };
+            let clamped = med3_i32(&mut k.m, b, x, k0, k7);
+            k.keep(b, clamped);
+            k.m.terminate(b, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            assert_ne!(stores(&k.m, b)[0][4], x, "{what}: the clamp stays");
+            assert!(selects_and_cmps(&k.m, b).0 > 0, "{what}: the clamp stays");
+        }
+    }
+
+    /// Signed max and min, as selects and as `dx.op.binary` IMax / IMin:
+    /// folded only where both sides are never negative; a signed max with a
+    /// side never negative is never negative, so a later unsigned clamp to
+    /// 2^31 - 1 goes.
+    #[test]
+    fn range_signed_max_min_fold_only_without_negatives() {
+        let mut k = hoist_kit();
+        let b = k.entry;
+        let x = k.any(b, 0);
+        let y = k.any(b, 1);
+        let (k0, k100, kmax) = (k.m.i32(0), k.m.i32(100), k.m.i32(0x7fff_ffff));
+        let small = k.m.bin(b, Bin::And, y, k100);
+        // smax(x, 0) of any x: kept, and in [0, 2^31 - 1].
+        let relu = pick(&mut k.m, b, pred::SGT, x, k0);
+        let (umin, imax, imin) = (k.m.i32(40), k.m.i32(37), k.m.i32(38));
+        let binary = k.binary;
+        let clamp = k.m.call(b, binary, vec![umin, relu, kmax]);
+        // IMax(y & 100, 0) is y & 100; IMin(x, 100) of any x stays.
+        let imax_small = k.m.call(b, binary, vec![imax, small, k0]);
+        let imin_any = k.m.call(b, binary, vec![imin, x, k100]);
+        // The arms swapped: select(a > b, b, a) is the min; of y & 100 and 100, y & 100.
+        let t = k.m.cmp(b, pred::SGT, small, k100);
+        let swapped = k.m.select(b, t, k100, small);
+        for v in [clamp, imax_small, imin_any, swapped] {
+            k.keep(b, v);
+        }
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let kept: Vec<V> = stores(&k.m, b).into_iter().map(|a| a[4]).collect();
+        assert_eq!(kept[0], relu, "the unsigned clamp of a signed max with 0 goes");
+        assert_eq!(kept[1], small, "IMax of values never negative folds");
+        assert_eq!(kept[2], imin_any, "IMin of a value that may be negative stays");
+        assert_eq!(kept[3], small, "the min with swapped arms folds");
+        assert!(matches!(relu, V::Inst(i) if k.m.blocks[b].body.contains(&i)), "smax(x, 0) stays");
+    }
+
+    /// `lower.rs` `shifted` of a constant offset through a raw view whose
+    /// shift is read from the host's table (`SLOT_SHIFTS`: at most 12), then
+    /// `shader.rs` `op`'s clamp below 2^31: only the sum is left. A shift
+    /// from any other buffer (the stride table, the title's) is any value.
+    #[test]
+    fn range_folds_wrap_guard_and_clamp_of_view_shifts() {
+        let run = |from_shifts: bool| {
+            let mut k = hoist_kit();
+            let b = k.entry;
+            let slot = k.any(b, 0);
+            let shift = if from_shifts {
+                let f32t = k.m.float();
+                let raw = k.shift_at(b, slot);
+                // `shift_at` reads a float and casts its bits.
+                let as_float = k.m.cast(b, Cast::Bitcast, raw, f32t);
+                k.m.cast(b, Cast::Bitcast, as_float, k.i32t)
+            } else {
+                k.any(b, 1)
+            };
+            let off = k.m.i32(80);
+            let sum = k.m.bin(b, Bin::Add, off, shift);
+            let wrapped = k.m.cmp(b, pred::IULT, sum, shift);
+            let biased = k.m.select(b, wrapped, off, sum);
+            let (umin, most) = (k.m.i32(40), k.m.i32(0x7fff_ffc0));
+            let binary = k.binary;
+            let clamped = k.m.call(b, binary, vec![umin, biased, most]);
+            k.keep(b, clamped);
+            k.m.terminate(b, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            let kept = stores(&k.m, b)[0][4];
+            let is_sum = matches!(kept, V::Inst(i) if matches!(k.m.insts[i as usize].op, Op::Bin(Bin::Add, ..)));
+            (is_sum, selects_and_cmps(&k.m, b), chain_ops(&k.m, b).1)
+        };
+        // One clamp left: `shift_at`'s of the slot into the table.
+        assert_eq!(run(true), (true, (0, 0), 1), "guard and clamp of a table shift go");
+        let (is_sum, (selects, cmps), clamps) = run(false);
+        assert!(!is_sum && selects == 1 && cmps == 1 && clamps == 1, "any shift keeps both");
     }
 
     // ---- FPCLASS ----
