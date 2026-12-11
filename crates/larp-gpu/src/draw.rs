@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -2184,6 +2184,19 @@ impl Sent {
     }
 }
 
+/// Writes `views` into `slots` from `start` (those past the end are not
+/// kept, as the title's slots past 32); whether any slot changed.
+fn set_slots<T: Copy + PartialEq>(slots: &mut [T], start: usize, views: impl Iterator<Item = T>) -> bool {
+    let mut changed = false;
+    for (slot, v) in slots.iter_mut().skip(start).zip(views) {
+        if *slot != v {
+            *slot = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
 // D3D12 preserves untouched root constants. Keep one call even when
 // unchanged words separate the first and last changed word.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
@@ -2703,25 +2716,30 @@ impl State {
         }
     }
 
+    // The title sets the same vertex and index buffers again between draws
+    // (vodka-larp 2d1dc514): the recorded input ([`State::input_buffers`])
+    // is dropped only where a slot changes. Its key ([`InputKey`]) still
+    // drops it where what a recording rests on moved, as it does for draws
+    // with no set between them.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
-        for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
-                *slot = *v;
-            }
+        if set_slots(&mut self.vertex, start as usize, views.iter().copied()) {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+        let zeros = std::iter::repeat_n(VertexView::default(), count as usize);
+        if set_slots(&mut self.vertex, start as usize, zeros) {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -3172,10 +3190,17 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
-        // What stands: its copies' use noted.
+        // What stands: its copies' use noted. A recording is of this frame
+        // and list (`at`), and the draw that made it found and refreshed
+        // each copy (`memo.find`, `Shadow::refresh`): a copy's window use and
+        // its placement ask are noted for this frame already. What is left
+        // is a buffer object's use under a write lock opened since
+        // ([`crate::shadow::Shadow::used_by`]), so release builds skip the
+        // other copies (vodka-larp 9ac7af7c); diagnostics builds keep every
+        // call for their counts.
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands {
+            if stands && (cfg!(feature = "diagnostics") || shadow.uploaded()) {
                 shadow.used_by(list, *address, *len, Ask::sized(who, *len));
             }
         }
@@ -8128,5 +8153,71 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod input_set_tests {
+    use super::{IndexView, InputKey, State, VertexView, set_slots};
+
+    const KEY: InputKey = ((1, 2), 3, 4, 0b11);
+
+    fn vertex(address: u64) -> VertexView {
+        VertexView { address, size: 64, stride: 16 }
+    }
+
+    /// The title setting the vertex buffers it set already keeps what the
+    /// list recorded for them; a change in any slot, or a clear of a slot
+    /// that held a buffer, drops it (the next draw records them again).
+    #[test]
+    fn vertex_buffers_set_again_keep_the_recorded_input() {
+        let mut state = State::default();
+        let (a, b) = (vertex(0x1000), vertex(0x2000));
+        state.set_vertex_buffers(0, &[a, b]);
+        state.input_vertex = Some(KEY);
+        state.set_vertex_buffers(0, &[a, b]);
+        state.set_vertex_buffers(1, &[b]);
+        assert_eq!(state.input_vertex, Some(KEY), "the same buffers: kept");
+        state.clear_vertex_buffers(2, 30);
+        assert_eq!(state.input_vertex, Some(KEY), "empty slots cleared: kept");
+        state.set_vertex_buffers(1, &[a]);
+        assert_eq!(state.input_vertex, None, "another buffer in a slot: dropped");
+        assert_eq!(state.vertex[1], a);
+        state.input_vertex = Some(KEY);
+        state.set_vertex_buffers(0, &[VertexView { stride: 32, ..a }]);
+        assert_eq!(state.input_vertex, None, "another stride: dropped");
+        state.input_vertex = Some(KEY);
+        state.clear_vertex_buffers(1, 1);
+        assert_eq!(state.input_vertex, None, "a buffer cleared: dropped");
+        assert_eq!(state.vertex[1], VertexView::default());
+    }
+
+    #[test]
+    fn an_index_buffer_set_again_keeps_the_recorded_input() {
+        let mut state = State::default();
+        let view = IndexView { address: 0x3000, size: 96, format: 42 };
+        state.set_index_buffer(Some(&view));
+        state.input_index = Some(KEY);
+        state.set_index_buffer(Some(&view));
+        assert_eq!(state.input_index, Some(KEY));
+        state.set_index_buffer(Some(&IndexView { format: 57, ..view }));
+        assert_eq!(state.input_index, None, "another format: dropped");
+        state.input_index = Some(KEY);
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None, "unset: dropped");
+        assert_eq!(state.index, IndexView::default());
+        state.input_index = Some(KEY);
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, Some(KEY), "unset again: kept");
+    }
+
+    #[test]
+    fn slots_past_the_end_are_not_kept_and_change_nothing() {
+        let mut slots = [0u32; 4];
+        assert!(!set_slots(&mut slots, 4, [7, 8].into_iter()));
+        assert!(!set_slots(&mut slots, 9, [7].into_iter()));
+        assert!(set_slots(&mut slots, 3, [7, 8].into_iter()));
+        assert_eq!(slots, [0, 0, 0, 7]);
+        assert!(!set_slots(&mut slots, 2, [0, 7].into_iter()));
     }
 }
