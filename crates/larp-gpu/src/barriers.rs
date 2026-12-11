@@ -456,6 +456,29 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// One global barrier that orders everything `self` and `other` order
+    /// (and the pairs across them: never less), where D3D12 takes it
+    /// ([`Global::global_takes`]); `None` where it does not. Syncs OR (one
+    /// with ALL is ALL); accesses OR, any access (COMMON) taking in every
+    /// other and NO_ACCESS none; any access before goes with any after
+    /// alone, so it widens the after to any as well.
+    fn union(&self, other: &Global) -> Option<Global> {
+        let sync = |i: usize| {
+            let s = self.sync[i] | other.sync[i];
+            if s & SYNC_ALL != 0 { SYNC_ALL } else { s }
+        };
+        let access = |i: usize| match (self.access[i], other.access[i]) {
+            (ACCESS_COMMON, _) | (_, ACCESS_COMMON) => ACCESS_COMMON,
+            (ACCESS_NO_ACCESS, a) | (a, ACCESS_NO_ACCESS) => a,
+            (a, b) => a | b,
+        };
+        let mut g = Global { sync: [sync(0), sync(1)], access: [access(0), access(1)] };
+        if g.access[0] == ACCESS_COMMON {
+            g.access[1] = ACCESS_COMMON;
+        }
+        g.global_takes().then_some(g)
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -746,9 +769,13 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Deduplicates identical global barriers within one `Barrier` call (all
-    /// entries in a single Enhanced `Barrier` call execute concurrently, so
-    /// exact duplicates and any entry paired with `FULL` are redundant).
+    /// Folds the global barriers of one `Barrier` call (all entries in a
+    /// single Enhanced `Barrier` call execute concurrently, so their order
+    /// says nothing): any entry with `FULL` is `FULL` alone; otherwise each
+    /// entry is ORed into the first one before it whose union D3D12 still
+    /// takes ([`Global::union`]), else kept as one more: one global barrier
+    /// where the accesses fit one layout, more only where they do not.
+    /// Every entry's ordering is kept or widened, never narrowed.
     /// Opt out with `LARP_DEDUP_BARRIERS=0`.
     fn dedup_globals(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -764,9 +791,15 @@ impl Read {
         let mut write = 0;
         for read in 0..self.kept.len() {
             let g = self.kept[read];
-            if !self.kept[..write].contains(&g) {
-                self.kept[write] = g;
-                write += 1;
+            if self.kept[..write].contains(&g) {
+                continue;
+            }
+            match (0..write).find_map(|w| self.kept[w].union(&g).map(|u| (w, u))) {
+                Some((w, u)) => self.kept[w] = u,
+                None => {
+                    self.kept[write] = g;
+                    write += 1;
+                }
             }
         }
         self.kept.truncate(write);
@@ -1796,12 +1829,118 @@ mod tests {
         let mut r = Read::default();
         r.kept = vec![a, b, a, b, a];
         r.dedup_globals();
-        assert_eq!(r.kept, vec![a, b]);
+        // (a and b fold into one: their accesses fit the common layout)
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            }]
+        );
 
         r.kept.push(FULL);
         r.kept.push(a);
         r.dedup_globals();
         assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn dedup_globals_folds_into_the_exact_union_of_syncs_and_accesses() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let c = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let mut r = Read::default();
+        r.kept = vec![a, b, c];
+        r.dedup_globals();
+        let folded = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [
+                ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT,
+            ],
+        };
+        assert_eq!(r.kept, vec![folded]);
+        assert!(folded.global_takes());
+        // (every entry's ordering is in the fold: its bits, and indirect order kept)
+        for g in [a, b, c] {
+            assert_eq!(folded.sync[0] & g.sync[0], g.sync[0]);
+            assert_eq!(folded.sync[1] & g.sync[1], g.sync[1]);
+            assert_eq!(folded.access[0] & g.access[0], g.access[0]);
+            assert_eq!(folded.access[1] & g.access[1], g.access[1]);
+        }
+        assert!(folded.orders_indirect());
+
+        // A sync with ALL folds to ALL alone.
+        let all = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST] };
+        r.kept = vec![all, a];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_ALL, SYNC_COPY | SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST | ACCESS_UNORDERED_ACCESS],
+            }]
+        );
+    }
+
+    #[test]
+    fn dedup_globals_keeps_any_access_as_any() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        // Any access after only: the fold's after stays any.
+        let any_after = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+        let mut r = Read::default();
+        r.kept = vec![a, any_after];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COMMON],
+            }]
+        );
+        assert!(r.kept[0].global_takes());
+
+        // Any access before: any after as well (D3D12 takes no other), and
+        // it takes in accesses no one layout allows together.
+        let any = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let target = Global { sync: [SYNC_ALL_SHADING; 2], access: [0x8; 2] };
+        r.kept = vec![any, a, target];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COPY | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING, SYNC_COPY | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            }]
+        );
+    }
+
+    #[test]
+    fn dedup_globals_splits_where_one_layout_does_not_allow_the_union() {
+        // Render target (0x8) and unordered access: no one layout allows both.
+        let target = Global { sync: [SYNC_ALL_SHADING; 2], access: [0x8; 2] };
+        let unordered = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let read = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        assert!(target.global_takes() && unordered.global_takes() && read.global_takes());
+        assert_eq!(target.union(&unordered), None);
+
+        let mut r = Read::default();
+        r.kept = vec![target, unordered, read, target];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![
+                target,
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE],
+                },
+            ]
+        );
+        assert!(r.kept.iter().all(Global::global_takes));
     }
 
     #[test]
