@@ -1135,7 +1135,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        // Unordered access barriers that name no host resource alone: the
+        // full wait ([`crate::barriers::uav_wait`]), which orders all they
+        // do and folds with barrier calls around it.
+        if !host.is_empty() && host.iter().all(|b| b.kind == UAV_BARRIER.kind && b.first.is_null()) {
+            crate::barriers::uav_wait(list);
+        } else if !host.is_empty() {
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);

@@ -704,19 +704,44 @@ fn making_turn(kind: Kind) -> Option<MakingGuard> {
     None
 }
 
+/// Dedicated VRAM from which `LARP_HEAP_AHEAD` unset means `1`: on 16 GB
+/// cards it took driving stutters (16 fps, 710 ms) to "10 card heaps made
+/// ahead in 20.6 ms, 0 on demand"; 8 GB cards keep heaps made on demand so
+/// they do not hold spare 128 MiB heaps.
+const HEAP_AHEAD_AUTO_MIN_VRAM: u64 = 10 << 30;
+
+/// The mode (`0` off, `1` report, `2` make ahead) for `LARP_HEAP_AHEAD`
+/// `raw` and the host adapter's dedicated VRAM `vram`. `None` while it
+/// cannot be told: unset and the host not made yet.
+fn parse_ahead_mode(raw: Option<&str>, vram: Option<u64>) -> Option<u8> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("report") => Some(1),
+        Some("1") => Some(2),
+        Some(_) => Some(0),
+        None => vram.map(|v| if v >= HEAP_AHEAD_AUTO_MIN_VRAM { 2 } else { 0 }),
+    }
+}
+
 fn ahead_mode() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    if let Some(&m) = M.get() {
+        return m;
+    }
+    let raw = std::env::var("LARP_HEAP_AHEAD").ok();
+    let explicit = raw.as_deref().is_some_and(|s| !s.trim().is_empty());
+    // Unset: decided by the adapter's VRAM once the host exists (`0` until
+    // then, not kept, so it is never fixed at `0` for want of a host).
+    let vram = (!explicit).then(crate::host::host_if_initialized).flatten().map(|h| h.adapter_memory());
+    let Some(m) = parse_ahead_mode(raw.as_deref(), vram) else {
+        return 0;
+    };
     *M.get_or_init(|| {
-        let m = match std::env::var("LARP_HEAP_AHEAD").as_deref().map(str::trim) {
-            Ok("report") => 1,
-            Ok("1") => 2,
-            _ => 0,
-        };
         if m != 0 {
             let _ = ms_now(); // the clock of "after warm" starts here
             tracing::info!(
-                "LARP_HEAP_AHEAD={}: makes of {} MiB heaps of placed buffers counted by kind and thread{}",
+                "LARP_HEAP_AHEAD={}{}: makes of {} MiB heaps of placed buffers counted by kind and thread{}",
                 if m == 1 { "report" } else { "1" },
+                if explicit { "" } else { " (auto: >= 10 GiB VRAM)" },
                 HEAP >> 20,
                 if m == 2 {
                     format!(
@@ -1077,6 +1102,26 @@ fn ahead_line(exit: bool) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn heap_ahead_mode_by_setting_and_vram() {
+        const GIB: u64 = 1 << 30;
+        // Explicit settings are obeyed whatever the card.
+        for vram in [None, Some(8 * GIB), Some(16 * GIB)] {
+            assert_eq!(parse_ahead_mode(Some("0"), vram), Some(0));
+            assert_eq!(parse_ahead_mode(Some("off"), vram), Some(0));
+            assert_eq!(parse_ahead_mode(Some("report"), vram), Some(1));
+            assert_eq!(parse_ahead_mode(Some(" 1 "), vram), Some(2));
+        }
+        // Unset: by the adapter's VRAM, undecided before the host exists.
+        assert_eq!(parse_ahead_mode(None, None), None);
+        assert_eq!(parse_ahead_mode(Some(""), None), None);
+        assert_eq!(parse_ahead_mode(None, Some(0)), Some(0));
+        assert_eq!(parse_ahead_mode(None, Some(8 * GIB)), Some(0));
+        assert_eq!(parse_ahead_mode(None, Some(HEAP_AHEAD_AUTO_MIN_VRAM - 1)), Some(0));
+        assert_eq!(parse_ahead_mode(None, Some(HEAP_AHEAD_AUTO_MIN_VRAM)), Some(2));
+        assert_eq!(parse_ahead_mode(Some("  "), Some(16 * GIB)), Some(2));
+    }
 
     /// Held by the tests that take card pieces on a real device and look at
     /// where they land, so that one does not take another's piece between a
