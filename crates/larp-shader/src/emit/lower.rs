@@ -6003,6 +6003,17 @@ impl<'a> Lower<'a> {
         if super::switches::fast_float() & super::switches::fast_float::MAX_MIN != 0 {
             return r;
         }
+        match max_min_constant(max, [a, b].map(|x| self.s.m.float_k(x))) {
+            Some(MaxMinConstant::Plain) => return r,
+            Some(MaxMinConstant::Sign(bit)) => {
+                let ir = self.as_int(r);
+                let k = self.s.m.i32(if bit { 0x8000_0000 } else { 0x7FFF_FFFF });
+                let op = if bit { Bin::Or } else { Bin::And };
+                let fixed = self.s.m.bin(c, op, ir, k);
+                return self.as_float(fixed);
+            }
+            None => {}
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -16766,6 +16777,35 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// What [`Lower::max_min`]'s zero tie-break reduces to with a constant operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaxMinConstant {
+    /// A constant that is not a zero (NaN included): the two are never both zeros, so the
+    /// host's FMax/FMin is the result as it is.
+    Plain,
+    /// `max(x, +0)` (`false`: its result, never negative nor NaN, with the sign bit
+    /// cleared) or `min(x, -0)` (`true`: never positive nor NaN, the sign bit set). Exactly
+    /// the tie-break's zero where `x` is a zero, the result untouched elsewhere. (On the
+    /// bits rather than `+ 0.0`, which a driver assuming no signed zeros may fold away.)
+    Sign(bool),
+}
+
+/// [`MaxMinConstant`] for `max` (or min) of operands with constant values `k` (`None` for
+/// a variable); `None` where the general tie-break stays (no constant, `max(x, -0)`,
+/// `min(x, +0)`).
+fn max_min_constant(max: bool, k: [Option<f32>; 2]) -> Option<MaxMinConstant> {
+    if k.iter().flatten().any(|x| x.to_bits() & 0x7FFF_FFFF != 0) {
+        return Some(MaxMinConstant::Plain);
+    }
+    // Only zero constants from here: one of them with a variable.
+    match k {
+        [None, Some(z)] | [Some(z), None] if (z.to_bits() == 0) == max => {
+            Some(MaxMinConstant::Sign(!max))
+        }
+        _ => None,
+    }
+}
+
 /// Which of `med3`'s operands (their constant values, `None` for a variable) make it a
 /// clamp: `[variable, low, high]` when exactly one is variable and the other two are
 /// constants, neither NaN, `low < high`. Then for every `v`, NaN and both zeros included,
@@ -16961,6 +17001,95 @@ mod float_shortcut_tests {
             }
         }
         assert!(checked > 100_000, "{checked}");
+    }
+
+    /// `Lower::max_min`'s general form: the host's FMax/FMin, the sign-combined zero where
+    /// both operands are zeros.
+    fn max_min_general(t: Tie, max: bool, a: f32, b: f32) -> f32 {
+        let r = if max { fmax(t, a, b) } else { fmin(t, a, b) };
+        let (ia, ib) = (a.to_bits(), b.to_bits());
+        if (ia | ib) & 0x7FFF_FFFF == 0 {
+            return f32::from_bits(if max { ia & ib } else { ia | ib });
+        }
+        r
+    }
+
+    /// `Lower::max_min` as emitted with the tie-break on (`LARP_NV_FAST_FLOAT` without
+    /// `MAX_MIN`).
+    fn max_min_emitted(t: Tie, max: bool, ops: [f32; 2], constant: [bool; 2]) -> f32 {
+        use super::MaxMinConstant;
+        let r = if max { fmax(t, ops[0], ops[1]) } else { fmin(t, ops[0], ops[1]) };
+        let k = [0, 1].map(|i| constant[i].then_some(ops[i]));
+        match super::max_min_constant(max, k) {
+            Some(MaxMinConstant::Plain) => r,
+            Some(MaxMinConstant::Sign(false)) => f32::from_bits(r.to_bits() & 0x7FFF_FFFF),
+            Some(MaxMinConstant::Sign(true)) => f32::from_bits(r.to_bits() | 0x8000_0000),
+            None => max_min_general(t, max, ops[0], ops[1]),
+        }
+    }
+
+    #[test]
+    fn max_min_constant_picks_the_shortcut() {
+        use super::{MaxMinConstant::*, max_min_constant};
+        for max in [true, false] {
+            for k in [1.0f32, -1.0, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+                assert_eq!(max_min_constant(max, [None, Some(k)]), Some(Plain));
+                assert_eq!(max_min_constant(max, [Some(k), None]), Some(Plain));
+                assert_eq!(max_min_constant(max, [Some(k), Some(0.0)]), Some(Plain));
+            }
+            assert_eq!(max_min_constant(max, [None, None]), None);
+            assert_eq!(max_min_constant(max, [Some(0.0), Some(-0.0)]), None);
+        }
+        assert_eq!(max_min_constant(true, [None, Some(0.0)]), Some(Sign(false)));
+        assert_eq!(max_min_constant(true, [Some(0.0), None]), Some(Sign(false)));
+        assert_eq!(max_min_constant(false, [None, Some(-0.0)]), Some(Sign(true)));
+        assert_eq!(max_min_constant(true, [None, Some(-0.0)]), None);
+        assert_eq!(max_min_constant(false, [None, Some(0.0)]), None);
+    }
+
+    /// With a constant operand (nonzero, NaN, +0 or -0) in either position, the emitted
+    /// form is the general form's bits for every edge value and NaN in the other, on every
+    /// host zero tie: `max(x, +0)` is +0 for both zeros, `max(-0, +0)` too, and never NaN.
+    #[test]
+    fn max_min_with_a_constant_is_the_general_form() {
+        let mut values = edges();
+        values.extend(nans());
+        let mut checked = 0u32;
+        for &k in &values {
+            for &x in &values {
+                for max in [true, false] {
+                    for t in TIES {
+                        for (ops, constant) in [([x, k], [false, true]), ([k, x], [true, false])] {
+                            let got = max_min_emitted(t, max, ops, constant);
+                            let want = max_min_general(t, max, ops[0], ops[1]);
+                            assert_eq!(got.to_bits(), want.to_bits(), "max={max} {ops:?} {t:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        for t in TIES {
+            for x in [0.0f32, -0.0] {
+                let r = max_min_emitted(t, true, [x, 0.0], [false, true]);
+                assert_eq!(r.to_bits(), 0, "max({x:?}, +0) {t:?}");
+                let r = max_min_emitted(t, false, [x, -0.0], [false, true]);
+                assert_eq!(r.to_bits(), 0x8000_0000, "min({x:?}, -0) {t:?}");
+            }
+            for nan in nans() {
+                let r = max_min_emitted(t, true, [nan, 0.0], [false, true]);
+                assert_eq!(r.to_bits(), 0, "max(NaN, +0) {t:?}");
+                let r = max_min_emitted(t, false, [-0.0, nan], [true, false]);
+                assert_eq!(r.to_bits(), 0x8000_0000, "min(-0, NaN) {t:?}");
+                let r = max_min_emitted(t, true, [nan, 2.0], [false, true]);
+                assert_eq!(r, 2.0);
+            }
+            let r = max_min_emitted(t, true, [-3.0, 0.0], [false, true]);
+            assert_eq!(r.to_bits(), 0);
+            let r = max_min_emitted(t, false, [f32::INFINITY, -0.0], [false, true]);
+            assert_eq!(r.to_bits(), 0x8000_0000);
+        }
     }
 
     /// A NaN variable clamps to the low constant, in either order of the constants.
