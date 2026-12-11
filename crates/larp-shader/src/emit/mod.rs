@@ -106,6 +106,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod dxc_opt;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod f16native;
@@ -707,7 +708,7 @@ pub fn emit(
     if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
         interphigh::scan(by_hash::hash(c), native.stage, p);
     }
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    let shader = ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -716,7 +717,10 @@ pub fn emit(
             }
             r => r,
         }
-    })
+    })?;
+    // `LARP_DXC_OPT=1`: the LLVM clean-up of `dxcompiler.dll`, kept only if `dxil.dll`
+    // validates it ([`dxc_opt::optimise`]).
+    Ok(HostShader { dxil: dxc_opt::optimise(shader.dxil), ..shader })
 }
 
 /// [`emit`]: the forms tried.

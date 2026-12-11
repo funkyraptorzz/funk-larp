@@ -74,6 +74,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/dxc_opt.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/interphigh.rs"),
@@ -132,6 +133,8 @@ pub fn aux_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_SAME_PAGE",
     "LARP_BVH_VEC16",
+    "LARP_DXC_DIR",
+    "LARP_DXC_OPT",
     "LARP_F16_NATIVE",
     "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",
