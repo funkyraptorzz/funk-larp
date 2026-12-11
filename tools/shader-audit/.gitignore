@@ -1,0 +1,9 @@
+# Generated output and dumps stay out of git (default output is target/shader-audit/).
+*.dxil
+*.cdxil
+*.ll
+*.spv
+*.hlsl
+SHADER_AUDIT.md
+dump-hotspots.cmd
+__pycache__/
