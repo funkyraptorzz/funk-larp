@@ -287,31 +287,33 @@ pub(crate) fn by(site: usize) {
 
 /// The command signatures the layer made, with their argument's kind.
 static SIGNATURES: RwLock<Option<FastMap<usize, i32>>> = RwLock::new(None);
+/// Incremented when a reused COM signature address is registered with a different kind.
+static SIGNATURE_GEN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static SIGNATURE_CACHE: [Cell<Option<(usize, i32)>>; 16] = const { [const { Cell::new(None) }; 16] };
+    static SIGNATURE_CACHE: [Cell<Option<(u64, usize, i32)>>; 16] = const { [const { Cell::new(None) }; 16] };
 }
 
 /// `signature` executes arguments of kind `kind`
 /// (`D3D12_INDIRECT_ARGUMENT_TYPE`).
 pub(crate) fn signature(signature: &ID3D12CommandSignature, kind: u32) {
-    SIGNATURES
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .entry(signature.as_raw() as usize)
-        .or_insert(kind as i32);
+    let mut map = SIGNATURES.write().unwrap_or_else(|e| e.into_inner());
+    let prev = map.get_or_insert_with(Default::default).insert(signature.as_raw() as usize, kind as i32);
+    if prev.is_some_and(|old| old != kind as i32) {
+        SIGNATURE_GEN.fetch_add(1, Relaxed);
+    }
 }
 
 fn signature_kind(signature: usize) -> Option<D3D12_INDIRECT_ARGUMENT_TYPE> {
+    let epoch = SIGNATURE_GEN.load(Relaxed);
     SIGNATURE_CACHE.with(|cache| {
         let slot = &cache[address_slot(signature, cache.len())];
-        if let Some((known, kind)) = slot.get() && known == signature {
+        if let Some((slot_epoch, known, kind)) = slot.get() && slot_epoch == epoch && known == signature {
             return Some(D3D12_INDIRECT_ARGUMENT_TYPE(kind));
         }
         let signatures = SIGNATURES.read().unwrap_or_else(|e| e.into_inner());
         let kind = *signatures.as_ref()?.get(&signature)?;
-        slot.set(Some((signature, kind)));
+        slot.set(Some((epoch, signature, kind)));
         Some(D3D12_INDIRECT_ARGUMENT_TYPE(kind))
     })
 }

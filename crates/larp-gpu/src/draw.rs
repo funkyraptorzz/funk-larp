@@ -7105,9 +7105,63 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let parts = based.filter(|_| exempt.is_none());
+        // A dispatch has at most 65,535 groups per dimension, and the title's
+        // group-base dispatches (the final gather at 4K and above) are
+        // one-dimensional with more than that. Clamping the record to the
+        // guard's size (`bound_split`) keeps the GPU from running past what
+        // the shader may read; it then runs by the first of these that the
+        // device and the runtime allow:
+        //   1. native: the device's reported 1-D dispatch limit (D3D12
+        //      OPTIONS22 `Max1DDispatchSize`) covers the guard, so one
+        //      ordinary indirect dispatch runs all the groups;
+        //   2. split: one `ExecuteIndirect` of a constant + dispatch
+        //      signature, the clamp shader having written how many
+        //      65,535-group parts are needed, so the GPU runs only those;
+        //   3. fallback: where that signature cannot be created, `SPLIT`
+        //      dispatch-only commands recorded on the CPU, a base set for each.
+        // Where the device runs a one-dimensional dispatch of the guard's
+        // size, one ordinary dispatch of the clamped record; else in parts.
+        let native = parts.is_some() && {
+            let (path, reported) = crate::indirect::host_split_path();
+            let native = path == crate::indirect::SplitPath::Native;
+            if native {
+                once!(max_1d_dispatch = ?reported, "large compute dispatches: using the device's native one-dimensional dispatch");
+            }
+            native
+        };
+        let split_signature = parts.filter(|_| !native).and_then(|part| {
+            p.split_signature
+                .get_or_init(|| {
+                    let device = &crate::host::host()?.device;
+                    match crate::indirect::split_signature(device, &p.root, part) {
+                        Ok(signature) => {
+                            #[cfg(feature = "diagnostics")]
+                            crate::passes::signature(&signature, DISPATCH);
+                            once!("large compute dispatches: using GPU-counted ExecuteIndirect");
+                            Some(signature)
+                        }
+                        Err(error) => {
+                            once!(%error, "large compute dispatches: using individual commands");
+                            None
+                        }
+                    }
+                })
+                .as_ref()
+        });
+        // The dispatch-only signature (12 bytes: x, y, z) the native path and
+        // the CPU-recorded fallback use; the split signature is not needed
+        // for either. If it cannot be made, the draw is dropped rather than
+        // run with the unclamped record.
+        let fallback_signature = if parts.is_some() && split_signature.is_none() {
+            let Some(signature) = host_signature(DISPATCH, 12) else {
+                why("no host split dispatch signature");
+                return false;
+            };
+            Some(signature)
+        } else {
+            None
+        };
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -7127,7 +7181,12 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                let path = if native {
+                    crate::indirect::SplitPath::Native
+                } else {
+                    crate::indirect::SplitPath::Parts
+                };
+                crate::indirect::bound_split(list, (&args.buffer, offset), path)
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -7195,14 +7254,29 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
+            if let (true, Some((param, dword)), Some(signature)) = (native, parts, &fallback_signature) {
+                // Native: the record is the clamped dispatch itself (12 bytes,
+                // x, y, z, with no base), run at group base 0: the whole
+                // dispatch is one command, so no part is offset.
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+            } else if let (Some(signature), Some(_)) = (split_signature, parts) {
+                // Split: the GPU-written count says how many parts run; each
+                // part's record sets its own group base (a root constant) and
+                // then dispatches, and the runtime resets that constant to 0
+                // afterwards, so no explicit reset is recorded.
+                list.keep(signature);
+                crate::indirect::execute_split(&list.list, signature, (&bounded, at));
+            } else if let (Some((param, dword)), Some(signature)) = (parts, &fallback_signature) {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    // Each part's 16-byte record is a group-base DWORD then the
+                    // dispatch's x, y, z; this signature reads only x, y, z,
+                    // and the base is set above, so skip the DWORD.
+                    let at = at + u64::from(part) * crate::indirect::PART_BYTES + 4;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
@@ -7214,6 +7288,12 @@ impl State {
                 )
             }
         };
+        // The group-base root constant now holds a value the root-argument
+        // cache did not send (set by a command, or reset by the runtime
+        // after one): forget it so the next dispatch sets its own.
+        if let Some((param, _)) = parts {
+            self.sent.forget(true, param);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
