@@ -103,6 +103,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the `#UD`-only fast handler runs FIRST so fallback console-only
     // instruction traps never walk the 5 access-violation VEH handlers, while
