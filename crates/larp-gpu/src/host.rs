@@ -5672,9 +5672,10 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
 /// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
 /// asked and none refused; watch "tables asked, N refused"): their dynamic
 /// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// memory and scratch chunks are held until then. Open-world frames record
+/// ~178 lists/frame, so 256 trips mid-frame drain settles when two frames
+/// overlap; 512 keeps the queue continuously fed.
+const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
