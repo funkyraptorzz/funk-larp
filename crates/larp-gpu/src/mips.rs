@@ -544,6 +544,199 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// One copy step of `Host::mips_send`, its textures resolved to their
+/// index among the textures the send names: an [`Op::Upload`] (`from`
+/// none) or an [`Op::Copy`]; `op` is its index in [`take`]'s list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub(crate) op: usize,
+    pub(crate) from: Option<usize>,
+    pub(crate) into: usize,
+}
+
+/// A run of [`Step`]s (`steps`, a range of the list given to [`waves`])
+/// that one barrier call ahead of them makes ready: `moves` takes each
+/// texture they name to the copy source (`true`) or copy destination
+/// (`false`) state, in that order, and no step of the run needs a texture
+/// in the other one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Wave {
+    pub(crate) moves: Vec<(usize, bool)>,
+    pub(crate) steps: std::ops::Range<usize>,
+}
+
+/// The mip handles' copies in as few barrier calls as their states allow
+/// (from skuza-oss/vodka `0208882`): one wave runs until a step needs a
+/// texture of the wave in the other copy state. Copies inside a wave keep
+/// their order, and only copies of other textures (or of the same texture
+/// in the same state) move ahead of a texture's transition, so the copies
+/// read and write what they did with a barrier call per step. A step that
+/// copies a texture into itself is a wave alone, its source move ahead of
+/// its destination move, as it was recorded before. `textures`: how many
+/// textures the steps index.
+pub(crate) fn waves(steps: &[Step], textures: usize) -> Vec<Wave> {
+    let mut out = Vec::new();
+    // The state each texture of the open wave is taken to (`true`: source).
+    let mut wanted: Vec<Option<bool>> = vec![None; textures];
+    let mut moves: Vec<(usize, bool)> = Vec::new();
+    let mut start = 0;
+    let mut close = |end: usize, moves: &mut Vec<(usize, bool)>, wanted: &mut [Option<bool>], start: &mut usize| {
+        if end > *start {
+            for &(t, _) in moves.iter() {
+                wanted[t] = None;
+            }
+            out.push(Wave { moves: std::mem::take(moves), steps: *start..end });
+            *start = end;
+        }
+    };
+    for (k, s) in steps.iter().enumerate() {
+        let alone = s.from == Some(s.into);
+        let conflict = alone
+            || s.from.is_some_and(|f| wanted[f] == Some(false))
+            || wanted[s.into] == Some(true);
+        if conflict {
+            close(k, &mut moves, &mut wanted, &mut start);
+        }
+        if alone {
+            moves.push((s.into, true));
+            moves.push((s.into, false));
+            close(k + 1, &mut moves, &mut wanted, &mut start);
+            continue;
+        }
+        if let Some(f) = s.from
+            && wanted[f].is_none()
+        {
+            wanted[f] = Some(true);
+            moves.push((f, true));
+        }
+        if wanted[s.into].is_none() {
+            wanted[s.into] = Some(false);
+            moves.push((s.into, false));
+        }
+    }
+    close(steps.len(), &mut moves, &mut wanted, &mut start);
+    out
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::{Step, Wave, waves};
+
+    fn up(op: usize, into: usize) -> Step {
+        Step { op, from: None, into }
+    }
+
+    fn copy(op: usize, from: usize, into: usize) -> Step {
+        Step { op, from: Some(from), into }
+    }
+
+    /// Replays the waves as the recorder does and returns, per step, the
+    /// state of its textures when its copy runs; and the same with a
+    /// barrier call per step (the recording before the waves).
+    fn states_at_copies(steps: &[Step], textures: usize) -> (Vec<Vec<(usize, bool)>>, Vec<Vec<(usize, bool)>>) {
+        let mut state: Vec<Option<bool>> = vec![None; textures];
+        let mut batched = Vec::new();
+        for w in waves(steps, textures) {
+            for &(t, source) in &w.moves {
+                state[t] = Some(source);
+            }
+            for s in &steps[w.steps] {
+                let mut at = vec![(s.into, state[s.into].unwrap())];
+                if let Some(f) = s.from {
+                    at.push((f, state[f].unwrap()));
+                }
+                batched.push(at);
+            }
+        }
+        let mut state: Vec<Option<bool>> = vec![None; textures];
+        let mut each = Vec::new();
+        for s in steps {
+            if let Some(f) = s.from {
+                state[f] = Some(true);
+            }
+            state[s.into] = Some(false);
+            let mut at = vec![(s.into, state[s.into].unwrap())];
+            if let Some(f) = s.from {
+                at.push((f, state[f].unwrap()));
+            }
+            each.push(at);
+        }
+        (batched, each)
+    }
+
+    #[test]
+    fn uploads_into_many_textures_are_one_wave() {
+        let steps = [up(0, 0), up(1, 1), up(2, 0), up(3, 2)];
+        assert_eq!(waves(&steps, 3), vec![Wave { moves: vec![(0, false), (1, false), (2, false)], steps: 0..4 }]);
+    }
+
+    #[test]
+    fn a_texture_wanted_in_the_other_state_starts_a_wave() {
+        // Upload into 0, then copy 0 -> 1: 0 must be a source after it was a destination.
+        let steps = [up(0, 0), copy(1, 0, 1), up(2, 1), copy(3, 2, 0)];
+        let w = waves(&steps, 3);
+        assert_eq!(
+            w,
+            vec![
+                Wave { moves: vec![(0, false)], steps: 0..1 },
+                Wave { moves: vec![(0, true), (1, false)], steps: 1..3 },
+                Wave { moves: vec![(2, true), (0, false)], steps: 3..4 },
+            ]
+        );
+        let (batched, each) = states_at_copies(&steps, 3);
+        assert_eq!(batched, each);
+    }
+
+    #[test]
+    fn a_copy_into_itself_is_a_wave_alone() {
+        let steps = [up(0, 1), copy(1, 0, 0), up(2, 1)];
+        assert_eq!(
+            waves(&steps, 2),
+            vec![
+                Wave { moves: vec![(1, false)], steps: 0..1 },
+                Wave { moves: vec![(0, true), (0, false)], steps: 1..2 },
+                Wave { moves: vec![(1, false)], steps: 2..3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn every_step_is_in_exactly_one_wave_in_order_and_sees_its_states() {
+        // A small exhaustive sweep over 3 textures and 4 steps.
+        let mut all = Vec::new();
+        for from in [None, Some(0), Some(1), Some(2)] {
+            for into in 0..3 {
+                all.push((from, into));
+            }
+        }
+        for a in &all {
+            for b in &all {
+                for c in &all {
+                    for d in &all {
+                        let steps: Vec<Step> = [a, b, c, d]
+                            .iter()
+                            .enumerate()
+                            .map(|(op, &&(from, into))| Step { op, from, into })
+                            .collect();
+                        let w = waves(&steps, 3);
+                        let covered: Vec<usize> = w.iter().flat_map(|w| w.steps.clone()).collect();
+                        assert_eq!(covered, (0..steps.len()).collect::<Vec<_>>(), "{steps:?}");
+                        if steps.iter().all(|s| s.from != Some(s.into)) {
+                            let (batched, each) = states_at_copies(&steps, 3);
+                            assert_eq!(batched, each, "{steps:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_steps_no_waves() {
+        assert!(waves(&[], 0).is_empty());
+    }
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
