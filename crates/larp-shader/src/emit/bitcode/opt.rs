@@ -62,7 +62,9 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{
+    ROOT_CBV_SPACE, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -92,7 +94,9 @@ pub const CFG_MERGE: u32 = 128;
 /// joins. A clamp (`dx.op.binary` UMin / UMax) its operand already lies
 /// within gives the operand, a comparison the intervals decide gives its
 /// constant, and a sum that cannot wrap is not below its terms (the guard
-/// of `lower.rs` `shifted`, where both terms are bounded).
+/// of `lower.rs` `shifted`, where both terms are bounded). A guard left is
+/// the larger of the sum and the offset, one `dx.op.binary` UMax for its
+/// compare and select (`Module::wrap_guards_to_max`, exact for every input).
 pub const RANGE: u32 = 256;
 /// A read of the host's own tables (`t252`, `t253`, `t255`) inside a loop,
 /// of a place every value of which is computed before the loop, is made in
@@ -145,6 +149,12 @@ const HOIST_HANDLE_MAX: usize = 4;
 /// place of being read again each iteration, so a loop that reads many
 /// keeps most of them (the registers of a large loop stay as they were).
 const HOIST_READ_MAX_DWORDS: u32 = 16;
+/// [`CFG_MERGE`]: the most instructions `Module::fold_simple_diamonds`
+/// moves out of the arms of one branch into the block that branches.
+const DIAMOND_MAX_INSTS: usize = 4;
+/// [`CFG_MERGE`]: the most selects `Module::fold_simple_diamonds` makes for
+/// the joins of one branch.
+const DIAMOND_MAX_SELECTS: usize = 4;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -617,6 +627,12 @@ impl Module {
                         let effects = effects.as_deref().expect("effects computed");
                         reached = Some(self.drop_dead_insts(effects));
                         dead_clean = true;
+                    }
+                    // After the dead ALU went: arms left with less fold.
+                    if passes & CFG_MERGE != 0 && self.fold_simple_diamonds() {
+                        reached = None;
+                        dead_clean = false;
+                        changed = true;
                     }
                     let simplified = self.simplify_cfg(reached);
                     if simplified {
@@ -1705,6 +1721,169 @@ impl Module {
         true
     }
 
+    /// [`CFG_MERGE`]: a branch whose two ways meet again at once, each
+    /// through at most one block of its own (a diamond) or one of them
+    /// straight (a triangle), of at most [`DIAMOND_MAX_INSTS`] instructions
+    /// defined for every input between them, runs those instructions in
+    /// the block that branched and picks each joined value with a `select`
+    /// on the branch's condition, at most [`DIAMOND_MAX_SELECTS`] of them
+    /// (after OceanDrive's `fold_simple_diamonds`). Exact: what moves reads
+    /// and writes no memory and is no wave operation, so the values of the
+    /// way not taken are computed and not used. Only where every edge goes
+    /// forward (reverse postorder): no loop's back edge or latch changes
+    /// shape (`write`'s latch rules, which the AMD driver needs). Returns
+    /// whether a branch went.
+    fn fold_simple_diamonds(&mut self) -> bool {
+        if self.blocks.len() < 3 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut number = vec![usize::MAX; self.blocks.len()];
+        for (k, &b) in tree.order.iter().enumerate() {
+            number[b] = k;
+        }
+        let movable = |m: &Self, i: u32| match &m.insts[i as usize].op {
+            Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+            Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                let func = &m.funcs[*f as usize];
+                func.attr == Some(Attr::ReadNone)
+                    && (func.name.starts_with("dx.op.binary.")
+                        || func.name.starts_with("dx.op.tertiary."))
+            }
+            _ => false,
+        };
+        let mut touched = vec![false; self.blocks.len()];
+        let mut gone: Vec<(u32, V)> = Vec::new();
+        let mut changed = false;
+        for &entry in &tree.order {
+            if touched[entry] {
+                continue;
+            }
+            let Some(Term::CondBr(cond, t, f)) = self.blocks[entry].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let goes = |b: usize| match self.blocks[b].term {
+                Some(Term::Br(to)) => Some(to),
+                _ => None,
+            };
+            // The join, and the blocks of the ways that are not it.
+            let (m, arms) = if goes(t) == Some(f) {
+                (f, [Some(t), None])
+            } else if goes(f) == Some(t) {
+                (t, [None, Some(f)])
+            } else if let (Some(a), Some(b)) = (goes(t), goes(f))
+                && a == b
+            {
+                (a, [Some(t), Some(f)])
+            } else {
+                continue;
+            };
+            let forward = |a: usize, b: usize| number[a] < number[b];
+            if m == 0 || m == entry || touched[m] || !forward(entry, m) {
+                continue;
+            }
+            let arm_ok = |a: usize| {
+                a != 0
+                    && !touched[a]
+                    && tree.preds[a] == [entry]
+                    && self.blocks[a].phis.is_empty()
+                    && forward(entry, a)
+                    && forward(a, m)
+                    && self.blocks[a].body.iter().all(|&i| movable(self, i))
+            };
+            if !arms.iter().flatten().all(|&a| arm_ok(a)) {
+                continue;
+            }
+            let moved: usize = arms.iter().flatten().map(|&a| self.blocks[a].body.len()).sum();
+            if moved > DIAMOND_MAX_INSTS {
+                continue;
+            }
+            // Each join's value by way: from the arm, or from `entry` where
+            // the way goes straight to the join.
+            let way = |which: usize| arms[which].unwrap_or(entry);
+            let mut pairs = Vec::with_capacity(self.blocks[m].phis.len());
+            let mut selects = 0;
+            let ok = self.blocks[m].phis.iter().all(|&p| {
+                let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                    return false;
+                };
+                let value = |which: usize| {
+                    let b = way(which);
+                    let mut it = incoming.iter().filter(|&&(_, at)| at == b);
+                    match (it.next(), it.next()) {
+                        (Some(&(v, _)), None) => Some(v),
+                        _ => None,
+                    }
+                };
+                let (Some(vt), Some(vf)) = (value(0), value(1)) else {
+                    return false;
+                };
+                if vt != vf {
+                    let ty = self.insts[p as usize].ty;
+                    if !matches!(
+                        self.types[ty.0 as usize],
+                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                    ) {
+                        return false;
+                    }
+                    selects += 1;
+                }
+                pairs.push((p, vt, vf));
+                true
+            });
+            if !ok || selects > DIAMOND_MAX_SELECTS {
+                continue;
+            }
+            for a in arms.into_iter().flatten() {
+                let body = std::mem::take(&mut self.blocks[a].body);
+                self.blocks[entry].body.extend(body);
+                self.blocks[a].term = Some(Term::Ret);
+                touched[a] = true;
+            }
+            let mut kept = Vec::with_capacity(pairs.len());
+            for (p, vt, vf) in pairs {
+                let v = if vt == vf { vt } else { self.select(entry, cond, vt, vf) };
+                let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                    unreachable!()
+                };
+                incoming.retain(|&(_, at)| at != entry && !arms.contains(&Some(at)));
+                if incoming.is_empty() {
+                    gone.push((p, v));
+                } else {
+                    incoming.push((v, entry));
+                    kept.push(p);
+                }
+            }
+            self.blocks[m].phis = kept;
+            self.blocks[entry].term = Some(Term::Br(m));
+            touched[entry] = true;
+            touched[m] = true;
+            changed = true;
+        }
+        if !gone.is_empty() {
+            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            for (p, v) in gone {
+                repl[p as usize] = Some(v);
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for blk in blocks {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+        }
+        changed
+    }
+
     /// Simplifies the CFG in place by folding identical-target conditional
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, and coalescing single-predecessor
@@ -2468,9 +2647,11 @@ impl Module {
         }
         // The host writes each dword of its table of raw view shifts as
         // `start % 16` of the view (`larp-gpu` `descriptor::host`
-        // `raw_window`: 0, 4, 8 or 12), or 0.
+        // `raw_window`: 0, 4, 8 or 12), 0, or, for a slot that shows a
+        // ray-tracing structure, `SHIFT_STRUCTURE` (`host.rs` `make_from`,
+        // `rt::show`): every value at most the larger of 12 and that.
         if self.is_view_shift(V::Inst(i), rf) {
-            return Some((0, all.min(15)));
+            return Some((0, all.min(u64::from(SHIFT_STRUCTURE.max(12)))));
         }
         let r = match inst.op {
             Op::Bin(op, a, b) => {
@@ -2571,9 +2752,32 @@ impl Module {
             let (la, ha) = self.span_of(spans, a)?;
             let (lb, hb) = self.span_of(spans, b)?;
             // Signed, both must be non-negative: they then order as unsigned.
-            let half = mask(self.int_bits(self.type_of(a))?) >> 1;
+            let all = mask(self.int_bits(self.type_of(a))?);
+            let half = all >> 1;
             if signed && (ha > half || hb > half) {
                 return None;
+            }
+            // A sum that cannot wrap is not below either term: the larger
+            // of it and a term is the sum, the smaller the term (the wrap
+            // guard [`Self::wrap_guards_to_max`] leaves, of any offset).
+            if !signed {
+                let over = |sum: V, term: V| {
+                    let V::Inst(s) = sum else { return false };
+                    let Op::Bin(Bin::Add, x, y) = self.insts[s as usize].op else {
+                        return false;
+                    };
+                    (term == x || term == y)
+                        && matches!(
+                            (self.span_of(spans, x), self.span_of(spans, y)),
+                            (Some((_, hx)), Some((_, hy))) if hx.checked_add(hy).is_some_and(|h| h <= all)
+                        )
+                };
+                if over(a, b) {
+                    return Some(if max { a } else { b });
+                }
+                if over(b, a) {
+                    return Some(if max { b } else { a });
+                }
             }
             return match max {
                 // Min: the operand no greater than every value of the other
@@ -2788,6 +2992,7 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        let guards = self.wrap_guards_to_max();
         let tree = self.dominator_tree();
         let rf = self.range_funcs();
         let n = self.insts.len();
@@ -2796,7 +3001,7 @@ impl Module {
         let mut changed = false;
         self.fold_ranges_block(0, &tree, &rf, &mut spans, &mut repl, &mut changed);
         if !changed {
-            return false;
+            return guards;
         }
         // Joins read values from blocks walked after them.
         let (blocks, insts) = (&self.blocks, &mut self.insts);
@@ -2804,6 +3009,63 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
             }
+        }
+        true
+    }
+
+    /// [`RANGE`]: `lower.rs` `shifted`'s wrap guard, `select(x + y <u y, x,
+    /// x + y)` (32-bit; compared with either term, either way round), as
+    /// `umax(x + y, x)` (`dx.op.binary` UMax 39) in place: one instruction
+    /// for two, for every input. A sum that wraps is below both its terms
+    /// (`x + y - 2^32 < x`, as `y < 2^32`) and one that does not is below
+    /// neither, so the compare holds exactly where the sum wrapped, and the
+    /// larger of the sum and `x` is then `x` and otherwise the sum. Where
+    /// the shift is a table view's offset in the heap (`lower.rs`
+    /// `listed_shift`), no interval bounds it and the guard stays: this is
+    /// the form it stays in. Where the sum cannot wrap, [`Self::span_fold`]
+    /// then takes the sum alone. Needs `dx.op.binary.i32` declared already
+    /// (the clamp of every raw buffer offset, `shader.rs` `op`). Returns
+    /// whether a guard changed.
+    fn wrap_guards_to_max(&mut self) -> bool {
+        let Some(umax) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.binary.i32" && f.attr == Some(Attr::ReadNone))
+        else {
+            return false;
+        };
+        let mut found = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let Op::Select(V::Inst(c), t, f) = inst.op else { continue };
+                if self.int_bits(inst.ty) != Some(32) {
+                    continue;
+                }
+                let Op::Cmp(p, l, r) = self.insts[c as usize].op else { continue };
+                // (the sum, the term it is compared with, whether the
+                // compare holds where the sum wrapped)
+                let (sum, term, on_wrap) = match p {
+                    pred::IULT => (l, r, true),
+                    pred::IUGT => (r, l, true),
+                    pred::IUGE => (l, r, false),
+                    pred::IULE => (r, l, false),
+                    _ => continue,
+                };
+                let V::Inst(s) = sum else { continue };
+                let Op::Bin(Bin::Add, x, y) = self.insts[s as usize].op else { continue };
+                let (wrapped, kept) = if on_wrap { (t, f) } else { (f, t) };
+                if (term == x || term == y) && kept == sum && (wrapped == x || wrapped == y) {
+                    found.push((i, sum, wrapped));
+                }
+            }
+        }
+        if found.is_empty() {
+            return false;
+        }
+        let op = self.i32(39);
+        for (i, sum, wrapped) in found {
+            self.insts[i as usize].op = Op::Call(umax as u32, vec![op, sum, wrapped]);
         }
         true
     }
@@ -4290,6 +4552,122 @@ mod tests {
         k.m.write();
     }
 
+    /// [`CFG_MERGE`]: a diamond, and a triangle, whose arms only compute
+    /// leave one block, the join a select of the branch's condition between
+    /// the arms' values.
+    #[test]
+    fn fold_simple_diamonds_selects_the_joins_of_pure_arms() {
+        for triangle in [false, true] {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (k0, k1, k2, k3) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let c = k.m.cmp(k.b, pred::IULT, v1, v2);
+            let (t, m) = (k.m.new_block(), k.m.new_block());
+            let a = k.m.bin(t, Bin::Add, v1, k1);
+            let a = k.m.bin(t, Bin::Mul, a, k3);
+            k.m.terminate(t, Term::Br(m));
+            // The false way: straight to the join with `v2`, or through an
+            // arm of its own.
+            let (fv, from_f, f) = if triangle {
+                (v2, k.b, m)
+            } else {
+                let f = k.m.new_block();
+                let s = k.m.bin(f, Bin::Shl, v2, k2);
+                k.m.terminate(f, Term::Br(m));
+                (s, f, f)
+            };
+            k.m.terminate(k.b, Term::CondBr(c, t, f));
+            let p = k.m.phi(m, i32t);
+            k.m.set_phi(p, vec![(a, t), (fv, from_f)]);
+            k.m.call(m, k.writes, vec![p, k0]);
+            k.m.terminate(m, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            let reached = k.m.reached().iter().filter(|&&r| r).count();
+            assert_eq!(reached, 1, "triangle {triangle}: one block left");
+            let stored = stores(&k.m, k.b)[0][0];
+            assert!(
+                matches!(stored, V::Inst(i) if matches!(k.m.insts[i as usize].op,
+                    Op::Select(cc, tt, ff) if (cc, tt, ff) == (c, a, fv))),
+                "triangle {triangle}: the join is select(c, true arm, false way)"
+            );
+        }
+    }
+
+    /// [`CFG_MERGE`]: no diamond folds whose arm reads memory, divides, or
+    /// holds more than [`DIAMOND_MAX_INSTS`] instructions, nor one whose arms
+    /// branch back to a loop's header (its latches keep their shape).
+    #[test]
+    fn fold_simple_diamonds_keeps_impure_large_and_looping_arms() {
+        // (what the true arm holds) -> whether the branch stays
+        let arm_stays = |fill: &dyn Fn(&mut Kit, usize, V, V) -> V| {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let c = k.m.cmp(k.b, pred::IULT, v1, v2);
+            let (t, m) = (k.m.new_block(), k.m.new_block());
+            let a = fill(&mut k, t, v1, v2);
+            k.m.terminate(t, Term::Br(m));
+            k.m.terminate(k.b, Term::CondBr(c, t, m));
+            let p = k.m.phi(m, i32t);
+            k.m.set_phi(p, vec![(a, t), (v2, k.b)]);
+            k.m.call(m, k.writes, vec![p, k0]);
+            k.m.terminate(m, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            matches!(k.m.blocks[k.b].term, Some(Term::CondBr(..)))
+        };
+        assert!(
+            arm_stays(&|k, t, v1, _| {
+                let k2 = k.m.i32(2);
+                k.m.call(t, k.reads, vec![v1, k2])
+            }),
+            "a read"
+        );
+        assert!(
+            arm_stays(&|k, t, v1, v2| k.m.bin(t, Bin::UDiv, v1, v2)),
+            "a division"
+        );
+        let chain = |k: &mut Kit, t: usize, v1: V, v2: V, n: usize| {
+            let (k1, k3) = (k.m.i32(1), k.m.i32(3));
+            let ops = [(Bin::Add, k1), (Bin::Mul, k3), (Bin::Xor, v2), (Bin::LShr, k1), (Bin::Or, v2)];
+            ops[..n].iter().fold(v1, |x, &(op, y)| k.m.bin(t, op, x, y))
+        };
+        assert!(!arm_stays(&|k, t, v1, v2| chain(k, t, v1, v2, DIAMOND_MAX_INSTS)), "the most");
+        assert!(arm_stays(&|k, t, v1, v2| chain(k, t, v1, v2, DIAMOND_MAX_INSTS + 1)), "one more");
+
+        // Both arms back to the loop's header: two latches, kept.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k10) = (k.m.i32(0), k.m.i32(1), k.m.i32(10));
+        let v = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let (h, e, t, f, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(h));
+        let i = k.m.phi(h, i32t);
+        let more = k.m.cmp(h, pred::IULT, i, k10);
+        k.m.terminate(h, Term::CondBr(more, e, exit));
+        let c = k.m.cmp(e, pred::IULT, i, v);
+        k.m.terminate(e, Term::CondBr(c, t, f));
+        let it = k.m.bin(t, Bin::Add, i, k1);
+        k.m.terminate(t, Term::Br(h));
+        let two = k.m.i32(2);
+        let ifv = k.m.bin(f, Bin::Add, i, two);
+        k.m.terminate(f, Term::Br(h));
+        k.m.set_phi(i, vec![(k0, k.b), (it, t), (ifv, f)]);
+        k.m.call(exit, k.writes, vec![i, k0]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        let reached = k.m.reached();
+        assert!(reached[t] && reached[f], "the latches stay");
+        assert!(matches!(k.m.blocks[e].term, Some(Term::CondBr(_, a, b)) if (a, b) == (t, f)));
+    }
+
     #[test]
     fn simplify_cfg_no_thread_into_phi_target() {
         let mut k = kit();
@@ -4307,7 +4685,9 @@ mod tests {
         k.m.call(t, k.writes, vec![p, k0]);
         k.m.terminate(t, Term::Ret);
 
-        k.m.optimise(ALL);
+        // `simplify_cfg` alone: with [`CFG_MERGE`] the triangle is a select
+        // (`fold_simple_diamonds_*`).
+        k.m.optimise(ALL & !CFG_MERGE);
         let reached = k.m.reached();
         assert!(reached[e] && reached[t], "empty edge block e must stay for t's phi");
         assert!(matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, a, b)) if a == e && b == t));
@@ -4829,12 +5209,17 @@ mod tests {
             let v = r.k.m.select(b, wrapped, off, sum);
             r.keep(b, v);
             let (m, kept) = r.run();
-            matches!(kept[0], V::Inst(i) if matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..)))
+            let is_sum = matches!(kept[0], V::Inst(i) if matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..)));
+            // Otherwise the guard stays, as `umax(sum, off)`.
+            let is_umax = binary_ops(&m, b, 39) == 1 && selects_and_cmps(&m, b) == (0, 0);
+            assert!(is_sum != is_umax, "the sum or its guard, as UMax");
+            is_sum
         };
+        // A dynamic offset (bounded by a mask): the guard goes as well.
         assert!(guard(0x7fff_ffc0, Some(0xf)), "bounded offset and shift");
         assert!(guard(0xffff_ff00, Some(0xff)), "sum reaches 2^32 - 1 exactly");
         assert!(!guard(0xffff_ff00, Some(0x1ff)), "sum may pass 2^32");
-        assert!(!guard(0x7fff_ffc0, None), "a shift read from the host's table is any value");
+        assert!(!guard(0x7fff_ffc0, None), "a shift of any value");
         assert!(!guard(0xffff_ffff, Some(0x80)), "any offset");
     }
 
@@ -5145,6 +5530,10 @@ mod tests {
         let zero = k.m.i32(0);
         let c = k.m.cmp(entry, pred::EQ, x, zero);
         k.m.terminate(entry, Term::CondBr(c, head, around));
+        // A store: `around` stays a block of its own (no select of the
+        // counter's start, `fold_simple_diamonds`, makes `entry` the
+        // preheader).
+        k.keep(around, x);
         k.m.terminate(around, Term::Br(head));
         let i = k.m.phi(head, k.i32t);
         let (one, ten) = (k.m.i32(1), k.m.i32(10));
@@ -5662,12 +6051,17 @@ mod tests {
     }
 
     /// `lower.rs` `shifted` of a constant offset through a raw view whose
-    /// shift is read from the host's table (`SLOT_SHIFTS`: at most 12), then
-    /// `shader.rs` `op`'s clamp below 2^31: only the sum is left. A shift
-    /// from any other buffer (the stride table, the title's) is any value.
+    /// shift is read from the host's table (`SLOT_SHIFTS`: 0, 4, 8, 12 or,
+    /// at a ray-tracing structure's slot, `SHIFT_STRUCTURE`), then
+    /// `shader.rs` `op`'s clamp below 2^31: only the sum is left where no
+    /// shift of the table takes it past either. A shift from any other
+    /// buffer (the stride table, the title's) is any value: its guard stays,
+    /// as one UMax.
     #[test]
     fn range_folds_wrap_guard_and_clamp_of_view_shifts() {
-        let run = |from_shifts: bool| {
+        // (what is stored: the sum, the bound or another value; selects and
+        // compares left; UMax calls left; clamps to the bound left)
+        let run = |from_shifts: bool, off: u32| {
             let mut k = hoist_kit();
             let b = k.entry;
             let slot = k.any(b, 0);
@@ -5680,7 +6074,7 @@ mod tests {
             } else {
                 k.any(b, 1)
             };
-            let off = k.m.i32(80);
+            let off = k.m.i32(off);
             let sum = k.m.bin(b, Bin::Add, off, shift);
             let wrapped = k.m.cmp(b, pred::IULT, sum, shift);
             let biased = k.m.select(b, wrapped, off, sum);
@@ -5692,13 +6086,96 @@ mod tests {
             k.m.optimise(ALL);
             k.m.write();
             let kept = stores(&k.m, b)[0][4];
-            let is_sum = matches!(kept, V::Inst(i) if matches!(k.m.insts[i as usize].op, Op::Bin(Bin::Add, ..)));
-            (is_sum, selects_and_cmps(&k.m, b), chain_ops(&k.m, b).1)
+            let what = match kept {
+                V::Inst(i) if matches!(k.m.insts[i as usize].op, Op::Bin(Bin::Add, ..)) => "sum",
+                v if k.m.int_k(v) == Some((32, 0x7fff_ffc0)) => "bound",
+                _ => "other",
+            };
+            let to_bound = k.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| {
+                    matches!(&k.m.insts[i as usize].op, Op::Call(f, args)
+                        if k.m.funcs[*f as usize].name == "dx.op.binary.i32" && args[0] == umin && args[2] == most)
+                })
+                .count();
+            (what, selects_and_cmps(&k.m, b), binary_ops(&k.m, b, 39), to_bound)
         };
-        // One clamp left: `shift_at`'s of the slot into the table.
-        assert_eq!(run(true), (true, (0, 0), 1), "guard and clamp of a table shift go");
-        let (is_sum, (selects, cmps), clamps) = run(false);
-        assert!(!is_sum && selects == 1 && cmps == 1 && clamps == 1, "any shift keeps both");
+        let most = 0x7fff_ffc0u32;
+        let largest = u32::from(SHIFT_STRUCTURE);
+        assert_eq!(run(true, 80), ("sum", (0, 0), 0, 0), "guard and clamp of a table shift go");
+        assert_eq!(run(true, most - largest), ("sum", (0, 0), 0, 0), "the largest shift reaches the bound");
+        // 12 short of the bound: in it for a raw window's shift (at most 12),
+        // past it for a structure's slot. The clamp stays.
+        assert_eq!(run(true, most - 12), ("other", (0, 0), 0, 1), "a structure's shift passes the bound");
+        assert_eq!(run(true, most - largest + 4), ("other", (0, 0), 0, 1), "one dword past the bound");
+        // Past the bound whatever the shift: the bound itself, wrapped or
+        // not (the guard's UMax is at least the offset).
+        assert_eq!(run(true, u32::MAX - largest), ("bound", (0, 0), 0, 0), "the sum reaches 2^32 - 1");
+        assert_eq!(run(true, u32::MAX - largest + 1), ("bound", (0, 0), 0, 0), "the sum may pass 2^32");
+        assert_eq!(run(false, 80), ("other", (0, 0), 1, 1), "any shift keeps both, the guard as UMax");
+    }
+
+    /// The `dx.op.binary.i32` calls of opcode `op` in `block`.
+    fn binary_ops(m: &Module, block: usize, op: u64) -> usize {
+        m.blocks[block]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, args)
+                    if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.first().and_then(|&a| m.int_k(a)) == Some((32, op)))
+            })
+            .count()
+    }
+
+    /// `lower.rs` `shifted`'s wrap guard, in each form a compare can take,
+    /// is one UMax of the sum and the offset; that UMax is the guard for
+    /// every pair of 32-bit terms, edges and a stride's sample of the rest.
+    /// A select that is not the guard stays.
+    #[test]
+    fn range_wrap_guard_is_umax_of_sum_and_offset() {
+        let guard = |off: u32, shift: u32| {
+            let sum = off.wrapping_add(shift);
+            if sum < shift { off } else { sum }
+        };
+        let edges = [0, 1, 3, 4, 12, 0x80, 0x7fff_ffc0, 0x7fff_ffff, 0x8000_0000, 0xffff_ff80, u32::MAX - 1, u32::MAX];
+        let sample = (0..=u32::MAX).step_by(0x0101_0101 / 3);
+        let values: Vec<u32> = edges.into_iter().chain(sample).collect();
+        for &off in &values {
+            for &shift in &values {
+                let sum = off.wrapping_add(shift);
+                assert_eq!(guard(off, shift), sum.max(off), "off {off:#x} shift {shift:#x}");
+                // Compared with the offset instead of the shift: the same.
+                assert_eq!(sum < shift, sum < off, "off {off:#x} shift {shift:#x}");
+            }
+        }
+        // (predicate, the sum compared first, the offset on the side the
+        // compare picks where it holds, whether it is the guard)
+        let forms = [
+            (pred::IULT, true, true, true),
+            (pred::IUGT, false, true, true),
+            (pred::IUGE, true, false, true),
+            (pred::IULE, false, false, true),
+            // The offset where the sum did not wrap: no guard.
+            (pred::IULT, true, false, false),
+            (pred::SLT, true, true, false),
+        ];
+        for (p, sum_first, off_on_hold, is_guard) in forms {
+            let mut r = range_kit();
+            let b = r.k.b;
+            let (off, shift) = (r.any(0), r.any(1));
+            let sum = r.k.m.bin(b, Bin::Add, off, shift);
+            let c = if sum_first { r.k.m.cmp(b, p, sum, shift) } else { r.k.m.cmp(b, p, shift, sum) };
+            let v = if off_on_hold { r.k.m.select(b, c, off, sum) } else { r.k.m.select(b, c, sum, off) };
+            r.keep(b, v);
+            let (m, kept) = r.run();
+            let umax = matches!(kept[0], V::Inst(i) if matches!(&m.insts[i as usize].op,
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && m.int_k(args[0]) == Some((32, 39)) && args[1..] == [sum, off]));
+            assert_eq!(umax, is_guard, "form {p} sum first {sum_first} offset on hold {off_on_hold}");
+            assert_eq!(selects_and_cmps(&m, b), if is_guard { (0, 0) } else { (1, 1) });
+        }
     }
 
     // ---- RAYQ ----

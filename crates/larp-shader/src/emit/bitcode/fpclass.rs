@@ -1884,6 +1884,25 @@ mod fpclass_tests {
         "940c2635dc1312f4", "922e1d0ee1e19a85", "2dc364df5d3278b8", "df11dcd012cd7382", "f0c91b4d2578f5bf",
     ];
 
+    /// The distinct shaders of the catalog `bytes` (`created-shaders.bin`)
+    /// the corpus audits translate, by hash: the hot spots and a stride's
+    /// sample (300) of the rest.
+    fn chosen(bytes: &[u8]) -> Vec<(String, &[u8])> {
+        let Some(mut rest) = bytes.strip_prefix(b"VICPSHD1") else { panic!("not a shader catalog") };
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = Vec::new();
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let Some((c, tail)) = tail.split_at_checked(u32::from_le_bytes(*len) as usize) else { break };
+            let h = blake3::hash(c).to_hex()[..16].to_owned();
+            if seen.insert(h.clone()) {
+                unique.push((h, c));
+            }
+            rest = tail;
+        }
+        let stride = (unique.len() / 300).max(1);
+        unique.into_iter().enumerate().filter(|(i, (h, _))| HOT.contains(&h.as_str()) || i % stride == 0).map(|(_, x)| x).collect()
+    }
+
     /// The guard sites left in real shaders (`created-shaders.bin`), the
     /// hot spots and a stride's sample (300) of the rest, each translation
     /// validated by `dxil.dll`. Run with `LARP_NV_FAST_FLOAT=0`.
@@ -1898,20 +1917,7 @@ mod fpclass_tests {
             eprintln!("no corpus: skipped");
             return;
         };
-        let Some(mut rest) = bytes.strip_prefix(b"VICPSHD1") else { panic!("not a shader catalog") };
-        let mut seen = std::collections::HashSet::new();
-        let mut unique = Vec::new();
-        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
-            let Some((c, tail)) = tail.split_at_checked(u32::from_le_bytes(*len) as usize) else { break };
-            let h = blake3::hash(c).to_hex()[..16].to_owned();
-            if seen.insert(h.clone()) {
-                unique.push((h, c));
-            }
-            rest = tail;
-        }
-        let stride = (unique.len() / 300).max(1);
-        let chosen: Vec<_> =
-            unique.iter().enumerate().filter(|(i, (h, _))| HOT.contains(&h.as_str()) || i % stride == 0).map(|(_, x)| x).collect();
+        let chosen = chosen(&bytes);
         let next = AtomicUsize::new(0);
         let rows = Mutex::new(Vec::new());
         let operands = Mutex::new(BTreeMap::new());
@@ -1961,6 +1967,151 @@ mod fpclass_tests {
             eprintln!("  {n:7} {k}");
         }
         if let Ok(p) = std::env::var("FPCLASS_AUDIT_OUT") {
+            let lines: Vec<String> = rows.iter().map(|(h, s, ok)| format!("{h} {s:?} {ok}")).collect();
+            std::fs::write(p, lines.join("\n")).unwrap();
+        }
+    }
+
+    /// What `RANGE` and the load passes leave in
+    /// a program, from its `-print-module` text.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Loads {
+        insts: usize,
+        blocks: usize,
+        /// `shader.rs` `op`'s clamp below 2^31: `umin(x, 0x7fff_ffc0)`.
+        clamps: usize,
+        /// Every `icmp ult`, and those of a sum with one of its own terms
+        /// (`lower.rs` `shifted`'s wrap guard).
+        ult: usize,
+        wrap_guards: usize,
+        /// `rawBufferLoad`s by the lanes their mask asks: 1, 2, 3, 4.
+        raw: [usize; 4],
+        cbuffer: usize,
+    }
+
+    impl std::ops::AddAssign for Loads {
+        fn add_assign(&mut self, o: Self) {
+            self.insts += o.insts;
+            self.blocks += o.blocks;
+            self.clamps += o.clamps;
+            self.ult += o.ult;
+            self.wrap_guards += o.wrap_guards;
+            for (a, b) in self.raw.iter_mut().zip(o.raw) {
+                *a += b;
+            }
+            self.cbuffer += o.cbuffer;
+        }
+    }
+
+    fn loads(text: &str) -> Loads {
+        let mut s = Loads::default();
+        let mut adds: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut ults = Vec::new();
+        for line in text.lines() {
+            let t = line.trim_start();
+            if line.starts_with("define ") {
+                s.blocks += 1;
+                continue;
+            }
+            if line.starts_with("; <label>:")
+                || (!line.starts_with(' ') && !line.starts_with(';') && line.split_whitespace().next().is_some_and(|w| w.ends_with(':')))
+            {
+                s.blocks += 1;
+                continue;
+            }
+            if !line.starts_with("  ") || t.starts_with(';') || t.is_empty() {
+                continue;
+            }
+            s.insts += 1;
+            let Some((name, rhs)) = t.split_once(" = ") else { continue };
+            let rhs = rhs.split(", !").next().unwrap_or(rhs);
+            if let Some(ops) = rhs.strip_prefix("add ").and_then(|r| r.split_once(' ')).map(|(_, r)| r)
+                && let Some((a, b)) = ops.split_once(", ")
+            {
+                adds.insert(name, (a.trim(), b.trim()));
+            } else if let Some(ops) = rhs.strip_prefix("icmp ult ").and_then(|r| r.split_once(' ')).map(|(_, r)| r)
+                && let Some((a, b)) = ops.split_once(", ")
+            {
+                s.ult += 1;
+                ults.push((a.trim(), b.trim()));
+            } else if rhs.contains("@dx.op.binary.i32(i32 40,") && rhs.trim_end().ends_with("i32 2147483584)") {
+                s.clamps += 1;
+            } else if rhs.contains("@dx.op.rawBufferLoad.") {
+                let lanes = rhs
+                    .rsplit_once(" i8 ")
+                    .and_then(|(_, m)| m.split(',').next()?.trim().parse::<u32>().ok())
+                    .map_or(1, |m| (32 - (m & 15).leading_zeros()).max(1));
+                s.raw[lanes as usize - 1] += 1;
+            } else if rhs.contains("@dx.op.cbufferLoadLegacy.") {
+                s.cbuffer += 1;
+            }
+        }
+        for (a, b) in ults {
+            let over = |sum: &str, term: &str| adds.get(sum).is_some_and(|&(x, y)| x == term || y == term);
+            if over(a, b) || over(b, a) {
+                s.wrap_guards += 1;
+            }
+        }
+        s
+    }
+
+    /// The census of [`Loads`] over the corpus of [`fpclass_corpus_audit`],
+    /// each translation validated by `dxil.dll`. Run with
+    /// `LARP_NV_FAST_FLOAT=0 LARP_DXC_OPT=0`.
+    #[test]
+    #[ignore = "reads a local shader corpus; run by hand"]
+    fn loads_corpus_audit() {
+        use crate::emit::dxc_opt::Optimizer;
+        use crate::emit::validator::Validator;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Ok(bytes) = std::fs::read(CORPUS) else {
+            eprintln!("no corpus: skipped");
+            return;
+        };
+        let chosen = chosen(&bytes);
+        let next = AtomicUsize::new(0);
+        let rows = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| {
+                    crate::emit::set_host_nvidia(true);
+                    crate::emit::set_host_max_wave(32);
+                    let opt = Optimizer::new().expect("dxcompiler.dll");
+                    let mut val = Validator::load(Some(std::path::Path::new(DXIL_DLL))).expect("dxil.dll");
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((hash, c)) = chosen.get(i) else { break };
+                        let Ok(shader) = crate::emit::translate(c) else { continue };
+                        let mut container = shader.dxil.clone();
+                        let parsed = crate::dxbc::Container::parse(&container).unwrap();
+                        let program = parsed.part(crate::dxbc::FourCC::DXIL).unwrap().data;
+                        let (_, text) = opt.run_with_text(program, &["-print-module"]).expect("print");
+                        let s = loads(&text);
+                        // Each program's text, to read what is left.
+                        if let Ok(dir) = std::env::var("LOADS_AUDIT_DUMP") {
+                            std::fs::write(std::path::Path::new(&dir).join(format!("{hash}.ll")), &text).unwrap();
+                        }
+                        let valid = val.validate(&mut container);
+                        rows.lock().unwrap().push((hash.clone(), s, valid.is_ok()));
+                    }
+                });
+            }
+        });
+        let mut rows = rows.into_inner().unwrap();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut total = Loads::default();
+        let mut valid = 0;
+        for (h, s, ok) in &rows {
+            total += *s;
+            valid += usize::from(*ok);
+            if HOT.contains(&h.as_str()) {
+                eprintln!("hot {h}: {s:?} valid {ok}");
+            }
+        }
+        eprintln!("shaders {} (chosen {}), valid {valid}", rows.len(), chosen.len());
+        eprintln!("total {total:?}");
+        if let Ok(p) = std::env::var("LOADS_AUDIT_OUT") {
             let lines: Vec<String> = rows.iter().map(|(h, s, ok)| format!("{h} {s:?} {ok}")).collect();
             std::fs::write(p, lines.join("\n")).unwrap();
         }
