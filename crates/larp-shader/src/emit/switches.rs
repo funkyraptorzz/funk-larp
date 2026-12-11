@@ -36,8 +36,11 @@ pub mod fast_float {
     pub const MED3: u32 = 4;
     /// Elide `fract >= 1.0 -> 0.99999994` clamping guard.
     pub const FRACT: u32 = 8;
-    /// Default active bitmask on RTX 5070 Ti (`MAX_MIN | MED3 | FRACT`).
-    pub const DEFAULT: u32 = MAX_MIN | MED3 | FRACT;
+    /// All optional fast-float bits (`MAX_MIN | MED3 | FRACT`).
+    pub const ALL: u32 = MAX_MIN | MED3 | FRACT;
+    /// Default active bitmask: 0 (bit-exact float math; Wave 1+2 compiler passes
+    /// already handle exact `med3`, constant `max_min`, `F16_NATIVE`, and `FPCLASS`).
+    pub const DEFAULT: u32 = 0;
 
     pub(super) fn parse(raw: Option<&str>) -> u32 {
         let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -47,7 +50,7 @@ pub mod fast_float {
             || raw.eq_ignore_ascii_case("on")
             || raw.eq_ignore_ascii_case("1")
         {
-            return DEFAULT;
+            return ALL;
         }
         if raw == "0"
             || raw.eq_ignore_ascii_case("off")
@@ -58,11 +61,11 @@ pub mod fast_float {
         }
         if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
             return u32::from_str_radix(hex, 16)
-                .map(|m| m & DEFAULT)
+                .map(|m| m & ALL)
                 .unwrap_or(DEFAULT);
         }
         if let Ok(num) = raw.parse::<u32>() {
-            return num & DEFAULT;
+            return num & ALL;
         }
         let mut mask = 0u32;
         for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
@@ -70,7 +73,7 @@ pub mod fast_float {
                 "maxmin" | "max_min" => mask |= MAX_MIN,
                 "med3" => mask |= MED3,
                 "fract" => mask |= FRACT,
-                "all" => mask |= DEFAULT,
+                "all" => mask |= ALL,
                 _ => {}
             }
         }
@@ -139,15 +142,15 @@ mod tests {
 
     #[test]
     fn fast_float_parsing() {
-        assert_eq!(fast_float::parse(None), fast_float::DEFAULT);
-        assert_eq!(fast_float::parse(Some("")), fast_float::DEFAULT);
-        assert_eq!(fast_float::parse(Some("all")), fast_float::DEFAULT);
+        assert_eq!(fast_float::parse(None), 0);
+        assert_eq!(fast_float::parse(Some("")), 0);
+        assert_eq!(fast_float::parse(Some("all")), fast_float::ALL);
         assert_eq!(fast_float::parse(Some("0")), 0);
         assert_eq!(fast_float::parse(Some("off")), 0);
         assert_eq!(
             fast_float::parse(Some("maxmin,med3")),
             fast_float::MAX_MIN | fast_float::MED3
         );
-        assert_eq!(fast_float::parse(Some("0x1f")), fast_float::DEFAULT);
+        assert_eq!(fast_float::parse(Some("0x1f")), fast_float::ALL);
     }
 }
