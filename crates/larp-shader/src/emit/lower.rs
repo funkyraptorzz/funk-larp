@@ -1153,7 +1153,6 @@ struct Fixed<'a> {
     every: Option<Vec<bool>>,
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
-    writes_uavs: bool,
 }
 
 impl<'a> Fixed<'a> {
@@ -1216,10 +1215,6 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
         }
     }
 
@@ -1390,8 +1385,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// The console `s_barrier`s whose host barrier fences UAVs too ([`uav_fenced_barriers`]),
+    /// made at the first one.
+    uav_fences: Option<HashSet<(usize, usize)>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2749,6 +2745,92 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// What an IR instruction does to memory a UAV fence (barrier mode bit 2) orders, for
+/// [`uav_fenced_barriers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touch {
+    /// No host memory access (ALU, LDS, exports, descriptor reads, cache invalidations).
+    No,
+    /// A read the host makes through a read-only view (a sample, a gather, an SRV load).
+    Read,
+    /// A read the host may make through a UAV (or of memory it cannot tell).
+    UavRead,
+    /// A store or an atomic (image, buffer or `global_*`).
+    Write,
+    /// A console `s_barrier`.
+    Barrier,
+}
+
+/// The console `s_barrier`s (`(block, index)`) whose host barrier must fence UAVs too:
+/// across a barrier, threads of the group may order UAV accesses only when there is a write
+/// on one side and an access on the other. A barrier keeps the fence when
+/// - a write may run before it (on some path from the entry, around loops too) and any
+///   memory access (a read through any view, a write) may run after it (RAW, WAW), or
+/// - a read through a UAV may run before it and a write may run after it (WAR).
+///
+/// Otherwise no UAV access on one side can be ordered with one on the other by this barrier
+/// (an LDS loop before the first UAV store, an LDS read-back after the last one): bit 2
+/// (`MEMBAR.GL` on NVIDIA, an L1 flush) is dropped. `touches[b]` is IR block `b`'s
+/// instructions in order; `succs[b]` its successors; `open[b]` an exit to code not in the
+/// program (`Exit::Indirect`), which may access anything.
+fn uav_fenced_barriers(
+    touches: &[Vec<Touch>],
+    succs: &[Vec<usize>],
+    open: &[bool],
+) -> HashSet<(usize, usize)> {
+    let n = touches.len();
+    let has = |b: usize, f: &dyn Fn(Touch) -> bool| touches[b].iter().any(|&t| f(t));
+    let write = |t: Touch| t == Touch::Write;
+    let uav_read = |t: Touch| t == Touch::UavRead;
+    let access = |t: Touch| matches!(t, Touch::Read | Touch::UavRead | Touch::Write);
+    let mut preds = vec![Vec::new(); n];
+    for (b, s) in succs.iter().enumerate() {
+        for &t in s {
+            preds[t].push(b);
+        }
+    }
+    // Forward: a write / a UAV read on some path from the entry to block b's start.
+    let (mut w_in, mut r_in) = (vec![false; n], vec![false; n]);
+    let (w_blk, r_blk): (Vec<bool>, Vec<bool>) =
+        (0..n).map(|b| (has(b, &write), has(b, &uav_read))).unzip();
+    // Backward: an access / a write on some path from block b's end.
+    let (mut a_out, mut wa_out) = (open.to_vec(), open.to_vec());
+    let a_blk: Vec<bool> = (0..n).map(|b| has(b, &access)).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            let (w, r) = preds[b].iter().fold((w_in[b], r_in[b]), |(w, r), &p| {
+                (w || w_in[p] || w_blk[p], r || r_in[p] || r_blk[p])
+            });
+            let (a, wa) = succs[b].iter().fold((a_out[b], wa_out[b]), |(a, wa), &s| {
+                (a || a_out[s] || a_blk[s], wa || wa_out[s] || w_blk[s])
+            });
+            if (w, r, a, wa) != (w_in[b], r_in[b], a_out[b], wa_out[b]) {
+                (w_in[b], r_in[b], a_out[b], wa_out[b]) = (w, r, a, wa);
+                changed = true;
+            }
+        }
+    }
+    let mut fenced = HashSet::new();
+    for (b, ts) in touches.iter().enumerate() {
+        for (i, &t) in ts.iter().enumerate() {
+            if t != Touch::Barrier {
+                continue;
+            }
+            let (before, after) = (&ts[..i], &ts[i + 1..]);
+            let w_before = w_in[b] || before.iter().any(|&t| write(t));
+            let r_before = r_in[b] || before.iter().any(|&t| uav_read(t));
+            let a_after = a_out[b] || after.iter().any(|&t| access(t));
+            let w_after = wa_out[b] || after.iter().any(|&t| write(t));
+            if w_before && a_after || r_before && w_after {
+                fenced.insert((b, i));
+            }
+        }
+    }
+    fenced
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -3919,7 +4001,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs: fixed.writes_uavs,
+            uav_fences: None,
             src0: None,
             console_lanes,
             split_lds,
@@ -8759,14 +8841,14 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                // Every one waits for the group (bit 0). A wait that some
-                // thread of the group never reaches is undefined on the
-                // host, and NVIDIA's waits for every thread; the console's
-                // barrier is the wave's, and a wave that ended is not
-                // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // fence where UAV accesses on the two sides may need
+                // ordering (the waits before an s_barrier make writes
+                // visible on the console; `uav_fenced_barriers`). Every one
+                // waits for the group (bit 0). A wait that some thread of
+                // the group never reaches is undefined on the host, and
+                // NVIDIA's waits for every thread; the console's barrier is
+                // the wave's, and a wave that ended is not waited for.
+                let mode = if self.uav_fenced(b, i) { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -10485,6 +10567,72 @@ impl<'a> Lower<'a> {
             _ => false,
         };
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
+    }
+
+    /// Whether the console `s_barrier` at `(b, i)` fences UAVs on the host
+    /// ([`uav_fenced_barriers`] over the whole program, made at the first barrier).
+    fn uav_fenced(&mut self, b: usize, i: usize) -> bool {
+        if self.uav_fences.is_none() {
+            let p = self.x.p;
+            let touches: Vec<Vec<Touch>> = p
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(b, block)| {
+                    block.insts.iter().enumerate().map(|(i, inst)| self.touch(inst, (b, i))).collect()
+                })
+                .collect();
+            let succs: Vec<Vec<usize>> =
+                p.blocks.iter().map(|block| block.exit.successors().to_vec()).collect();
+            let open: Vec<bool> =
+                p.blocks.iter().map(|block| block.exit == crate::ir::Exit::Indirect).collect();
+            self.uav_fences = Some(uav_fenced_barriers(&touches, &succs, &open));
+        }
+        self.uav_fences.as_ref().is_some_and(|f| f.contains(&(b, i)))
+    }
+
+    /// What the instruction at `site` does to memory a UAV fence orders. A read is a
+    /// [`Touch::Read`] only where its handle is surely not a UAV's (as [`Lower::image`],
+    /// [`Lower::buffer`] and [`Lower::smem`] pick it: by [`Lower::used_kind`]).
+    fn touch(&self, inst: &Inst, site: Site) -> Touch {
+        let name = inst.name();
+        let writes = name.contains("store") || name.contains("atomic");
+        let view = |l: &Self| match l.descriptors.get(&(site, false)) {
+            Some(src) if !l.used_kind(src).is_some_and(|u| u.kind == ResourceType::Uav) => {
+                Touch::Read
+            }
+            _ => Touch::UavRead,
+        };
+        match &inst.fields {
+            Fields::Sopp { .. } if name == "s_barrier" => Touch::Barrier,
+            // Private per-thread memory: no other thread sees it.
+            Fields::Flat { .. } if name.starts_with("scratch_") => Touch::No,
+            Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Smem { .. }
+                if writes =>
+            {
+                Touch::Write
+            }
+            // Console cache invalidations (no host memory access) and descriptor queries.
+            Fields::Buffer { .. } if name.starts_with("buffer_gl") || name.starts_with("buffer_wbinv") => {
+                Touch::No
+            }
+            Fields::Image { .. } if name.starts_with("image_get_") => Touch::No,
+            // Sampling needs a read-only view ("sampling a UAV" is refused).
+            Fields::Image { .. } if name.starts_with("image_sample") || name.starts_with("image_gather") => {
+                Touch::Read
+            }
+            Fields::Image { .. } | Fields::Buffer { .. } => view(self),
+            Fields::Flat { .. } => Touch::UavRead,
+            Fields::Smem { .. } => match self.scalar.get(&site) {
+                // Constants of the code itself.
+                Some(a) if a.param == CODE => Touch::No,
+                Some(a) if a.param == MEMORY => Touch::UavRead,
+                _ if name.starts_with("s_buffer_load") => view(self),
+                // A descriptor or user-data read: no host memory is read.
+                _ => Touch::No,
+            },
+            _ => Touch::No,
+        }
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -18275,5 +18423,103 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod uav_fence_tests {
+    use super::{Touch, Touch::*, uav_fenced_barriers};
+    use std::collections::HashSet;
+
+    fn fenced(touches: &[&[Touch]], succs: &[&[usize]]) -> HashSet<(usize, usize)> {
+        let t: Vec<Vec<Touch>> = touches.iter().map(|b| b.to_vec()).collect();
+        let s: Vec<Vec<usize>> = succs.iter().map(|b| b.to_vec()).collect();
+        uav_fenced_barriers(&t, &s, &vec![false; t.len()])
+    }
+
+    /// An LDS reduction before the only UAV store: nothing written before any barrier.
+    #[test]
+    fn barriers_before_the_first_uav_store_drop_the_fence() {
+        // 0: texture reads, barrier -> 1 (loop: barrier, back to 1 or on to 2) -> 2: store
+        let f = fenced(
+            &[&[Read, Read, Barrier], &[No, Barrier, No], &[Barrier, Write]],
+            &[&[1], &[1, 2], &[]],
+        );
+        // Block 2's barrier has the write after it, but no write or UAV read before it.
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    /// A store, then a barrier, then only LDS work: nothing can be ordered after it.
+    #[test]
+    fn barrier_after_the_last_access_drops_the_fence() {
+        let f = fenced(&[&[Read, Write, Barrier, No, Barrier]], &[&[]]);
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    /// RAW through a UAV: a store, a barrier, a read of what another thread stored.
+    #[test]
+    fn write_before_and_read_after_keeps_the_fence() {
+        let f = fenced(&[&[Write, Barrier, Read]], &[&[]]);
+        assert_eq!(f, HashSet::from([(0, 1)]));
+        // Also through blocks.
+        let f = fenced(&[&[Write], &[No], &[Barrier], &[Read]], &[&[1], &[2], &[3], &[]]);
+        assert_eq!(f, HashSet::from([(2, 0)]));
+    }
+
+    /// WAW (two threads storing the same element on the two sides) keeps the fence.
+    #[test]
+    fn write_on_both_sides_keeps_the_fence() {
+        let f = fenced(&[&[Write, Barrier, Write]], &[&[]]);
+        assert_eq!(f, HashSet::from([(0, 1)]));
+    }
+
+    /// WAR: a read through a UAV, then a store another thread's read must not see.
+    #[test]
+    fn uav_read_before_and_write_after_keeps_the_fence() {
+        let f = fenced(&[&[UavRead, Barrier, Write]], &[&[]]);
+        assert_eq!(f, HashSet::from([(0, 1)]));
+        // A read through a read-only view cannot see a UAV store of the same dispatch.
+        let f = fenced(&[&[Read, Barrier, Write]], &[&[]]);
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    /// The store in the loop body reaches the loop's barrier on the next iteration through
+    /// the back edge, and the next iteration's accesses follow it: the fence stays.
+    #[test]
+    fn store_reaching_the_barrier_around_a_back_edge_keeps_the_fence() {
+        // 0 -> 1 (header: barrier, read) -> 2 (body: store) -> 1 | 3 (exit)
+        let f = fenced(&[&[No], &[Barrier, Read], &[Write], &[No]], &[&[1], &[2], &[1, 3], &[]]);
+        assert_eq!(f, HashSet::from([(1, 0)]));
+        // The same loop with the store after the barrier in one block, and no other access:
+        // the store of iteration n and the store of iteration n + 1 meet at the barrier (WAW).
+        let f = fenced(&[&[No], &[Barrier, Write], &[No]], &[&[1], &[1, 2], &[]]);
+        assert_eq!(f, HashSet::from([(1, 0)]));
+    }
+
+    /// Only the barriers between a write and a later access keep the fence; the LDS
+    /// barriers of the prologue lose it.
+    #[test]
+    fn only_barriers_between_write_and_access_keep_the_fence() {
+        let f = fenced(
+            &[&[Read, Barrier, No, Barrier, Write, Barrier, Read, Barrier, No]],
+            &[&[]],
+        );
+        assert_eq!(f, HashSet::from([(0, 5)]));
+    }
+
+    /// A write on one branch arm still reaches the join's barrier.
+    #[test]
+    fn write_on_one_arm_reaches_the_join() {
+        // 0 -> 1 (write) | 2 -> 3 (barrier, read)
+        let f = fenced(&[&[No], &[Write], &[No], &[Barrier, Read]], &[&[1, 2], &[3], &[3], &[]]);
+        assert_eq!(f, HashSet::from([(3, 0)]));
+    }
+
+    /// Unknown code past an indirect exit may access anything.
+    #[test]
+    fn indirect_exit_counts_as_an_access_after() {
+        let t = vec![vec![Write, Barrier]];
+        let f = uav_fenced_barriers(&t, &[vec![]], &[true]);
+        assert_eq!(f, HashSet::from([(0, 1)]));
     }
 }
