@@ -133,7 +133,10 @@ const UNLIKE: usize = 4;
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
-const COUNTS: usize = 8;
+/// Heap bytes the layouts took less than largest-first alone would have
+/// ([`pack_alias_heaps`]).
+const PACK_SAVED: usize = 8;
+const COUNTS: usize = 9;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -393,31 +396,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.title)).collect();
     let allow = allowances(by_page.values(), &sizes);
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where it overlaps everything placed by no more than the two
-    // may ([`allowances`]).
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    // Each at an offset where it overlaps everything placed by no more than
+    // the two may ([`allowances`]): the smallest of a few orders
+    // ([`pack_alias_heaps`]).
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| may_overlap(from, to, at, at + one.size, allow[i][j])))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let items: Vec<PackItem> =
+        ones.iter().map(|o| PackItem { size: o.size, alignment: o.alignment, heap: o.heap, key: o.address }).collect();
+    let (offsets, placed, greedy_held) = pack_alias_heaps(&items, &allow, heaps_n);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -426,10 +411,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let (size, alignment) = heap_extent(there, &items);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -455,9 +439,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
+    COUNT[PACK_SAVED].fetch_add(greedy_held.saturating_sub(held), Relaxed);
     tracing::debug!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+         own each, {} MB in {} heap(s) (largest-first alone: {} MB), members overlapping only where the title has them \
+         share a page",
         range.0,
         range.1 - range.0,
         ones.len(),
@@ -465,6 +451,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         own >> 20,
         held >> 20,
         heaps.len(),
+        greedy_held >> 20,
     );
     let places = ones
         .iter()
@@ -514,7 +501,7 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}",
+         pages' table was busy {}, heaps refused {}; heap MB saved over largest-first packing {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -527,12 +514,229 @@ pub(crate) fn report() {
         c[REFUSED],
         c[BUSY],
         c[NO_HEAP],
+        c[PACK_SAVED] >> 20,
     );
+}
+
+/// The most members of a layout for which [`pack_alias_heaps`] tries orders
+/// beyond largest first.
+const PACK_ORDERS_MOST: usize = 512;
+
+/// A member to place in an alias pool's heaps: its host bytes and
+/// alignment, its heap, and its title address (the order's tie-break).
+#[derive(Clone, Copy)]
+struct PackItem {
+    size: u64,
+    alignment: u64,
+    heap: usize,
+    key: usize,
+}
+
+/// Offsets by member, each heap's placed `(from, to, member)`, and the heaps'
+/// bytes ([`heap_extent`]).
+type Packing = (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64);
+
+/// The size and alignment of a heap holding `there`: its top in whole pages,
+/// at the largest alignment of what it holds.
+fn heap_extent(there: &[(u64, u64, usize)], items: &[PackItem]) -> (u64, u64) {
+    let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+    let alignment = there.iter().map(|p| items[p.2].alignment).max().unwrap_or(PAGE as u64);
+    (top.next_multiple_of(alignment), alignment)
+}
+
+/// One placement of `items` in `order`, each at an offset of 0 or the end of
+/// one placed (aligned) where it overlaps every one placed in its heap by no
+/// more than `allow` ([`may_overlap`]): the lowest such offset, or with
+/// `max_overlap_fit` the one that keeps the heap's top lowest, then overlaps
+/// the most bytes (leaving room nothing may share for later ones), then the
+/// lowest. After MiniXS v2.1.1 `429399a`, under our byte-limited rule
+/// (larpcity/larp#1816) in place of its whole-page sharing.
+fn pack_one_order(items: &[PackItem], allow: &[Vec<u64>], heaps_n: usize, order: &[usize], max_overlap_fit: bool) -> Packing {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut tops = vec![0u64; heaps_n];
+    let mut offsets = vec![0u64; items.len()];
+    for &i in order {
+        let PackItem { size, alignment, heap, .. } = items[i];
+        let there = &mut placed[heap];
+        let fits = |at: u64| there.iter().all(|&(from, to, j)| may_overlap(from, to, at, at + size, allow[i][j]));
+        let at = if max_overlap_fit {
+            // (new top, bytes overlapped, offset) of the best so far.
+            let mut best: Option<(u64, u64, u64)> = None;
+            let mut last = u64::MAX;
+            for &end in &ends[heap] {
+                let at = end.next_multiple_of(alignment);
+                if at == last || !fits(at) {
+                    continue;
+                }
+                last = at;
+                let overlap: u64 =
+                    there.iter().map(|&(from, to, _)| to.min(at + size).saturating_sub(from.max(at))).sum();
+                let top = tops[heap].max(at + size);
+                let better = best.is_none_or(|(b_top, b_overlap, b_at)| {
+                    top < b_top || (top == b_top && (overlap > b_overlap || (overlap == b_overlap && at < b_at)))
+                });
+                if better {
+                    best = Some((top, overlap, at));
+                }
+            }
+            best.map_or(0, |b| b.2)
+        } else {
+            ends[heap].iter().map(|&end| end.next_multiple_of(alignment)).find(|&at| fits(at)).unwrap_or(0)
+        };
+        offsets[i] = at;
+        let end = at + size;
+        there.push((at, end, i));
+        tops[heap] = tops[heap].max(end);
+        let ends = &mut ends[heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    let bytes = placed.iter().map(|there| heap_extent(there, items).0).sum();
+    (offsets, placed, bytes)
+}
+
+/// The smallest of a few deterministic placements of `items`
+/// ([`pack_one_order`]): largest first (the layout as it was), and orders by
+/// the bytes of the members each may not overlap at all, by how few it may
+/// overlap, and by its size times its conflicts, each by lowest offset and by
+/// best overlap. With the heaps' bytes of largest first alone. Every one
+/// keeps the overlap rule, so the smallest is as safe as the first.
+fn pack_alias_heaps(items: &[PackItem], allow: &[Vec<u64>], heaps_n: usize) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
+    let n = items.len();
+    let mut size_order: Vec<usize> = (0..n).collect();
+    size_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].key));
+    let greedy = pack_one_order(items, allow, heaps_n, &size_order, false);
+    let greedy_bytes = greedy.2;
+    // (a placement is up to cubic in the members: past this, largest first alone)
+    if n <= 2 || n > PACK_ORDERS_MOST {
+        return greedy;
+    }
+    // Per member, over the others of its heap: the bytes of those it may not
+    // overlap at all, their count, and the count of those it may.
+    let mut conflict_bytes = vec![0u64; n];
+    let mut conflicts = vec![0u64; n];
+    let mut sharing = vec![0usize; n];
+    for i in 0..n {
+        for j in (0..n).filter(|&j| j != i && items[j].heap == items[i].heap) {
+            if allow[i][j] > 0 {
+                sharing[i] += 1;
+            } else {
+                conflict_bytes[i] = conflict_bytes[i].saturating_add(items[j].size);
+                conflicts[i] += 1;
+            }
+        }
+    }
+    let ordered = |key: &dyn Fn(usize) -> (u64, u64, usize)| {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| key(i));
+        order
+    };
+    let by_conflict_bytes = ordered(&|i| (u64::MAX - conflict_bytes[i], u64::MAX - items[i].size, items[i].key));
+    let by_few_sharing = ordered(&|i| (sharing[i] as u64, u64::MAX - items[i].size, items[i].key));
+    let by_size_conflicts =
+        ordered(&|i| (u64::MAX - items[i].size.saturating_mul(conflicts[i] + 1), 0, items[i].key));
+    let mut best = greedy;
+    for (order, max_overlap_fit) in [
+        (&size_order, true),
+        (&by_conflict_bytes, false),
+        (&by_conflict_bytes, true),
+        (&by_few_sharing, false),
+        (&by_few_sharing, true),
+        (&by_size_conflicts, true),
+    ] {
+        let candidate = pack_one_order(items, allow, heaps_n, order, max_overlap_fit);
+        if candidate.2 < best.2 {
+            best = candidate;
+        }
+    }
+    (best.0, best.1, greedy_bytes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{allowances, may_overlap};
+    use super::{PAGE, PackItem, allowances, heap_extent, may_overlap, pack_alias_heaps, pack_one_order};
+
+    fn items(sizes: &[(u64, usize)]) -> Vec<PackItem> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(k, &(size, heap))| PackItem { size, alignment: PAGE as u64, heap, key: 0x1000 * (k + 1) })
+            .collect()
+    }
+
+    /// Every pair of a packing overlaps by no more than it may, at its
+    /// alignment, and the heaps' bytes are what the packing says.
+    fn check(items: &[PackItem], allow: &[Vec<u64>], packed: &(Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64)) -> u64 {
+        let (offsets, placed, _) = packed;
+        let mut bytes = 0;
+        for there in placed {
+            for &(from, to, i) in there {
+                assert_eq!(offsets[i], from);
+                assert_eq!(to - from, items[i].size);
+                assert_eq!(from % items[i].alignment, 0);
+                for &(b_from, b_to, j) in there {
+                    if i != j {
+                        assert!(may_overlap(b_from, b_to, from, to, allow[i][j]), "{i} and {j} overlap past their allowance");
+                    }
+                }
+            }
+            bytes += heap_extent(there, items).0;
+        }
+        bytes
+    }
+
+    /// The smallest of the orders keeps the byte-limited overlap rule and is
+    /// never larger than largest first alone.
+    #[test]
+    fn multi_order_packing_keeps_allowances_and_beats_or_matches_largest_first() {
+        let m = PAGE as u64;
+        // 0 (4 pages) may overlap 1 and 2 (3 pages each) wholly; 1 and 2 not at all; 3 may
+        // overlap only 1, 4 only 2, and 3 and 4 each other.
+        let items = items(&[(4 * m, 0), (3 * m, 0), (3 * m, 0), (3 * m, 0), (3 * m, 0)]);
+        let mut allow = vec![vec![0u64; 5]; 5];
+        for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 4), (3, 4)] {
+            let bytes = items[a].size.min(items[b].size);
+            allow[a][b] = bytes;
+            allow[b][a] = bytes;
+        }
+        let packed = pack_alias_heaps(&items, &allow, 1);
+        let bytes = check(&items, &allow, &packed);
+        let mut size_order: Vec<usize> = (0..items.len()).collect();
+        size_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].key));
+        let greedy = pack_one_order(&items, &allow, 1, &size_order, false);
+        assert_eq!(packed.2, greedy.2, "the third value is largest first's bytes");
+        assert!(bytes <= greedy.2);
+    }
+
+    /// A partial allowance (less than the whole of the smaller) is kept as a
+    /// byte limit, never widened to the whole page; heaps stay apart.
+    #[test]
+    fn partial_allowances_and_heaps_are_respected_by_every_order() {
+        let m = PAGE as u64;
+        let items = items(&[(4 * m, 0), (4 * m, 0), (2 * m, 0), (2 * m, 1), (2 * m, 1), (m, 0)]);
+        let mut allow = vec![vec![0u64; 6]; 6];
+        for (a, b, bytes) in [(0, 1, m), (1, 2, 2 * m), (3, 4, m), (0, 5, m)] {
+            allow[a][b] = bytes;
+            allow[b][a] = bytes;
+        }
+        let greedy_bytes = {
+            let mut order: Vec<usize> = (0..items.len()).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(items[i].size), items[i].key));
+            check(&items, &allow, &pack_one_order(&items, &allow, 2, &order, false))
+        };
+        for max_overlap_fit in [false, true] {
+            let order: Vec<usize> = (0..items.len()).rev().collect();
+            check(&items, &allow, &pack_one_order(&items, &allow, 2, &order, max_overlap_fit));
+        }
+        let packed = pack_alias_heaps(&items, &allow, 2);
+        assert!(check(&items, &allow, &packed) <= greedy_bytes);
+        // Nothing may overlap anything: each lies after the others in its heap.
+        let none = vec![vec![0u64; 6]; 6];
+        let packed = pack_alias_heaps(&items, &none, 2);
+        assert_eq!(check(&items, &none, &packed), 15 * m);
+    }
 
     /// Two members side by side in one page share no bytes: no overlap.
     /// Two that meet over half of one's bytes may overlap by that half,
