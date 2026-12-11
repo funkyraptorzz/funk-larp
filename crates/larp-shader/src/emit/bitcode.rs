@@ -471,20 +471,6 @@ impl Module {
         }).collect()
     }
 
-    /// The component masks of the `rawBufferLoad` calls of each block, before any clean-up.
-    #[cfg(test)]
-    pub(super) fn raw_load_masks(&self) -> Vec<Vec<i64>> {
-        self.blocks.iter().map(|block| {
-            block.body.iter().filter_map(|&i| {
-                let Op::Call(func, args) = &self.insts[i as usize].op else { return None };
-                if !self.funcs[*func as usize].name.starts_with("dx.op.rawBufferLoad.") {
-                    return None;
-                }
-                self.int_value(*args.get(4)?)
-            }).collect()
-        }).collect()
-    }
-
     /// How many `cbufferLoadLegacy` calls there are (on any handle), before any clean-up.
     #[cfg(test)]
     pub(super) fn cbuffer_loads(&self) -> usize {

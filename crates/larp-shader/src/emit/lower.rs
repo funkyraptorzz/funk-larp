@@ -891,9 +891,6 @@ pub(crate) struct Lowered {
     /// For tests: how many `cbufferLoadLegacy` calls the lowered IR has, before clean-up.
     #[cfg(test)]
     pub(super) cbuffer_loads: usize,
-    /// For tests: the component masks of each block's `rawBufferLoad` calls, before clean-up.
-    #[cfg(test)]
-    pub(super) raw_loads: Vec<Vec<i64>>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -4737,8 +4734,6 @@ impl<'a> Lower<'a> {
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
         let cbuffer_loads = self.s.m.cbuffer_loads();
-        #[cfg(test)]
-        let raw_loads = self.s.m.raw_load_masks();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4750,8 +4745,6 @@ impl<'a> Lower<'a> {
             user_rows,
             #[cfg(test)]
             cbuffer_loads,
-            #[cfg(test)]
-            raw_loads,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -9604,12 +9597,29 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            // One load per up to 4 dwords where that reads the same (`raw_dwords`).
-            let raw: Vec<_> = self
-                .raw_dwords(h, addr, shift, count)
-                .into_iter()
-                .map(|x| (x, zero))
-                .collect();
+            let mut raw = Vec::new();
+            for k in 0..count {
+                let b = self.cur;
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = match shift {
+                    Some(shift) => self.shifted(a, shift),
+                    None => a,
+                };
+                let mask = self.s.m.i8(1);
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let r = self.s.op(
+                    b,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, u, mask, al],
+                );
+                let x = self.s.m.extract(b, r, 0);
+                let x = self.as_int(x);
+                raw.push((x, zero));
+            }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -9626,8 +9636,25 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            // One load per up to 4 dwords where that reads the same (`raw_dwords`).
-            for (k, x) in self.raw_dwords(h, addr, shift, count).into_iter().enumerate() {
+            for k in 0..count {
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                let a = match shift {
+                    Some(shift) => self.shifted(a, shift),
+                    None => a,
+                };
+                let mask = self.s.m.i8(1);
+                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, u, mask, al],
+                );
+                let x = self.s.m.extract(c, r, 0);
+                let x = self.as_int(x);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -11231,123 +11258,6 @@ impl<'a> Lower<'a> {
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
-    }
-
-    /// The `count` dwords of raw buffer `h` at byte `addr + 4k` each, through
-    /// a raw view that begins `shift` bytes early: as one 1-dword load of
-    /// [`Self::shifted`]`(addr + 4k)` per dword, in up to 4-dword loads where
-    /// that is the same.
-    ///
-    /// It is where [`raw_vector_ok`] holds: the shifted base is a dword's
-    /// start and neither `addr + 4(count - 1)` nor that plus `shift` passes
-    /// 2^32, so every dword's shifted offset is the base's plus `4k` and no
-    /// element of a vector load wraps. A `rawBufferLoad` checks each 32-bit
-    /// element against the view's end on its own (D3D12 raw buffer bounds
-    /// are per element: one past the end reads 0, the ones before it still
-    /// read their bytes, as `memory_load` and the per-lane raw loads already
-    /// take), so a load partly past the end reads what the 1-dword loads
-    /// would. Anywhere else (an offset off a dword's start, or one at the
-    /// top of the 32-bit space) the program takes the 1-dword loads; the
-    /// choice is by the scalar address, the same in every lane.
-    fn raw_dwords(&mut self, h: V, addr: V, shift: Option<V>, count: u32) -> Vec<V> {
-        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        let load = |l: &mut Self, b: usize, at: V, n: u32| -> Vec<V> {
-            // `as_int` writes in the current block.
-            l.cur = b;
-            let mask = l.s.m.i8((1u8 << n) - 1);
-            let r = l.s.op(
-                b,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                l.s.t.res_ret,
-                139,
-                &[h, at, u, mask, al],
-            );
-            (0..n)
-                .map(|k| {
-                    let x = l.s.m.extract(b, r, k);
-                    l.as_int(x)
-                })
-                .collect()
-        };
-        let singles = |l: &mut Self, b: usize| -> Vec<V> {
-            (0..count)
-                .flat_map(|k| {
-                    let off = l.s.m.i32(4 * k);
-                    let a = l.s.m.bin(b, Bin::Add, addr, off);
-                    let a = match shift {
-                        Some(shift) => {
-                            // `shifted` writes in the current block.
-                            l.cur = b;
-                            l.shifted(a, shift)
-                        }
-                        None => a,
-                    };
-                    load(l, b, a, 1)
-                })
-                .collect()
-        };
-        let vectors = |l: &mut Self, b: usize, base: V| -> Vec<V> {
-            (0..count.div_ceil(4))
-                .flat_map(|j| {
-                    let at = if j == 0 {
-                        base
-                    } else {
-                        let off = l.s.m.i32(16 * j);
-                        l.s.m.bin(b, Bin::Add, base, off)
-                    };
-                    load(l, b, at, (count - 4 * j).min(4))
-                })
-                .collect()
-        };
-        let head = self.cur;
-        if count == 1 {
-            return singles(self, head);
-        }
-        // Known when the lowering is: a constant offset of a view without a shift.
-        if shift.is_none()
-            && let Some(a) = self.s.m.int_value(addr)
-        {
-            return if raw_vector_ok(a as u32, None, count) {
-                vectors(self, head, addr)
-            } else {
-                singles(self, head)
-            };
-        }
-        // The guard, as `raw_vector_ok` has it.
-        let c = head;
-        let last = self.s.m.i32(4 * (count - 1));
-        let end = self.s.m.bin(c, Bin::Add, addr, last);
-        let mut ok = self.s.m.cmp(c, pred::IUGE, end, addr);
-        let base = match shift {
-            Some(shift) => {
-                let biased_end = self.s.m.bin(c, Bin::Add, end, shift);
-                let fits = self.s.m.cmp(c, pred::IUGE, biased_end, shift);
-                ok = self.s.m.bin(c, Bin::And, ok, fits);
-                self.s.m.bin(c, Bin::Add, addr, shift)
-            }
-            None => addr,
-        };
-        let (three, zero) = (self.s.m.i32(3), self.s.m.i32(0));
-        let low = self.s.m.bin(c, Bin::And, base, three);
-        let aligned = self.s.m.cmp(c, pred::EQ, low, zero);
-        ok = self.s.m.bin(c, Bin::And, ok, aligned);
-        let (fast, slow, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(head, Term::CondBr(ok, fast, slow));
-        let quick = vectors(self, fast, base);
-        self.s.m.terminate(fast, Term::Br(join));
-        let each = singles(self, slow);
-        self.s.m.terminate(slow, Term::Br(join));
-        self.cur = join;
-        quick
-            .into_iter()
-            .zip(each)
-            .map(|(q, e)| {
-                let phi = self.s.m.phi(join, self.s.t.i32);
-                self.s.m.set_phi(phi, vec![(q, fast), (e, slow)]);
-                phi
-            })
-            .collect()
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -16951,27 +16861,6 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
-/// Whether [`Lower::raw_dwords`] may read the `count` dwords at `addr + 4k` through a
-/// view shifted by `shift` with up to 4-dword loads from the shifted base: that base is a
-/// dword's start, and neither the last dword's offset nor that plus the shift passes 2^32
-/// (so [`Lower::shifted`] of every dword's offset is the base plus `4k`, and no element of
-/// a vector load wraps). The guard the lowering emits computes the same.
-fn raw_vector_ok(addr: u32, shift: Option<u32>, count: u32) -> bool {
-    let Some(end) = addr.checked_add(4 * (count - 1)) else {
-        return false;
-    };
-    let base = match shift {
-        Some(shift) => {
-            if end.checked_add(shift).is_none() {
-                return false;
-            }
-            addr + shift
-        }
-        None => addr,
-    };
-    base.is_multiple_of(4)
-}
-
 /// The rows [`Lower::cbuffer_dwords`] loads for `count` (2 or more) dwords from byte `a`,
 /// as byte offsets from `a` (the row is `(a + off) >> 4`, wrapping as `a + 4k` does): the
 /// rows of dwords 0, 4, 8, ... (`a + 16i`), then the row of the last dword
@@ -17786,164 +17675,6 @@ mod int_image_load_tests {
         for (count, loads) in [(1, 1), (2, 2), (4, 2), (8, 3), (16, 5)] {
             assert_eq!(dynamic_cbuffer_loads(count), loads, "s_buffer_load_dwordx{count}");
         }
-    }
-
-    /// The `rawBufferLoad` masks by block of a compute program that reads `count` dwords
-    /// of a table's SRV (`s[16:19]`, from table `s6`) at the byte offset in its root
-    /// constant `s0` (`s_buffer_load_dwordxN s[20:], s[16:19], s0`) and stores each.
-    fn table_srv_raw_loads(count: u32) -> Vec<Vec<i64>> {
-        let op = match count {
-            1 => 0x08,
-            2 => 0x09,
-            4 => 0x0A,
-            8 => 0x0B,
-            _ => 0x0C,
-        };
-        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
-        words.extend_from_slice(&s_load_dwordx4(16, 6));
-        words.extend([0x3D << 26 | op << 18 | 20 << 6 | 16 >> 1, 0]);
-        for k in 0..count as u8 {
-            words.push(vop1(0x001, 0, u16::from(20 + k)));
-            words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
-        }
-        words.push(S_ENDPGM);
-        let table = |user_data: u8, slot: u8| RootParam {
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            sgprs: 1,
-            base_register: 0,
-            user_data,
-            slot,
-        };
-        let used = |kind: ResourceType, user_data: u8, slot: u8| UsedResource {
-            kind,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 4,
-            user_data,
-            slot,
-        };
-        let native = NativeProgram {
-            stage: HwStage::Cs,
-            wave64: false,
-            vgprs: 8,
-            layout: vec![
-                RootParam {
-                    root: RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: 4,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                },
-                table(4, 1),
-                table(6, 2),
-            ],
-            used: vec![used(ResourceType::Uav, 4, 1), used(ResourceType::Srv, 6, 2)],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 7 << 1,
-                threads: [1, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        super::lower(&super::Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &stage_io,
-            res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
-            mesh_stride: 0,
-        })
-        .expect("lower")
-        .raw_loads
-    }
-
-    /// A scalar read of a table's SRV loads up to 4 dwords at once where the guard lets
-    /// it (one load for x2/x4, two for x8, four for x16), with the 1-dword loads kept on
-    /// the other side of the guard; a single dword stays one plain load.
-    #[test]
-    fn scalar_raw_srv_reads_load_up_to_four_dwords_at_once() {
-        let single = table_srv_raw_loads(1);
-        assert!(single.iter().flatten().all(|&m| m == 1), "{single:?}");
-        for (count, vector) in [
-            (2, vec![0x3]),
-            (4, vec![0xF]),
-            (8, vec![0xF; 2]),
-            (16, vec![0xF; 4]),
-        ] {
-            let blocks = table_srv_raw_loads(count);
-            let wide: Vec<_> = blocks.iter().filter(|b| b.iter().any(|&m| m != 1)).collect();
-            assert_eq!(wide, [&vector], "s_buffer_load_dwordx{count}: {blocks:?}");
-            let ones = vec![1; count as usize];
-            assert!(blocks.contains(&ones), "s_buffer_load_dwordx{count}: {blocks:?}");
-        }
-    }
-
-    /// What the vector path reads is what one 1-dword load per dword reads, at aligned
-    /// offsets, offsets near and across 2^32, and buffers that end mid-vector: modelled with
-    /// a raw view of `size` bytes (D3D12 checks each 32-bit element of a raw load against
-    /// the end on its own, reading 0 past it) and `Lower::shifted`'s offset rule.
-    #[test]
-    fn scalar_raw_vector_reads_match_one_load_per_dword() {
-        use super::raw_vector_ok;
-        let dword = |size: u64, at: u32| -> u32 {
-            if u64::from(at) + 4 <= size { at.rotate_left(7) ^ 0x5A5A_5A5A } else { 0 }
-        };
-        let shifted = |off: u32, shift: Option<u32>| match shift {
-            Some(s) => off.checked_add(s).unwrap_or(off),
-            None => off,
-        };
-        let mut offsets: Vec<u32> = (0..256).step_by(4).collect();
-        offsets.extend((0..128).map(|k| 0u32.wrapping_sub(4 * k)));
-        offsets.extend([1, 2, 3, 0xFFFF_FFFD, 0xFFFF_FFC2, 0x7FFF_FFFC]);
-        let mut vectorized = 0;
-        for count in [2u32, 4, 8, 16] {
-            for shift in [None, Some(0), Some(4), Some(16), Some(64), Some(0x1000), Some(2)] {
-                for size in [0u64, 16, 36, 64, 100, 0x1_0000, 1 << 29, 1 << 32] {
-                    for &addr in &offsets {
-                        let each: Vec<u32> = (0..count)
-                            .map(|k| dword(size, shifted(addr.wrapping_add(4 * k), shift)))
-                            .collect();
-                        if !raw_vector_ok(addr, shift, count) {
-                            continue;
-                        }
-                        vectorized += 1;
-                        // The base, and each element at base + 4k: no wrap anywhere.
-                        let base = shifted(addr, shift);
-                        let quick: Vec<u32> = (0..count)
-                            .map(|k| {
-                                let at = base.checked_add(4 * k).expect("an element wraps");
-                                assert_eq!(at % 4, 0, "{addr:#x} {shift:?}");
-                                dword(size, at)
-                            })
-                            .collect();
-                        assert_eq!(quick, each, "x{count} at {addr:#x}, {shift:?}, {size} bytes");
-                    }
-                }
-            }
-        }
-        assert!(vectorized > 0);
-        // The guard's edges: the last dword at 2^32 - 4 (with the shift) still vectorizes,
-        // one dword further does not; off a dword's start never does.
-        assert!(raw_vector_ok(0xFFFF_FFF0, None, 4));
-        assert!(!raw_vector_ok(0xFFFF_FFF4, None, 4));
-        assert!(raw_vector_ok(0xFFFF_FFE0, Some(0x10), 4));
-        assert!(!raw_vector_ok(0xFFFF_FFE4, Some(0x10), 4));
-        assert!(!raw_vector_ok(0xFFFF_FFFC, Some(4), 2));
-        assert!(!raw_vector_ok(2, None, 4));
-        assert!(!raw_vector_ok(0, Some(2), 4));
-        assert!(raw_vector_ok(0, None, 16) && raw_vector_ok(0x40, Some(0x1000), 16));
     }
 
     /// The same for a per-lane read of a constant buffer (`buffer_load_dwordxN`, a
