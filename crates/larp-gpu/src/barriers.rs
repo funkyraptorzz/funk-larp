@@ -77,6 +77,24 @@
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
 //! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
 //!
+//! # Calls in a row
+//!
+//! A driver may wait for the card to go idle at every `Barrier` call, so
+//! calls with no command between them are folded where that orders no
+//! less. A call that comes to one global barrier (a title call of buffer
+//! entries, its wait for earlier work, a copy's wait after it) is held
+//! back on the list ([`pend`]) and recorded ahead of the next command
+//! (`crate::host::Recorder`); a global barrier call before that folds into
+//! it as one global barrier of the two ([`Global::union`], which orders
+//! what each orders and the first's before scope before the second's
+//! after scope: what two calls in a row order), and a copy's wait before
+//! it is recorded with it. A call with texture barriers is never folded
+//! with another (a layout change is ordered after its own barrier's
+//! before scope only), nor are two globals D3D12 takes in no one barrier.
+//! The legacy transitions of one title call are one call, a texture named
+//! again starting another ([`title_transitions`]).
+//! `LARP_DEDUP_BARRIERS=0` folds nothing.
+//!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
@@ -1054,7 +1072,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     {
         let line = || match global {
             Some(g) if g == wait.global() => format!("wait (ours, {}): global {}", wait.name(), g.text()),
-            Some(g) => format!("wait (ours, {}, behind a copy): global {}", wait.name(), g.text()),
+            Some(g) => format!("wait (ours, {}, with what was held folded in): global {}", wait.name(), g.text()),
             None if wait == Wait::ConstantsBefore => {
                 format!("wait (ours, {}): none, behind copies of constants alone", wait.name())
             }
@@ -1099,23 +1117,27 @@ pub(crate) const COPY_TO_COPY: Global = Global {
 ///   orders all of them before what follows. Behind one held after any
 ///   other copy it is [`COPY_TO_COPY`], as for [`Wait::CopyBefore`]: that
 ///   copy may have written the host copy this one reads.
+/// - [`Wait::CopyBefore`] and [`Wait::ConstantsBefore`] behind a held
+///   global barrier ([`Held::Global`]: the title's, with nothing recorded
+///   since) are one global barrier of the two ([`fold_now`]).
 /// - any other records a held one first, then its own.
 fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
-    use crate::host::{HELD_CONSTANTS, HELD_COPY, HELD_NONE};
+    use crate::host::{HELD_CONSTANTS, HELD_COPY};
     match wait {
-        Wait::CopyAfter => {
-            list.hold_copy_after(HELD_COPY);
+        Wait::CopyAfter | Wait::ConstantsAfter => {
+            // (Nothing is held here: the copy went through the list, which
+            // records what was. A global left from a recording thrown away
+            // goes, [`forget_held_global`].)
+            list.flush();
+            forget_held_global(list);
+            list.hold_copy_after(if wait == Wait::CopyAfter { HELD_COPY } else { HELD_CONSTANTS });
             None
         }
-        Wait::ConstantsAfter => {
-            list.hold_copy_after(HELD_CONSTANTS);
-            None
-        }
-        Wait::CopyBefore if list.take_copy_after() => Some(COPY_TO_COPY),
-        Wait::ConstantsBefore => match list.take_held() {
-            HELD_NONE => Some(wait.global()),
-            HELD_CONSTANTS => None,
-            _ => Some(COPY_TO_COPY),
+        Wait::CopyBefore | Wait::ConstantsBefore => match take_held(list) {
+            Held::None => Some(wait.global()),
+            Held::Copy(HELD_CONSTANTS) if wait == Wait::ConstantsBefore => None,
+            Held::Copy(_) => Some(COPY_TO_COPY),
+            held @ Held::Global(_) => Some(fold_now(list, held, wait.global())),
         },
         _ => {
             list.flush();
@@ -1124,10 +1146,156 @@ fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
     }
 }
 
-/// Records a [`Wait::CopyAfter`] held back on `list7`
-/// ([`crate::host::Recorder::flush`]).
+/// Records what is held back on `list7` ([`crate::host::Recorder::flush`],
+/// which took it): a held global barrier ([`hold_global`]) where one is,
+/// else a copy's [`Wait::CopyAfter`].
 pub(crate) fn record_copy_after(list7: &ID3D12GraphicsCommandList7) {
-    record(list7, &[Wait::CopyAfter.global()], &[]);
+    let held = take_held_global(list7.as_raw() as usize).unwrap_or(Wait::CopyAfter.global());
+    record(list7, &[held], &[]);
+}
+
+/// The held state of a [`crate::host::Recorder`] for a global barrier
+/// held back on it: its value is in [`HELD_GLOBALS`]. (The host's own are
+/// `crate::host::HELD_NONE`, `HELD_COPY`, `HELD_CONSTANTS`.)
+const HELD_GLOBAL: u8 = 3;
+const _: () = assert!(
+    HELD_GLOBAL != crate::host::HELD_NONE
+        && HELD_GLOBAL != crate::host::HELD_COPY
+        && HELD_GLOBAL != crate::host::HELD_CONSTANTS
+);
+
+/// The global barriers held back on lists ([`hold_global`]), by the
+/// list's `ID3D12GraphicsCommandList7` pointer. An entry stands while its
+/// list holds [`HELD_GLOBAL`], or until a copy's wait is held on the list
+/// ([`forget_held_global`]): the list's reopening drops what it holds
+/// without looking here.
+static HELD_GLOBALS: std::sync::Mutex<Vec<(usize, Global)>> = std::sync::Mutex::new(Vec::new());
+/// Entries in [`HELD_GLOBALS`]: none, no lock.
+static HELD_GLOBALS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn held_globals() -> std::sync::MutexGuard<'static, Vec<(usize, Global)>> {
+    HELD_GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The global barrier held for the list at `key`, no longer held there.
+fn take_held_global(key: usize) -> Option<Global> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HELD_GLOBALS_N.load(Relaxed) == 0 {
+        return None;
+    }
+    let mut held = held_globals();
+    let at = held.iter().position(|h| h.0 == key)?;
+    let (_, g) = held.swap_remove(at);
+    HELD_GLOBALS_N.store(held.len(), Relaxed);
+    Some(g)
+}
+
+/// Drops a global barrier left for `list` by a recording thrown away
+/// (`crate::host::HostList::open` drops what is held without recording
+/// it), so that the list's next held copy wait is not taken for it.
+fn forget_held_global(list: &crate::host::Recorder) {
+    take_held_global(list.raw7().as_raw() as usize);
+}
+
+/// Holds global barrier `g` back on `list` (nothing held there): the next
+/// command through the list records it first (`crate::host::Recorder`),
+/// and a barrier of the layer's or the title's that comes before any may
+/// fold into it ([`pend`], [`fold_now`]).
+fn hold_global(list: &crate::host::Recorder, g: Global) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let key = list.raw7().as_raw() as usize;
+    {
+        let mut held = held_globals();
+        match held.iter_mut().find(|h| h.0 == key) {
+            Some(h) => h.1 = g,
+            None => held.push((key, g)),
+        }
+        HELD_GLOBALS_N.store(held.len(), Relaxed);
+    }
+    list.hold_copy_after(HELD_GLOBAL);
+}
+
+/// What a list held back, taken from it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    None,
+    /// A copy's [`Wait::CopyAfter`], behind copies of the kind
+    /// (`crate::host::HELD_COPY`, `HELD_CONSTANTS`).
+    Copy(u8),
+    /// A global barrier ([`hold_global`]).
+    Global(Global),
+}
+
+impl Held {
+    /// The global barrier it stands for, if any.
+    fn global(self) -> Option<Global> {
+        match self {
+            Held::None => None,
+            Held::Copy(_) => Some(Wait::CopyAfter.global()),
+            Held::Global(g) => Some(g),
+        }
+    }
+}
+
+/// What `list` holds back, no longer held. (A held global whose value is
+/// missing, which nothing makes, is [`FULL`]: never less.)
+fn take_held(list: &crate::host::Recorder) -> Held {
+    match list.take_held() {
+        crate::host::HELD_NONE => Held::None,
+        HELD_GLOBAL => Held::Global(take_held_global(list.raw7().as_raw() as usize).unwrap_or(FULL)),
+        kind => Held::Copy(kind),
+    }
+}
+
+/// Whether barriers of calls in a row fold into one
+/// (`LARP_DEDUP_BARRIERS=0` keeps every entry and every call).
+fn folding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DEDUP_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+/// `held` (taken from `list`) and global barrier `g` right behind it, with
+/// nothing recorded between: the one global barrier to record for both
+/// ([`Global::union`], which orders all either orders and the pairs across
+/// them, so all the two calls in a row order), or, where D3D12 takes no
+/// such barrier, `held` recorded now and `g` alone.
+fn fold_now(list: &crate::host::Recorder, held: Held, g: Global) -> Global {
+    let Some(h) = held.global() else {
+        return g;
+    };
+    if folding()
+        && let Some(u) = h.union(&g)
+    {
+        return u;
+    }
+    record(list.raw7(), &[h], &[]);
+    g
+}
+
+/// Global barrier `g` of a call of global barriers alone (the title's, or
+/// its wait for earlier work), held back on `list` for what follows
+/// ([`hold_global`]), with what was held there folded in ([`fold_now`]).
+/// Two global barrier calls in a row with nothing between order nothing
+/// that their union in one call does not, so a run of them is one call;
+/// any command, and any barrier call that this does not fold (one with
+/// texture barriers, a legacy one), records it first.
+fn pend(list: &crate::host::Recorder, g: Global) {
+    if !folding() {
+        list.flush();
+        record(list.raw7(), &[g], &[]);
+        return;
+    }
+    let held = take_held(list);
+    let g = fold_now(list, held, g);
+    hold_global(list, g);
+}
+
+/// Records global barrier `g` into `list` now, with what was held folded
+/// in ([`fold_now`]): one call where there were two.
+fn record_now(list: &crate::host::Recorder, g: Global) {
+    let held = take_held(list);
+    let g = fold_now(list, held, g);
+    record(list.raw7(), &[g], &[]);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -1189,7 +1357,8 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
-    record(list.list.list7(), &[EXPOSURE_WAIT], &[]);
+    // (A dispatch follows: recorded now, with what was held folded in.)
+    record_now(&list.list, EXPOSURE_WAIT);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1224,9 +1393,12 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// ordering execute-indirect widened for the clamp's read,
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
-/// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`). Whether an entry orders
-/// execute-indirect after it.
+/// of and behind it ([`Read::twins`]). A call whose entries are one global
+/// barrier is held back for what follows instead ([`pend`]): the global
+/// barrier calls in a row up to the next command are one call
+/// ([`hold_into`]). The list is told what the entries say of each texture
+/// (`HostList::stated`). Whether an entry orders execute-indirect after
+/// it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
@@ -1236,10 +1408,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.dedup_globals();
+        let held = read.textures.is_empty() && read.kept.len() == 1 && folding();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
                 "nothing recorded".to_owned()
+            } else if held {
+                "one global barrier, held for what follows (folded into the next barrier call, or recorded ahead of \
+                 the next command)"
+                    .to_owned()
             } else {
                 format!(
                     "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
@@ -1263,10 +1440,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
-            hold_into(&list.list, read);
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
-            record(list.list.list7(), &read.kept, &read.textures);
+            if held {
+                // (As for a held copy wait: the site goes to the next
+                // barrier call, the held one's or the one it folds into.)
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                pend(&list.list, read.kept[0]);
+            } else {
+                hold_into(&list.list, read);
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                record(list.list.list7(), &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1281,25 +1466,44 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
-/// A title call of global barriers alone, about to be recorded on `list`
-/// with a copy's [`Wait::CopyAfter`] held there: the held wait goes into
-/// the call's globals ([`Read::dedup_globals`] unions it with the first
-/// it fits), so the two are one `Barrier` call where they were two in a
-/// row. Nothing was recorded between them (anything else records the
-/// held wait first, `crate::host::Recorder`), and the global barriers of
-/// two calls with nothing between order what the same barriers of one
-/// call order: the copy's work before everything after, the title's
-/// before scopes before its after scopes. A call with texture barriers
-/// gets the held wait as its own call first, as before: a layout change
-/// in the call is ordered after its own barrier's before scope only, and
-/// one in a later call after the held wait too.
+/// A title call of global barriers that [`Read::dedup_globals`] left more
+/// than one of (one alone is held, [`pend`]), about to be recorded on
+/// `list` with a barrier held there (a copy's [`Wait::CopyAfter`], or a
+/// global barrier [`pend`] held) whose after scope is everything (sync
+/// ALL, any access): the held barrier goes into the call's globals
+/// ([`Read::dedup_globals`] unions it with the first it fits), so the two
+/// are one `Barrier` call where they were two in a row. Nothing was
+/// recorded between them (anything else records the held barrier first,
+/// `crate::host::Recorder`). In one call the held barrier still orders
+/// its before scope before everything after, so before every after scope
+/// of the title's: all that the two calls in a row ordered. One whose
+/// after scope is narrower would not order its before scope before the
+/// after scope of a title global it does not fold into (two calls in a
+/// row order that, through the barrier between): recorded as its own
+/// call first. A call with texture barriers gets any held barrier as its
+/// own call first, as before: a layout change in the call is ordered
+/// after its own barrier's before scope only, and one in a later call
+/// after the held barrier too.
 fn hold_into(list: &crate::host::Recorder, read: &mut Read) {
-    if read.kept.is_empty() || !read.textures.is_empty() || !list.take_copy_after() {
+    if read.kept.is_empty() || !read.textures.is_empty() {
         return;
     }
-    // (Not `Read::keep`: the call's `orders_indirect` stays the title's.)
-    read.kept.insert(0, Wait::CopyAfter.global());
-    read.dedup_globals();
+    let Some(h) = take_held(list).global() else {
+        return;
+    };
+    if folding() && orders_all_after(&h) {
+        // (Not `Read::keep`: the call's `orders_indirect` stays the title's.)
+        read.kept.insert(0, h);
+        read.dedup_globals();
+    } else {
+        record(list.raw7(), &[h], &[]);
+    }
+}
+
+/// Whether global barrier `g` orders its before scope before all work
+/// after it, with every access: sync ALL after, any access (COMMON) after.
+fn orders_all_after(g: &Global) -> bool {
+    g.sync[1] == SYNC_ALL && g.access[1] == ACCESS_COMMON
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1371,14 +1575,15 @@ fn transition_runs(resources: impl Iterator<Item = usize>) -> Vec<std::ops::Rang
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
-/// global barrier ALL / COMMON to ALL / COMMON. A copy's [`Wait::CopyAfter`]
-/// held on the list is dropped: [`FULL`] orders all it orders.
+/// global barrier ALL / COMMON to ALL / COMMON, held for what follows
+/// ([`pend`]). Whatever was held on the list (a copy's [`Wait::CopyAfter`],
+/// a title call's global barrier) folds into it: [`FULL`] orders all they
+/// order.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    list.list.take_copy_after();
-    record(list.list.raw7(), &[FULL], &[]);
+    pend(&list.list, FULL);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2327,7 +2532,13 @@ mod tests {
             // Never narrower than either.
             assert_eq!(folded.sync, [SYNC_COPY, SYNC_ALL]);
             assert_eq!(folded.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
-            assert_eq!(*log.ops.lock().unwrap(), vec![op(Wait::CopyBefore.global()), op(folded)]);
+            // (held for what follows: recorded ahead of the next command)
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(Wait::CopyBefore.global())]);
+            list.pix_set_marker("draw");
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(folded), MockListPixOp::SetMarker("draw".to_owned())]
+            );
             // The copy's wait ahead, then one call where there were two.
             assert_eq!(calls(&log), 2);
 
@@ -2338,18 +2549,24 @@ mod tests {
                 wait(&list, Wait::ConstantsAfter);
             }
             title_call(&list, title);
+            list.close();
             log.assert_no_failures();
-            assert_eq!(*log.ops.lock().unwrap(), vec![op(Wait::CopyBefore.global()), op(folded)]);
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(folded), MockListPixOp::Close]
+            );
             assert_eq!(calls(&log), 2);
         }
 
         #[test]
-        fn a_title_call_with_no_wait_held_is_as_before() {
+        fn a_title_call_with_no_wait_held_is_recorded_ahead_of_the_next_command() {
             let title = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
             let (list, log) = mock_host_list();
             title_call(&list, title);
+            assert_eq!(calls(&log), 0);
+            list.pix_set_marker("draw");
             log.assert_no_failures();
-            assert_eq!(*log.ops.lock().unwrap(), vec![op(title)]);
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(title), MockListPixOp::SetMarker("draw".to_owned())]);
             assert_eq!(calls(&log), 1);
 
             // A wait held, then something else recorded: flushed on its own
@@ -2358,6 +2575,7 @@ mod tests {
             copies(&list, 1);
             list.pix_set_marker("draw");
             title_call(&list, title);
+            list.close();
             log.assert_no_failures();
             assert_eq!(
                 *log.ops.lock().unwrap(),
@@ -2365,7 +2583,8 @@ mod tests {
                     op(Wait::CopyBefore.global()),
                     op(Wait::CopyAfter.global()),
                     MockListPixOp::SetMarker("draw".to_owned()),
-                    op(title)
+                    op(title),
+                    MockListPixOp::Close
                 ]
             );
         }
@@ -2427,6 +2646,282 @@ mod tests {
                 *log.ops.lock().unwrap(),
                 vec![op(Wait::CopyBefore.global()), MockListPixOp::SetMarker("next".to_owned())]
             );
+        }
+
+        // Calls of global barriers in a row, with no command between.
+
+        const READ_AFTER_COMPUTE: Global =
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        const READ_AFTER_COPY: Global =
+            Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        /// Render target access: no one layout allows it with unordered access.
+        const TARGET: Global = Global { sync: [SYNC_ALL_SHADING; 2], access: [0x8; 2] };
+        const UNORDERED: Global = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+
+        /// Whether `u` orders all `g` orders: every sync and access bit of
+        /// `g`'s (ALL and any access, COMMON, taking in every other).
+        fn covers(u: &Global, g: &Global) -> bool {
+            let sync = |i: usize| u.sync[i] == SYNC_ALL || u.sync[i] & g.sync[i] == g.sync[i];
+            let access = |i: usize| {
+                u.access[i] == ACCESS_COMMON || g.access[i] == ACCESS_NO_ACCESS || u.access[i] & g.access[i] == g.access[i]
+            };
+            sync(0) && sync(1) && access(0) && access(1)
+        }
+
+        #[test]
+        fn title_global_calls_in_a_row_are_one_call() {
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            title_call(&list, READ_AFTER_COPY);
+            title_call(&list, READ_AFTER_COMPUTE);
+            // (nothing yet: held for what follows)
+            assert_eq!(calls(&log), 0);
+            list.close();
+            log.assert_no_failures();
+            let folded = READ_AFTER_COMPUTE.union(&READ_AFTER_COPY).unwrap();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(folded), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 1);
+            // The one call orders what each did, and across them (the
+            // first's before scope before the second's after scope).
+            assert!(covers(&folded, &READ_AFTER_COMPUTE) && covers(&folded, &READ_AFTER_COPY));
+            assert!(folded.global_takes());
+        }
+
+        #[test]
+        fn title_globals_no_one_barrier_takes_stay_calls_of_their_own_in_order() {
+            assert_eq!(TARGET.union(&UNORDERED), None);
+            let (list, log) = mock_host_list();
+            title_call(&list, TARGET);
+            title_call(&list, UNORDERED);
+            list.pix_set_marker("dispatch");
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(TARGET), op(UNORDERED), MockListPixOp::SetMarker("dispatch".to_owned())]
+            );
+            assert_eq!(calls(&log), 2);
+        }
+
+        #[test]
+        fn a_title_call_ahead_of_a_copy_is_one_call_with_the_copys_wait() {
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            copies(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            let folded = READ_AFTER_COMPUTE.union(&Wait::CopyBefore.global()).unwrap();
+            // Everything before (the copy's wait's), the title's after scope
+            // and the copy after.
+            assert_eq!(folded, Global { sync: [SYNC_ALL, SYNC_ALL_SHADING | SYNC_COPY], access: [ACCESS_COMMON; 2] });
+            assert!(covers(&folded, &Wait::CopyBefore.global()) && covers(&folded, &READ_AFTER_COMPUTE));
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(folded), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+            // (three where there were four)
+            assert_eq!(calls(&log), 2);
+
+            // Ahead of copies of constants alike.
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            constants(&list, 2);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(folded), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn a_title_call_between_two_copies_is_one_call_with_both_waits() {
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            title_call(&list, READ_AFTER_COPY);
+            copies(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            let folded = Wait::CopyAfter
+                .global()
+                .union(&READ_AFTER_COPY)
+                .and_then(|u| u.union(&Wait::CopyBefore.global()))
+                .unwrap();
+            assert_eq!(folded, FULL);
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(folded), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+            assert_eq!(calls(&log), 3);
+        }
+
+        #[test]
+        fn the_titles_full_wait_takes_in_title_calls_on_either_side() {
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            sync_wait(&list);
+            title_call(&list, TARGET);
+            title_call(&list, UNORDERED);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(FULL), MockListPixOp::Close]);
+            assert_eq!(calls(&log), 1);
+
+            let (list, log) = mock_host_list();
+            sync_wait(&list);
+            list.pix_set_marker("draw");
+            sync_wait(&list);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(FULL), MockListPixOp::SetMarker("draw".to_owned()), op(FULL), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn a_call_with_texture_barriers_records_a_held_global_on_its_own_first() {
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            let mut read = Read { kept: vec![READ_AFTER_COPY], ..Default::default() };
+            read.textures.push(Texture {
+                sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ],
+                resource: std::ptr::null_mut(),
+                sub: WHOLE,
+                flags: 0,
+            });
+            // Not folded into the call (a layout change is ordered after its
+            // own barrier's before scope only) ...
+            hold_into(&list.list, &mut read);
+            assert_eq!(read.kept, vec![READ_AFTER_COPY]);
+            assert_eq!(calls(&log), 0);
+            read.textures.clear();
+            // ... but recorded alone where the call is recorded through.
+            let _ = list.list.list7();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(READ_AFTER_COMPUTE)]);
+            assert!(!list.list.take_copy_after());
+        }
+
+        #[test]
+        fn a_call_of_several_globals_takes_in_a_held_barrier_only_where_it_orders_all_after() {
+            // A held global whose after scope is not everything: its own call
+            // ahead, the title's call as it is.
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            let mut read = Read { kept: vec![TARGET, UNORDERED], ..Default::default() };
+            hold_into(&list.list, &mut read);
+            log.assert_no_failures();
+            assert_eq!(read.kept, vec![TARGET, UNORDERED]);
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(READ_AFTER_COMPUTE)]);
+
+            // A copy's wait (everything after): folded.
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            let mut read = Read { kept: vec![TARGET, UNORDERED], ..Default::default() };
+            hold_into(&list.list, &mut read);
+            log.assert_no_failures();
+            assert_eq!(read.kept.len(), 1);
+            assert!(orders_all_after(&read.kept[0]));
+            for g in [Wait::CopyAfter.global(), TARGET, UNORDERED] {
+                assert!(covers(&read.kept[0], &g));
+            }
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(Wait::CopyBefore.global())]);
+        }
+
+        #[test]
+        fn a_wait_other_than_a_copys_records_a_held_global_first() {
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            wait(&list, Wait::ClampAfter);
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(READ_AFTER_COMPUTE), op(Wait::ClampAfter.global())]);
+        }
+
+        #[test]
+        fn a_global_recorded_now_takes_in_what_is_held() {
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            record_now(&list.list, EXPOSURE_WAIT);
+            title_call(&list, READ_AFTER_COMPUTE);
+            record_now(&list.list, EXPOSURE_WAIT);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global().union(&EXPOSURE_WAIT).unwrap()),
+                    op(READ_AFTER_COMPUTE.union(&EXPOSURE_WAIT).unwrap()),
+                ]
+            );
+            assert!(!list.list.take_copy_after());
+        }
+
+        #[test]
+        fn a_reopened_list_records_no_global_held_from_before() {
+            let (list, log) = mock_host_list();
+            title_call(&list, READ_AFTER_COMPUTE);
+            // (as at a reset: what is held is dropped, the value left behind)
+            assert!(list.list.take_copy_after());
+            copies(&list, 1);
+            list.pix_set_marker("next");
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::SetMarker("next".to_owned())
+                ]
+            );
+        }
+
+        #[test]
+        fn held_globals_are_kept_per_list() {
+            let (one, log_one) = mock_host_list();
+            let (two, log_two) = mock_host_list();
+            title_call(&one, READ_AFTER_COMPUTE);
+            title_call(&two, TARGET);
+            title_call(&one, READ_AFTER_COPY);
+            two.close();
+            one.close();
+            log_one.assert_no_failures();
+            log_two.assert_no_failures();
+            assert_eq!(
+                *log_one.ops.lock().unwrap(),
+                vec![op(READ_AFTER_COMPUTE.union(&READ_AFTER_COPY).unwrap()), MockListPixOp::Close]
+            );
+            assert_eq!(*log_two.ops.lock().unwrap(), vec![op(TARGET), MockListPixOp::Close]);
+        }
+
+        #[test]
+        fn a_fold_never_orders_less_than_its_parts() {
+            let parts = [
+                READ_AFTER_COMPUTE,
+                READ_AFTER_COPY,
+                TARGET,
+                UNORDERED,
+                EXPOSURE_WAIT,
+                FULL,
+                COPY_TO_COPY,
+                Wait::CopyBefore.global(),
+                Wait::CopyAfter.global(),
+                Wait::ClampAfter.global(),
+                Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], access: [ACCESS_NO_ACCESS, ACCESS_INDIRECT_ARGUMENT] },
+            ];
+            for a in &parts {
+                for b in &parts {
+                    if let Some(u) = a.union(b) {
+                        assert!(covers(&u, a) && covers(&u, b), "{a:?} + {b:?} = {u:?}");
+                        assert!(u.global_takes(), "{u:?}");
+                        // (ALL alone; NONE never with an access)
+                        for s in u.sync {
+                            assert!(s == SYNC_ALL || s & SYNC_ALL == 0);
+                        }
+                    }
+                }
+            }
         }
     }
 
