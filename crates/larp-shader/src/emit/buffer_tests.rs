@@ -534,14 +534,29 @@ mod gpu {
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
+                        // A raw view (`R32_TYPELESS`): 4 dwords, the memory after
+                        // them not zero (dword i is `RAW_PAST | i`), so a read past the
+                        // view's end that the bounds check misses shows.
+                        let raw = t.format == DXGI_FORMAT_R32_TYPELESS;
+                        if raw {
+                            for i in 2..64 {
+                                q.cast::<u32>().add(i).write(RAW_PAST | i as u32);
+                            }
+                        }
                         std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
                         b.Unmap(0, None);
+                        let flags = if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE };
                         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: 4,
+                                    Flags: flags,
+                                    ..Default::default()
+                                },
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
@@ -797,6 +812,79 @@ mod gpu {
                             ));
                         }
                     });
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The dwords after the first two of a raw [`Typed`] view's memory (`| i`, dword i).
+    const RAW_PAST: u32 = 0xA5A0_0000;
+
+    /// `s_buffer_load_dwordxN` of a raw buffer the program picks from the view heap, as
+    /// the meshlet culling reads its records (up to 4 dwords a load where the guard lets
+    /// it, `Lower::raw_dwords`), reads what `s_buffer_load_dword` of each dword (one load
+    /// a dword, as before) reads, on hardware and WARP: through a raw view of 4 dwords
+    /// whose memory goes on past its end, at offsets inside, across and past the end
+    /// (a vector partly out of bounds: the dwords inside read their bytes, the rest 0),
+    /// near and across 2^32 and off a dword's start.
+    #[test]
+    fn scalar_dwords_of_a_picked_raw_buffer_match_one_load_a_dword() {
+        // s7 = 0, the heap address's high half; s[12:15] the descriptor at byte s3 of the
+        // view heap; then the load at byte s0 into s[16:], and dword k into v0.
+        let program = |load: [u32; 2], k: u8| {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(load);
+            body.push(vop1(0x001, 0, sgpr(16 + k)));
+            build_cs(&body, true)
+        };
+        // s_buffer_load_dword(xN) s[16:], s[12:15], s0 offset:`offset`.
+        let smem = |op: u32, offset: u32| [0x3D << 26 | op << 18 | 16 << 6 | 12 >> 1, offset];
+        let words = [0x1111_2222u32, 0x3333_4444];
+        let typed = Typed { slot: 2, format: DXGI_FORMAT_R32_TYPELESS, stride: 4, read: Some(words) };
+        let offsets = [
+            0u32, 4, 8, 12, 16, 20, 64, 0xFFFF_FFC0, 0xFFFF_FFF0, 0xFFFF_FFF4, 0xFFFF_FFF8,
+            0xFFFF_FFFC, 1, 2, 3, 6, 0xFFFF_FFFE,
+        ];
+        let cases: Vec<[u32; 4]> = offsets.iter().map(|&o| [o, 0, 0, 32 * typed.slot]).collect();
+        // What dword k at byte `o` is: per 32-bit element, 0 past the view's 16 bytes.
+        let want = |o: u32, k: u32| match o.wrapping_add(4 * k) {
+            0 => words[0],
+            4 => words[1],
+            at @ (8 | 12) => RAW_PAST | (at / 4),
+            _ => 0,
+        };
+        let run = |shader: &HostShader| {
+            let mut got: Vec<(String, u32, u32)> = Vec::new();
+            run_cases_with(shader, &cases, Some(typed), |backend, case, x| {
+                got.push((backend.to_owned(), case[0], x));
+            });
+            got
+        };
+        let mut wrong = Vec::new();
+        let mut single = std::collections::HashMap::new();
+        for (count, op, ks) in [
+            (2u32, 0x09u32, vec![0u8, 1]),
+            (4, 0x0A, vec![0, 1, 2, 3]),
+            (8, 0x0B, vec![0, 3, 4, 7]),
+            (16, 0x0C, vec![0, 3, 4, 12, 15]),
+        ] {
+            for k in ks {
+                let vector = run(&program(smem(op, 0), k));
+                let one = single
+                    .entry(k)
+                    .or_insert_with(|| run(&program(smem(0x08, 4 * u32::from(k)), 0)))
+                    .clone();
+                for ((backend, o, got), (_, _, each)) in vector.into_iter().zip(one) {
+                    let aligned = o % 4 == 0;
+                    if got != each || (aligned && got != want(o, u32::from(k))) {
+                        wrong.push(format!(
+                            "{backend}: x{count} dword {k} at {o:#x}: {got:#010x}, one load a dword \
+                             {each:#010x}, want {:#010x}",
+                            want(o, u32::from(k))
+                        ));
+                    }
                 }
             }
         }
