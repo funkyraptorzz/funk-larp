@@ -6161,7 +6161,18 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
+        self.f16_narrow_exact(f, false)
+    }
+
+    /// [`Self::f16_narrow`]; `exact`: `f` is already a half (or an infinity or a NaN), as
+    /// the results of max, min, med3, max3, min3, trunc, floor, ceil and rndne of halves are
+    /// with no output modifier (a clamp keeps them one), so `LARP_F16_NATIVE`'s short form
+    /// skips its rounding ([`super::f16native`]: the same bits for every such `f`).
+    fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
+        if super::f16native::f16_native_live() {
+            return self.f16_short(f, rtz, exact);
+        }
         self.f16_bits(f, rtz)
     }
 
@@ -6172,7 +6183,7 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if super::f16native::f16_native_live() {
-            return self.f16_short(f, rtz);
+            return self.f16_short(f, rtz, false);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -6245,13 +6256,17 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// `LARP_F16_NATIVE=1`: [`Self::f16_bits`]'s result by a shorter sequence of operations
-    /// D3D fixes exactly (integers, bit casts, `Round_ne`/`Round_z` to an integer, `fptoui`
-    /// of an integer under 2^11): the normal halves as there; below the smallest normal half
-    /// `fptoui(round(|x| * 2^24))`, the product made exactly by adding 24 to the exponent
-    /// field; the NaN as there. Proof: [`super::f16native`]'s tests (every half, a sample
-    /// of f32, every f32 behind `--ignored`).
-    fn f16_short(&mut self, f: V, rtz: bool) -> V {
+    /// `LARP_F16_NATIVE` (on unless `0`): [`Self::f16_bits`]'s result by a shorter sequence
+    /// of operations D3D fixes exactly (integers, bit casts, `Round_ne`/`Round_z` to an
+    /// integer, `fptoui` of an integer under 2^11): the normal halves as there; below the
+    /// smallest normal half `fptoui(round(|x| * 2^24))`, the product made exactly by adding
+    /// 24 to the exponent field; the NaN as there. `exact`: `f` is already a half, an
+    /// infinity or a NaN, so neither part rounds (and none overflows; the rounding mode
+    /// changes nothing). Proof: [`super::f16native`]'s tests (every half in both forms, a
+    /// sample of f32, every f32 behind `--ignored`).
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        // (an exact half narrows the same toward zero and to nearest)
+        let rtz = rtz && !exact;
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6264,7 +6279,7 @@ impl<'a> Lower<'a> {
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
+        let normal = if rtz || exact {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
             let one = k(self, 1);
@@ -6293,8 +6308,12 @@ impl<'a> Lower<'a> {
         let scale = k(self, 0x0C00_0000);
         let scaled = self.s.m.bin(c, Bin::Add, a, scale);
         let scaled = self.as_float(scaled);
-        // (DXIL unary 29 Round_z, 26 Round_ne)
-        let scaled = self.unary(if rtz { 29 } else { 26 }, scaled);
+        // (DXIL unary 29 Round_z, 26 Round_ne; an exact half's scaled value is whole)
+        let scaled = if exact {
+            scaled
+        } else {
+            self.unary(if rtz { 29 } else { 26 }, scaled)
+        };
         let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
@@ -12899,8 +12918,10 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow`]); with no output modifier these
+            // give one of their half operands or a whole number made from one, a half.
+            let exact = v.omod == 0 && F16_EXACT_RESULTS.contains(&name);
+            let h = l.f16_narrow_exact(f, exact);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -13230,7 +13251,8 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                // (min and max give a half operand; packed operations have no omod)
+                self.f16_narrow_exact(f, matches!(op, "min_f16" | "max_f16"))
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -16775,6 +16797,22 @@ const RCP_CARRIERS: &[&str] = &[
     "v_subrev_f32",
     "v_min_f32",
     "v_max_f32",
+];
+
+/// 16-bit float operations whose f32 result, from half operands and with no output
+/// modifier, is itself a half, an infinity or a NaN: an operand, a zero, or a whole number
+/// next to a half (every half from 1024 up is whole, every whole number up to 2048 a half).
+/// Their narrowing needs no rounding ([`Lower::f16_narrow_exact`]); a clamp keeps them halves.
+const F16_EXACT_RESULTS: &[&str] = &[
+    "v_max_f16",
+    "v_min_f16",
+    "v_max3_f16",
+    "v_min3_f16",
+    "v_med3_f16",
+    "v_trunc_f16",
+    "v_floor_f16",
+    "v_ceil_f16",
+    "v_rndne_f16",
 ];
 
 /// What [`Lower::max_min`]'s zero tie-break reduces to with a constant operand.
