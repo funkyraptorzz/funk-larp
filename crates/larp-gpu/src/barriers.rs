@@ -456,6 +456,29 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// One global barrier that orders everything `self` and `other` order
+    /// (and the pairs across them: never less), where D3D12 takes it
+    /// ([`Global::global_takes`]); `None` where it does not. Syncs OR (one
+    /// with ALL is ALL); accesses OR, any access (COMMON) taking in every
+    /// other and NO_ACCESS none; any access before goes with any after
+    /// alone, so it widens the after to any as well.
+    fn union(&self, other: &Global) -> Option<Global> {
+        let sync = |i: usize| {
+            let s = self.sync[i] | other.sync[i];
+            if s & SYNC_ALL != 0 { SYNC_ALL } else { s }
+        };
+        let access = |i: usize| match (self.access[i], other.access[i]) {
+            (ACCESS_COMMON, _) | (_, ACCESS_COMMON) => ACCESS_COMMON,
+            (ACCESS_NO_ACCESS, a) | (a, ACCESS_NO_ACCESS) => a,
+            (a, b) => a | b,
+        };
+        let mut g = Global { sync: [sync(0), sync(1)], access: [access(0), access(1)] };
+        if g.access[0] == ACCESS_COMMON {
+            g.access[1] = ACCESS_COMMON;
+        }
+        g.global_takes().then_some(g)
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -746,9 +769,13 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Deduplicates identical global barriers within one `Barrier` call (all
-    /// entries in a single Enhanced `Barrier` call execute concurrently, so
-    /// exact duplicates and any entry paired with `FULL` are redundant).
+    /// Folds the global barriers of one `Barrier` call (all entries in a
+    /// single Enhanced `Barrier` call execute concurrently, so their order
+    /// says nothing): any entry with `FULL` is `FULL` alone; otherwise each
+    /// entry is ORed into the first one before it whose union D3D12 still
+    /// takes ([`Global::union`]), else kept as one more: one global barrier
+    /// where the accesses fit one layout, more only where they do not.
+    /// Every entry's ordering is kept or widened, never narrowed.
     /// Opt out with `LARP_DEDUP_BARRIERS=0`.
     fn dedup_globals(&mut self) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -764,9 +791,15 @@ impl Read {
         let mut write = 0;
         for read in 0..self.kept.len() {
             let g = self.kept[read];
-            if !self.kept[..write].contains(&g) {
-                self.kept[write] = g;
-                write += 1;
+            if self.kept[..write].contains(&g) {
+                continue;
+            }
+            match (0..write).find_map(|w| self.kept[w].union(&g).map(|u| (w, u))) {
+                Some((w, u)) => self.kept[w] = u,
+                None => {
+                    self.kept[write] = g;
+                    write += 1;
+                }
             }
         }
         self.kept.truncate(write);
@@ -999,12 +1032,18 @@ impl Wait {
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
-/// barrier ([`Wait::global`]).
+/// barrier ([`Wait::global`]), the copies' folded where copies follow one
+/// another ([`copy_wait`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
+    let global = copy_wait(&list.list, wait);
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || match global {
+            Some(g) if g == wait.global() => format!("wait (ours, {}): global {}", wait.name(), g.text()),
+            Some(g) => format!("wait (ours, {}, behind a copy): global {}", wait.name(), g.text()),
+            None => format!("wait (ours, {}): held for what follows", wait.name()),
+        };
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -1015,7 +1054,45 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    if let Some(global) = global {
+        record(list.list.raw7(), &[global], &[]);
+    }
+}
+
+/// Between two copies on the card with nothing recorded between them: the
+/// copies after wait on the copies before (read after write, write after
+/// write and write after read of any range), and on nothing else. What came
+/// before the first copy was waited on by its [`Wait::CopyBefore`], whose
+/// sync after (copy) holds every copy behind it, the second too.
+pub(crate) const COPY_TO_COPY: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+};
+
+/// The global barrier to record now for `wait` on `list`, if any:
+/// - [`Wait::CopyAfter`] is held back on the list (none now): what is
+///   recorded next records it first ([`crate::host::Recorder`]),
+/// - [`Wait::CopyBefore`] behind a held one (only copies' waits were
+///   recorded since the copy) is [`COPY_TO_COPY`] in place of the two,
+/// - any other records a held one first, then its own.
+fn copy_wait(list: &crate::host::Recorder, wait: Wait) -> Option<Global> {
+    match wait {
+        Wait::CopyAfter => {
+            list.hold_copy_after();
+            None
+        }
+        Wait::CopyBefore if list.take_copy_after() => Some(COPY_TO_COPY),
+        _ => {
+            list.flush();
+            Some(wait.global())
+        }
+    }
+}
+
+/// Records a [`Wait::CopyAfter`] held back on `list7`
+/// ([`crate::host::Recorder::flush`]).
+pub(crate) fn record_copy_after(list7: &ID3D12GraphicsCommandList7) {
+    record(list7, &[Wait::CopyAfter.global()], &[]);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -1077,7 +1154,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
-    record(&list.list7, &[EXPOSURE_WAIT], &[]);
+    record(list.list.list7(), &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1153,7 +1230,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(list.list.list7(), &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1194,7 +1271,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(list.list.list7(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1752,12 +1829,118 @@ mod tests {
         let mut r = Read::default();
         r.kept = vec![a, b, a, b, a];
         r.dedup_globals();
-        assert_eq!(r.kept, vec![a, b]);
+        // (a and b fold into one: their accesses fit the common layout)
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            }]
+        );
 
         r.kept.push(FULL);
         r.kept.push(a);
         r.dedup_globals();
         assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn dedup_globals_folds_into_the_exact_union_of_syncs_and_accesses() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let c = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let mut r = Read::default();
+        r.kept = vec![a, b, c];
+        r.dedup_globals();
+        let folded = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [
+                ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT,
+            ],
+        };
+        assert_eq!(r.kept, vec![folded]);
+        assert!(folded.global_takes());
+        // (every entry's ordering is in the fold: its bits, and indirect order kept)
+        for g in [a, b, c] {
+            assert_eq!(folded.sync[0] & g.sync[0], g.sync[0]);
+            assert_eq!(folded.sync[1] & g.sync[1], g.sync[1]);
+            assert_eq!(folded.access[0] & g.access[0], g.access[0]);
+            assert_eq!(folded.access[1] & g.access[1], g.access[1]);
+        }
+        assert!(folded.orders_indirect());
+
+        // A sync with ALL folds to ALL alone.
+        let all = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST] };
+        r.kept = vec![all, a];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_ALL, SYNC_COPY | SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST | ACCESS_UNORDERED_ACCESS],
+            }]
+        );
+    }
+
+    #[test]
+    fn dedup_globals_keeps_any_access_as_any() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        // Any access after only: the fold's after stays any.
+        let any_after = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+        let mut r = Read::default();
+        r.kept = vec![a, any_after];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COMMON],
+            }]
+        );
+        assert!(r.kept[0].global_takes());
+
+        // Any access before: any after as well (D3D12 takes no other), and
+        // it takes in accesses no one layout allows together.
+        let any = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let target = Global { sync: [SYNC_ALL_SHADING; 2], access: [0x8; 2] };
+        r.kept = vec![any, a, target];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![Global {
+                sync: [SYNC_COPY | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING, SYNC_COPY | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            }]
+        );
+    }
+
+    #[test]
+    fn dedup_globals_splits_where_one_layout_does_not_allow_the_union() {
+        // Render target (0x8) and unordered access: no one layout allows both.
+        let target = Global { sync: [SYNC_ALL_SHADING; 2], access: [0x8; 2] };
+        let unordered = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let read = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        assert!(target.global_takes() && unordered.global_takes() && read.global_takes());
+        assert_eq!(target.union(&unordered), None);
+
+        let mut r = Read::default();
+        r.kept = vec![target, unordered, read, target];
+        r.dedup_globals();
+        assert_eq!(
+            r.kept,
+            vec![
+                target,
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE],
+                },
+            ]
+        );
+        assert!(r.kept.iter().all(Global::global_takes));
     }
 
     #[test]
@@ -1793,5 +1976,115 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    mod copy_waits {
+        use super::super::*;
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+        fn op(g: Global) -> MockListPixOp {
+            MockListPixOp::Global(g.sync, g.access)
+        }
+
+        /// `n` copies on the card one after another, each between its own
+        /// waits as `crate::list` records them.
+        fn copies(list: &HostList, n: usize) {
+            for _ in 0..n {
+                wait(list, Wait::CopyBefore);
+                wait(list, Wait::CopyAfter);
+            }
+        }
+
+        #[test]
+        fn one_copy_waits_before_and_after() {
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn copies_in_a_row_wait_only_on_each_other_between() {
+            for n in 2..=4 {
+                let (list, log) = mock_host_list();
+                copies(&list, n);
+                list.close();
+                log.assert_no_failures();
+                let mut want = vec![op(Wait::CopyBefore.global())];
+                want.extend(std::iter::repeat_n(op(COPY_TO_COPY), n - 1));
+                want.extend([op(Wait::CopyAfter.global()), MockListPixOp::Close]);
+                assert_eq!(*log.ops.lock().unwrap(), want, "{n} copies");
+            }
+        }
+
+        #[test]
+        fn copy_to_copy_waits_on_copies_alone() {
+            assert_eq!(COPY_TO_COPY.sync, [SYNC_COPY, SYNC_COPY]);
+            assert_eq!(COPY_TO_COPY.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST; 2]);
+            // (what the full waits it stands for order between two copies)
+            assert_eq!(Wait::CopyAfter.global().sync[0], SYNC_COPY);
+            assert_eq!(Wait::CopyBefore.global().sync[1], SYNC_COPY);
+            assert_eq!(Wait::CopyAfter.global().access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
+        }
+
+        #[test]
+        fn anything_but_a_copy_records_the_wait_after_the_copy_first() {
+            // Any command recorded through the list.
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            list.pix_set_marker("draw");
+            copies(&list, 1);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::SetMarker("draw".to_owned()),
+                    // (not folded: the marker came between)
+                    op(Wait::CopyBefore.global()),
+                ]
+            );
+
+            // A wait of the layer's own other than a copy's.
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            wait(&list, Wait::ClampAfter);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), op(Wait::ClampAfter.global())]
+            );
+
+            // A global barrier through the list as `ID3D12GraphicsCommandList7` (the
+            // title's barriers, the exposure wait, full waits).
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            record(list.list.list7(), &[FULL], &[]);
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), op(FULL)]
+            );
+        }
+
+        #[test]
+        fn a_reopened_list_records_no_wait_held_from_before() {
+            let (list, log) = mock_host_list();
+            copies(&list, 1);
+            // (as at a reset of a list not closed: the recording is thrown away)
+            assert!(list.list.take_copy_after());
+            assert!(!list.list.take_copy_after());
+            list.pix_set_marker("next");
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), MockListPixOp::SetMarker("next".to_owned())]
+            );
+        }
     }
 }

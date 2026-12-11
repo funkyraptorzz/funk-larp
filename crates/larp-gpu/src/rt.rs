@@ -3619,8 +3619,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        // Bottom levels before top levels, with one UAV barrier between them where the call
+        // has both: a top-level build reads the bottom levels its instances name, which may be
+        // built in this same call ([`build_order`]).
+        let levels: Vec<bool> = descs.iter().map(|(_, k, _)| jobs[*k].top).collect();
+        let (order, between) = build_order(&levels);
+        for (n, &i) in order.iter().enumerate() {
+            if between == Some(n) {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
+            let (desc, _, slot) = &mut descs[i];
+            desc.ScratchAccelerationStructureData = match scratch_at[i] {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
@@ -3644,6 +3653,53 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The order to record a call's builds in, given whether each is a top level (indices into
+/// `top`), and the position in that order before which one UAV barrier goes. Bottom levels
+/// come first, then top levels, each in the call's own order; the barrier separates them only
+/// where the call has both, so a top-level build reads the finished bottom levels built in the
+/// same call (D3D12 orders nothing between builds without one). A call of one level only gets
+/// no barrier here: the global ones around the builds stay as they are.
+fn build_order(top: &[bool]) -> (Vec<usize>, Option<usize>) {
+    let mut order: Vec<usize> = (0..top.len()).filter(|&i| !top[i]).collect();
+    let bottoms = order.len();
+    order.extend((0..top.len()).filter(|&i| top[i]));
+    let between = (bottoms > 0 && bottoms < top.len()).then_some(bottoms);
+    (order, between)
+}
+
+#[cfg(test)]
+mod build_order_tests {
+    use super::build_order;
+
+    #[test]
+    fn mixed_call_builds_bottom_levels_first_with_one_barrier_before_the_first_top_level() {
+        // top, bottom, top, bottom, bottom
+        let (order, between) = build_order(&[true, false, true, false, false]);
+        assert_eq!(order, vec![1, 3, 4, 0, 2]);
+        assert_eq!(between, Some(3));
+        // (every build recorded exactly once)
+        let mut seen = order.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn already_ordered_mixed_call_keeps_its_order() {
+        let (order, between) = build_order(&[false, false, true]);
+        assert_eq!(order, vec![0, 1, 2]);
+        assert_eq!(between, Some(2));
+    }
+
+    #[test]
+    fn single_level_calls_get_no_extra_barrier() {
+        assert_eq!(build_order(&[false, false, false]), (vec![0, 1, 2], None));
+        assert_eq!(build_order(&[true, true]), (vec![0, 1], None));
+        assert_eq!(build_order(&[true]), (vec![0], None));
+        assert_eq!(build_order(&[false]), (vec![0], None));
+        assert_eq!(build_order(&[]), (vec![], None));
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
