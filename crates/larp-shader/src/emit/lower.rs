@@ -6347,25 +6347,16 @@ impl<'a> Lower<'a> {
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
+    ///
+    /// A clamp (one variable, two distinct non-NaN constants) is `min(max(v, low), high)`
+    /// whatever `LARP_NV_FAST_FLOAT` says: the general form's value for every `v`
+    /// ([`med3_clamp`]).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        if super::switches::fast_float() & super::switches::fast_float::MED3 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
-            let ordered = match k {
-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-                _ => None,
-            };
-            if let Some((v, p, q, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
-                && x != y
-            {
-                let (low, high) = if x < y { (p, q) } else { (q, p) };
-                let t = self.binary(35, v, low);
-                return self.binary(36, t, high);
-            }
+        let ops = [a, b, third];
+        if let Some([v, low, high]) = med3_clamp(ops.map(|x| self.s.m.float_k(x))) {
+            let t = self.binary(35, ops[v], ops[low]);
+            return self.binary(36, t, ops[high]);
         }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -16775,6 +16766,26 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// Which of `med3`'s operands (their constant values, `None` for a variable) make it a
+/// clamp: `[variable, low, high]` when exactly one is variable and the other two are
+/// constants, neither NaN, `low < high`. Then for every `v`, NaN and both zeros included,
+/// `min(max(v, low), high)` is the general form's result: the median, or for a NaN `v` the
+/// least number among them (`low`); the result is never NaN. +0 and -0 (equal) are not a
+/// clamp: which one is lower is the zero tie the general form leaves to the host.
+fn med3_clamp(k: [Option<f32>; 3]) -> Option<[usize; 3]> {
+    let (v, p, q) = match k {
+        [None, Some(_), Some(_)] => (0, 1, 2),
+        [Some(_), None, Some(_)] => (1, 0, 2),
+        [Some(_), Some(_), None] => (2, 0, 1),
+        _ => return None,
+    };
+    let (x, y) = (k[p]?, k[q]?);
+    if x.is_nan() || y.is_nan() || x == y {
+        return None;
+    }
+    Some(if x < y { [v, p, q] } else { [v, q, p] })
+}
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -16792,6 +16803,178 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
     let t = ma as i32;
     rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+/// Host models of the float shortcuts in [`Lower`] next to the general forms they replace,
+/// operation for operation as emitted.
+#[cfg(test)]
+mod float_shortcut_tests {
+    /// How a host's FMax/FMin (DXIL `binary` 35/36, IEEE maxNum/minNum: a NaN operand is
+    /// skipped) picks between +0 and -0, which DXIL leaves open.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Tie {
+        First,
+        Second,
+        /// -0 below +0 (IEEE 754-2019 maximumNumber, RDNA2).
+        Ordered,
+    }
+
+    pub(super) const TIES: [Tie; 3] = [Tie::First, Tie::Second, Tie::Ordered];
+
+    pub(super) fn fmax(t: Tie, a: f32, b: f32) -> f32 {
+        pick(t, true, a, b)
+    }
+
+    pub(super) fn fmin(t: Tie, a: f32, b: f32) -> f32 {
+        pick(t, false, a, b)
+    }
+
+    fn pick(t: Tie, max: bool, a: f32, b: f32) -> f32 {
+        if a.is_nan() {
+            return b;
+        }
+        if b.is_nan() {
+            return a;
+        }
+        if a == b && a == 0.0 && a.to_bits() != b.to_bits() {
+            return match t {
+                Tie::First => a,
+                Tie::Second => b,
+                Tie::Ordered => {
+                    // max: +0 unless both -0; min: -0 unless both +0.
+                    let neg = a.is_sign_negative();
+                    if neg == max { b } else { a }
+                }
+            };
+        }
+        if (a > b) == max { a } else { b }
+    }
+
+    /// `Lower::med3`'s general form.
+    fn med3_general(t: Tie, a: f32, b: f32, c: f32) -> f32 {
+        let lo = fmin(t, a, b);
+        let hi = fmax(t, a, b);
+        let u = fmin(t, hi, c);
+        let median = fmax(t, lo, u);
+        let least = fmin(t, lo, c);
+        if a.is_nan() || b.is_nan() || c.is_nan() { least } else { median }
+    }
+
+    /// `Lower::med3` as emitted: the clamp when [`super::med3_clamp`] finds one.
+    fn med3_emitted(t: Tie, ops: [f32; 3], constant: [bool; 3]) -> f32 {
+        let k = [0, 1, 2].map(|i| constant[i].then_some(ops[i]));
+        match super::med3_clamp(k) {
+            Some([v, low, high]) => fmin(t, fmax(t, ops[v], ops[low]), ops[high]),
+            None => med3_general(t, ops[0], ops[1], ops[2]),
+        }
+    }
+
+    /// NaNs, both zeros, both infinities, denormals, the ends of the normal range and the
+    /// neighbours of the constants used.
+    pub(super) fn edges() -> Vec<f32> {
+        let mut v = vec![
+            0.0f32,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::from_bits(0x007F_FFFF),
+            f32::MAX,
+            f32::MIN,
+            0.5,
+            1.0,
+            -1.0,
+            2.0,
+            65504.0,
+        ];
+        for x in v.clone() {
+            if x.is_finite() {
+                v.extend([x.next_up(), x.next_down()]);
+            }
+        }
+        v
+    }
+
+    fn nans() -> [f32; 4] {
+        [
+            f32::NAN,
+            f32::from_bits(0xFFC0_0000),
+            f32::from_bits(0x7F80_0001),
+            f32::from_bits(0xFFBF_FFFF),
+        ]
+    }
+
+    #[test]
+    fn med3_clamp_finds_one_variable_and_two_ordered_constants() {
+        use super::med3_clamp;
+        assert_eq!(med3_clamp([None, Some(0.0), Some(1.0)]), Some([0, 1, 2]));
+        assert_eq!(med3_clamp([None, Some(1.0), Some(0.0)]), Some([0, 2, 1]));
+        assert_eq!(med3_clamp([Some(1.0), None, Some(-1.0)]), Some([1, 2, 0]));
+        assert_eq!(med3_clamp([Some(-1.0), Some(f32::INFINITY), None]), Some([2, 0, 1]));
+        // Equal constants (the zeros among them), NaN constants, and not one variable.
+        assert_eq!(med3_clamp([None, Some(0.0), Some(-0.0)]), None);
+        assert_eq!(med3_clamp([None, Some(1.0), Some(1.0)]), None);
+        assert_eq!(med3_clamp([None, Some(f32::NAN), Some(1.0)]), None);
+        assert_eq!(med3_clamp([None, None, Some(1.0)]), None);
+        assert_eq!(med3_clamp([Some(0.0), Some(1.0), Some(2.0)]), None);
+    }
+
+    /// The clamp gives the general form's bits for every edge value and NaN in the variable,
+    /// every ordered pair of edge constants, in every operand position. Where the variable is
+    /// a zero meeting the other zero as a constant, both forms are the host's zero tie: on a
+    /// host that orders -0 below +0 still the same bits, on one that does not the same value.
+    #[test]
+    fn med3_clamp_is_the_general_form() {
+        let edges = edges();
+        let mut vars = edges.clone();
+        vars.extend(nans());
+        let mut checked = 0u32;
+        for &x in &edges {
+            for &y in &edges {
+                if x == y {
+                    continue;
+                }
+                for &v in &vars {
+                    for pos in 0..3 {
+                        let mut ops = [x, y, x];
+                        let mut constant = [true; 3];
+                        let (p, q) = [(1, 2), (0, 2), (0, 1)][pos];
+                        (ops[pos], ops[p], ops[q]) = (v, x, y);
+                        constant[pos] = false;
+                        for t in TIES {
+                            let got = med3_emitted(t, ops, constant);
+                            let want = med3_general(t, ops[0], ops[1], ops[2]);
+                            assert!(!got.is_nan(), "{ops:?} {t:?}");
+                            let zero_tie = v == 0.0 && (x == 0.0 || y == 0.0);
+                            if zero_tie && !matches!(t, Tie::Ordered) {
+                                assert_eq!(got, want, "{ops:?} {t:?}");
+                            } else {
+                                assert_eq!(got.to_bits(), want.to_bits(), "{ops:?} {t:?}");
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
+
+    /// A NaN variable clamps to the low constant, in either order of the constants.
+    #[test]
+    fn med3_clamp_of_a_nan_is_the_low_constant() {
+        for nan in nans() {
+            for t in TIES {
+                let r = med3_emitted(t, [nan, 1.0, -2.0], [false, true, true]);
+                assert_eq!(r.to_bits(), (-2.0f32).to_bits());
+                let r = med3_emitted(t, [0.0, nan, f32::INFINITY], [true, false, true]);
+                assert_eq!(r.to_bits(), 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

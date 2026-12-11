@@ -31,7 +31,8 @@ fn env_bool(name: &str, default: bool) -> bool {
 pub mod fast_float {
     /// Elide +/-0 sign tie-break around IEEE `fmax`/`fmin`.
     pub const MAX_MIN: u32 = 1;
-    /// Collapse `med3` with two ordered non-NaN constants into 2 `fmin`/`fmax`.
+    /// No longer read: `med3` with two ordered non-NaN constants is always 2
+    /// `fmin`/`fmax` (exact). Kept so masks that name it still parse.
     pub const MED3: u32 = 4;
     /// Elide `fract >= 1.0 -> 0.99999994` clamping guard.
     pub const FRACT: u32 = 8;
