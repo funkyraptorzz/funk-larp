@@ -255,8 +255,14 @@ pub(crate) fn behind(
         from.extend(back);
     }
     let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
+        // The textures are live (the runs and the work hold them). One
+        // `Barrier` call ahead of every copy: the textures to the copy
+        // layout, and the readback objects' wait for what the runs wrote
+        // (`readbacks::ahead`; its after scope, every copy, holds the
+        // readback copies below the textures' way back too). It was a
+        // legacy UAV barrier of no resource right before those copies: a
+        // second call, and a second wait for the card to go idle.
+        crate::barriers::record_with_textures(list, readbacks::ahead(&buffer_copies), &to);
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);

@@ -1252,7 +1252,21 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    // Two buffers whose memory is their own: the copy's bytes are known,
+    // and copies right behind one another with their bytes apart need no
+    // wait between them (`crate::barriers::copy_before`). One buffer goes
+    // through one of the list's own, with waits of its own, as before.
+    let spans = (!std::sync::Arc::ptr_eq(&from, &to) && from.exclusive() && to.exclusive()).then(|| {
+        use windows::core::Interface;
+        crate::barriers::CopySpans {
+            read: crate::barriers::Span { buffer: from.buffer.as_raw() as usize, start: at, end: at + len },
+            write: crate::barriers::Span { buffer: to.buffer.as_raw() as usize, start: into, end: into + len },
+        }
+    });
+    match spans {
+        Some(spans) => crate::barriers::copy_before(list, spans),
+        None => crate::barriers::wait(list, crate::barriers::Wait::CopyBefore),
+    }
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1276,7 +1290,10 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    match spans {
+        Some(spans) => crate::barriers::copy_after(list, spans),
+        None => crate::barriers::wait(list, crate::barriers::Wait::CopyAfter),
+    }
     true
 }
 

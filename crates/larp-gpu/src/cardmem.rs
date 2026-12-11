@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+pub(crate) mod reserve;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -218,6 +219,10 @@ fn refresh_look(l: &mut Look) {
         system,
         used,
     });
+    if let Some(f) = l.figures {
+        // The reservation with the system (LARP_CARD_RESERVE, LarpCity Neo).
+        reserve::looked(host, f.system, f.target());
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));

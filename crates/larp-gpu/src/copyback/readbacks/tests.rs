@@ -541,3 +541,15 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
     );
     assert!(equal_count.load(Relaxed) > 0);
 }
+
+#[test]
+fn readback_copies_wait_for_all_earlier_work_in_the_call_ahead_of_every_copy() {
+    // No copies: nothing added to the call ahead of the copies behind.
+    assert!(ahead_of(false).is_empty());
+    // Copies: the wait for all earlier work, any access, before every copy
+    // behind it (what the legacy UAV barrier of no resource stood for), in
+    // place of a call of its own right before them.
+    assert_eq!(ahead_of(true), &[barriers::COPY_BEFORE]);
+    assert_eq!(barriers::COPY_BEFORE.sync, [barriers::SYNC_ALL, barriers::SYNC_COPY]);
+    assert_eq!(barriers::COPY_BEFORE.access, [barriers::ACCESS_COMMON, barriers::ACCESS_COMMON]);
+}

@@ -3703,6 +3703,11 @@ pub(crate) struct Recorder {
     /// A copy's `CopyAfter` wait, not yet recorded: [`HELD_NONE`], or
     /// which copies it is behind ([`HELD_COPY`], [`HELD_CONSTANTS`]).
     copy_after: std::sync::atomic::AtomicU8,
+    /// The bytes the buffer copies since the last recorded barrier read and
+    /// wrote, while `crate::barriers::HELD_COPY_SPANS` is held: a copy
+    /// disjoint from all of them needs no wait on them
+    /// (`crate::barriers::copy_before`). Read only while that is held.
+    spans: Mutex<Vec<crate::barriers::CopySpans>>,
 }
 
 /// Nothing held on a [`Recorder`].
@@ -3718,7 +3723,13 @@ pub(crate) const HELD_CONSTANTS: u8 = 2;
 
 impl Recorder {
     pub(crate) fn new(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Self {
-        Self { list, list7, copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE) }
+        Self { list, list7, copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE), spans: Mutex::new(Vec::new()) }
+    }
+
+    /// The spans of the copies behind a held `crate::barriers::HELD_COPY_SPANS`
+    /// (for `crate::barriers` only).
+    pub(crate) fn copy_spans(&self) -> std::sync::MutexGuard<'_, Vec<crate::barriers::CopySpans>> {
+        self.spans.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The list as `ID3D12GraphicsCommandList7`, a held copy wait recorded
@@ -18457,8 +18468,9 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it. The layer reserves its
+        // target with the system, `crate::cardmem::reserve`, and makes the
+        // swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -18561,7 +18573,8 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (the layer's target, `crate::cardmem::reserve`, unless
+    /// `LARP_CARD_RESERVE=0`).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -18579,6 +18592,26 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// The card's own memory group alone (`[budget, use, available for
+    /// reservation, reserved]`), one query: `crate::cardmem::reserve`.
+    pub(crate) fn video_memory_local(&self) -> Option<[u64; 4]> {
+        let adapter = self.adapter.as_ref()?;
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own) }.ok()?;
+        Some([own.Budget, own.CurrentUsage, own.AvailableForReservation, own.CurrentReservation])
+    }
+
+    /// Asks the system to reserve `bytes` of the card's own memory for this
+    /// process (`IDXGIAdapter3::SetVideoMemoryReservation`, node 0, local
+    /// group). `None`: no adapter. The caller clamps `bytes` to what the
+    /// system says may be reserved (`crate::cardmem::reserve`).
+    pub(crate) fn set_video_memory_reservation(&self, bytes: u64) -> Option<windows::core::Result<()>> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain call on a live adapter; DXGI adapters are free-threaded.
+        Some(unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) })
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

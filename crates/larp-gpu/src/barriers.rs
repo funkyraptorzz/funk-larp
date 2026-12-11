@@ -398,14 +398,31 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
-    if barriers.is_empty() {
+    record_with_textures(list, &[], barriers);
+}
+
+/// One `Barrier` call of the global barriers `globals` and the texture
+/// barriers `textures` into `list`, a list of the layer's own (nothing for
+/// none): where a list of ours has both to record with no command
+/// between, one call where two would wait for the card twice.
+pub(crate) fn record_with_textures(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    if globals.is_empty() && textures.is_empty() {
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, globals, textures),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
+
+/// Ahead of copies in a list of ours that read what earlier work wrote, in
+/// any way and any list before on the queue: all earlier work, every
+/// access, before every copy behind it ([`Wait::CopyBefore`]'s barrier).
+/// What the legacy UAV barrier of no resource ahead of such copies stood
+/// for (which orders only unordered access before unordered access, and
+/// so was a full wait only by the drivers' practice), as a global barrier
+/// that folds into one `Barrier` call with the texture barriers beside it.
+pub(crate) const COPY_BEFORE: Global = Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
@@ -1036,9 +1053,7 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore | Wait::ConstantsBefore => {
-                Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
-            }
+            Wait::CopyBefore | Wait::ConstantsBefore => COPY_BEFORE,
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter | Wait::ConstantsAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
@@ -1199,6 +1214,109 @@ const _: () = assert!(
         && HELD_BATCH != crate::host::HELD_CONSTANTS
         && HELD_BATCH != HELD_GLOBAL
 );
+/// The held state for a copy's [`Wait::CopyAfter`] behind buffer copies
+/// whose bytes are known ([`copy_after`]): `crate::host::HELD_COPY` in
+/// every way, with the copies' spans in the list's
+/// [`crate::host::Recorder::copy_spans`].
+pub(crate) const HELD_COPY_SPANS: u8 = 5;
+const _: () = assert!(
+    HELD_COPY_SPANS != crate::host::HELD_NONE
+        && HELD_COPY_SPANS != crate::host::HELD_COPY
+        && HELD_COPY_SPANS != crate::host::HELD_CONSTANTS
+        && HELD_COPY_SPANS != HELD_GLOBAL
+        && HELD_COPY_SPANS != HELD_BATCH
+);
+
+/// Bytes `[start, end)` of the buffer at `buffer` (its raw pointer) that a
+/// copy on the card reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) buffer: usize,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+impl Span {
+    fn overlaps(&self, other: &Span) -> bool {
+        self.buffer == other.buffer && self.start < other.end && other.start < self.end
+    }
+}
+
+/// What a copy of one buffer's bytes into another's reads and writes.
+/// Only for buffers no other live resource shares memory with
+/// (`crate::shadow::Shadow::exclusive`): two spans of such buffers share
+/// memory exactly where they [`Span::overlaps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopySpans {
+    pub(crate) read: Span,
+    pub(crate) write: Span,
+}
+
+/// The most copies in a row behind one barrier ([`copy_before`]); one more
+/// gets [`COPY_TO_COPY`] (bounds the check's cost, which is O(n) a copy).
+const MOST_SPANS: usize = 32;
+
+/// Whether copy `next` has a hazard with one of the copies `before` (with
+/// no barrier between them): it reads what one wrote (read after write),
+/// or writes what one wrote or read (write after write, after read). Two
+/// reads of the same bytes are no hazard.
+fn copies_conflict(before: &[CopySpans], next: &CopySpans) -> bool {
+    before
+        .iter()
+        .any(|b| b.write.overlaps(&next.read) || b.write.overlaps(&next.write) || b.read.overlaps(&next.write))
+}
+
+/// Before a buffer copy on the card of the bytes `next` (`crate::list`
+/// `copy_owned`): [`Wait::CopyBefore`] as [`wait`] records it, except
+/// right behind buffer copies of known spans with nothing else recorded
+/// since ([`HELD_COPY_SPANS`] held), where a copy that has no hazard with
+/// any of them ([`copies_conflict`]) gets no barrier at all.
+///
+/// Why that orders all the [`COPY_TO_COPY`] it stands for did: between
+/// the last recorded barrier and this copy the list has only those copies
+/// (anything else through the list records the held wait first,
+/// `crate::host::Recorder`, and `HELD_COPY_SPANS` is no longer held). That
+/// barrier's after scope is every copy behind it (sync COPY), this one
+/// too, so this copy is behind all it waited for, as each of those copies
+/// is. Against those copies the only hazards are on bytes both touch with
+/// one writing, which `next` has none of. The held [`Wait::CopyAfter`]
+/// behind this copy waits for every copy before it (sync COPY before), so
+/// all of them are ordered before what follows, as each was.
+pub(crate) fn copy_before(list: &HostList, next: CopySpans) {
+    if folding() && list.list.held() == HELD_COPY_SPANS {
+        let spans = list.list.copy_spans();
+        if spans.len() < MOST_SPANS && !copies_conflict(&spans, &next) {
+            drop(spans);
+            // (Taken: nothing to record ahead of the copy. The wait after
+            // it is held again by [`copy_after`].)
+            list.list.take_held();
+            list.noted_barrier();
+            #[cfg(feature = "diagnostics")]
+            {
+                list.note_op(|| {
+                    "wait (ours, before a copy on the card): none, its bytes are apart from the copies' before it"
+                        .to_owned()
+                });
+                stats::add(stats::COPY_WAITS_APART, 1);
+            }
+            return;
+        }
+    }
+    wait(list, Wait::CopyBefore);
+    // (A barrier was recorded, or folds into one ahead of the copy: the
+    // copies before it no longer need to be looked at.)
+    list.list.copy_spans().clear();
+}
+
+/// After a buffer copy on the card of the bytes `done`: [`Wait::CopyAfter`]
+/// held as [`wait`] holds it, with `done` kept for [`copy_before`].
+pub(crate) fn copy_after(list: &HostList, done: CopySpans) {
+    wait(list, Wait::CopyAfter);
+    if folding() {
+        list.list.copy_spans().push(done);
+        list.list.hold_copy_after(HELD_COPY_SPANS);
+    }
+}
 
 /// Global and texture barriers of title calls in a row, held back as one
 /// `Barrier` call ([`hold_batch`]).
@@ -2108,7 +2226,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const COPY_WAITS_APART: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2199,6 +2318,11 @@ pub(crate) mod stats {
             c[TWINS_IN],
             c[TWINS_OUT],
             c[TWINS_NOT],
+        );
+        tracing::debug!(
+            "  buffer copies on the card per frame given no wait on the copies right before them (their bytes apart, \
+             `copy_before`): {:.1}",
+            c[COPY_WAITS_APART],
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -2863,6 +2987,260 @@ mod tests {
             assert_eq!(
                 *log.ops.lock().unwrap(),
                 vec![op(Wait::CopyBefore.global()), MockListPixOp::SetMarker("next".to_owned())]
+            );
+        }
+
+        // Buffer copies of known bytes in a row ([`copy_before`], [`copy_after`]).
+
+        /// Bytes `[start, end)` of buffer `buffer`.
+        fn span(buffer: usize, start: u64, end: u64) -> Span {
+            Span { buffer, start, end }
+        }
+
+        /// A copy of `read` into `write`.
+        fn spans(read: Span, write: Span) -> CopySpans {
+            CopySpans { read, write }
+        }
+
+        /// A copy of `len` bytes from buffer 1 at `at` into buffer 2 at `at`.
+        fn apart(at: u64, len: u64) -> CopySpans {
+            spans(span(1, at, at + len), span(2, at, at + len))
+        }
+
+        /// `copy` on the card between its own waits, as `crate::list`
+        /// `copy_owned` records a copy of two buffers of their own.
+        fn span_copy(list: &HostList, copy: CopySpans) {
+            copy_before(list, copy);
+            copy_after(list, copy);
+        }
+
+        #[test]
+        fn copies_conflict_on_any_write_to_shared_bytes_only() {
+            let a = spans(span(1, 0, 100), span(2, 0, 100));
+            // Read after write: reads what `a` wrote.
+            assert!(copies_conflict(&[a], &spans(span(2, 50, 60), span(3, 0, 10))));
+            // Write after write.
+            assert!(copies_conflict(&[a], &spans(span(4, 0, 10), span(2, 99, 120))));
+            // Write after read: writes what `a` read.
+            assert!(copies_conflict(&[a], &spans(span(4, 0, 10), span(1, 0, 1))));
+            // Read after read is no hazard.
+            assert!(!copies_conflict(&[a], &spans(span(1, 0, 100), span(3, 0, 100))));
+            // Touching ends share no byte.
+            assert!(!copies_conflict(&[a], &spans(span(2, 100, 200), span(1, 100, 200))));
+            assert!(!copies_conflict(&[a], &spans(span(1, 100, 200), span(2, 100, 200))));
+            // The same offsets of other buffers share no byte.
+            assert!(!copies_conflict(&[a], &spans(span(5, 0, 100), span(6, 0, 100))));
+            // Any one of the copies before is enough.
+            let b = apart(1000, 100);
+            assert!(copies_conflict(&[b, a], &spans(span(2, 0, 1), span(7, 0, 1))));
+            assert!(!copies_conflict(&[], &a));
+        }
+
+        #[test]
+        fn copies_of_bytes_apart_in_a_row_share_one_wait_before_and_after() {
+            for n in 1..=5u64 {
+                let (list, log) = mock_host_list();
+                for k in 0..n {
+                    span_copy(&list, apart(k * 256, 256));
+                }
+                list.close();
+                log.assert_no_failures();
+                assert_eq!(
+                    *log.ops.lock().unwrap(),
+                    vec![op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close],
+                    "{n} copies"
+                );
+                assert_eq!(log.barrier_calls.load(std::sync::atomic::Ordering::Relaxed), 2, "{n} copies");
+            }
+        }
+
+        #[test]
+        fn a_copy_of_bytes_a_copy_before_wrote_or_read_waits_on_the_copies() {
+            // (read after write, write after write, write after read)
+            for second in [
+                spans(span(2, 10, 20), span(3, 0, 10)),
+                spans(span(3, 0, 10), span(2, 0, 10)),
+                spans(span(3, 0, 10), span(1, 90, 110)),
+            ] {
+                let (list, log) = mock_host_list();
+                span_copy(&list, apart(0, 100));
+                span_copy(&list, second);
+                list.close();
+                log.assert_no_failures();
+                assert_eq!(
+                    *log.ops.lock().unwrap(),
+                    vec![
+                        op(Wait::CopyBefore.global()),
+                        op(COPY_TO_COPY),
+                        op(Wait::CopyAfter.global()),
+                        MockListPixOp::Close
+                    ],
+                    "{second:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_copies_before_a_wait_between_copies_are_not_looked_at_again() {
+            // `a` writes 2[0, 100); `b` reads it (a wait); `c` writes 1[0, 100),
+            // which `a` read, and reads 2[0, 100) again: behind the wait `a` is
+            // ordered, and against `b` alone (reads of 2, writes of 3) there is
+            // no hazard.
+            let (list, log) = mock_host_list();
+            span_copy(&list, apart(0, 100));
+            span_copy(&list, spans(span(2, 0, 100), span(3, 0, 100)));
+            span_copy(&list, spans(span(2, 0, 100), span(1, 0, 100)));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(COPY_TO_COPY), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn anything_recorded_between_copies_of_bytes_apart_keeps_every_wait() {
+            // A command through the list records the wait after the copy, and
+            // the next copy waits for everything before it again.
+            let (list, log) = mock_host_list();
+            span_copy(&list, apart(0, 16));
+            list.pix_set_marker("draw");
+            span_copy(&list, apart(16, 16));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::SetMarker("draw".to_owned()),
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::Close
+                ]
+            );
+
+            // A wait of the layer's own other than a copy's.
+            let (list, log) = mock_host_list();
+            span_copy(&list, apart(0, 16));
+            wait(&list, Wait::ClampAfter);
+            span_copy(&list, apart(16, 16));
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    op(Wait::ClampAfter.global()),
+                    op(Wait::CopyBefore.global()),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_copy_of_unknown_bytes_beside_copies_of_known_ones_keeps_its_wait() {
+            // Unknown after known: the copies' wait between, as before.
+            let (list, log) = mock_host_list();
+            span_copy(&list, apart(0, 16));
+            copies(&list, 1);
+            // Known after unknown: the unknown copy's bytes may be anything.
+            span_copy(&list, apart(16, 16));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(COPY_TO_COPY),
+                    op(COPY_TO_COPY),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::Close
+                ]
+            );
+
+            // Behind copies of constants: as behind any other copy.
+            let (list, log) = mock_host_list();
+            wait(&list, Wait::ConstantsBefore);
+            wait(&list, Wait::ConstantsAfter);
+            span_copy(&list, apart(0, 16));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![op(Wait::CopyBefore.global()), op(COPY_TO_COPY), op(Wait::CopyAfter.global()), MockListPixOp::Close]
+            );
+        }
+
+        #[test]
+        fn at_most_so_many_copies_share_one_wait() {
+            let (list, log) = mock_host_list();
+            for k in 0..(MOST_SPANS as u64 * 2 + 1) {
+                span_copy(&list, apart(k * 16, 16));
+            }
+            list.close();
+            log.assert_no_failures();
+            let mut want = vec![op(Wait::CopyBefore.global())];
+            want.extend([op(COPY_TO_COPY), op(COPY_TO_COPY)]);
+            want.extend([op(Wait::CopyAfter.global()), MockListPixOp::Close]);
+            assert_eq!(*log.ops.lock().unwrap(), want);
+        }
+
+        #[test]
+        fn a_reopened_list_forgets_the_bytes_of_its_copies() {
+            let (list, log) = mock_host_list();
+            span_copy(&list, apart(0, 16));
+            // (as at a reset of a list not closed: the recording is thrown away)
+            assert!(list.list.take_copy_after());
+            span_copy(&list, apart(16, 16));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyBefore.global()),
+                    op(Wait::CopyAfter.global()),
+                    MockListPixOp::Close
+                ]
+            );
+        }
+
+        #[test]
+        fn a_title_barrier_behind_copies_of_known_bytes_folds_their_wait_as_before() {
+            // The held wait is a copy's wait like any other to the title's.
+            let (list, log) = mock_host_list();
+            span_copy(&list, apart(0, 16));
+            span_copy(&list, apart(16, 16));
+            sync_wait(&list);
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(Wait::CopyBefore.global()), op(FULL), MockListPixOp::Close]);
+        }
+
+        #[test]
+        fn the_wait_ahead_of_copies_of_what_earlier_work_wrote_is_one_call_with_textures() {
+            assert_eq!(Wait::CopyBefore.global(), COPY_BEFORE);
+            // All earlier work, any access, before every copy.
+            assert_eq!(COPY_BEFORE.sync, [SYNC_ALL, SYNC_COPY]);
+            assert_eq!(COPY_BEFORE.access, [ACCESS_COMMON, ACCESS_COMMON]);
+            let (list, log) = mock_host_list();
+            let texture = Texture {
+                sync: [SYNC_ALL, SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+                layout: [LAYOUT_COMMON, LAYOUT_COPY_SOURCE],
+                resource: 0x1000 as *mut std::ffi::c_void,
+                sub: WHOLE,
+                flags: 0,
+            };
+            record(list.list.list7(), &[COPY_BEFORE], &[texture]);
+            log.assert_no_failures();
+            assert_eq!(log.barrier_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert_eq!(
+                *log.ops.lock().unwrap(),
+                vec![
+                    op(COPY_BEFORE),
+                    MockListPixOp::Texture([SYNC_ALL, SYNC_COPY], [LAYOUT_COMMON, LAYOUT_COPY_SOURCE], 0x1000)
+                ]
             );
         }
 
