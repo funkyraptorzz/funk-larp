@@ -1842,13 +1842,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
             .name("larp-reaper".into())
             .spawn(move || {
                 background_thread();
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Normal priority (after MiniXS 429399a / LarpCeption@009337a): at
+                // BELOW_NORMAL the reaper starves under heavy subrender worker load,
+                // fills its bounded queue and delays VRAM/COM drops (and the senders
+                // then release inline on their own hot threads).
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -4348,7 +4345,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.plane_if_made().is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -13046,7 +13043,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);

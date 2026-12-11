@@ -59,6 +59,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_tight_alignment(heaps: *mut c_void) -> i32;
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -74,11 +75,33 @@ pub(crate) const BLOCK: u64 = 64 << 20;
 pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
 /// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
 const SMALL_CARD: u64 = 10 << 30;
+/// The heap size on a card under [`SMALL_CARD_4K`] driving more than
+/// [`PIXELS_4K`] (4K): the render targets leave such a card little room, and
+/// smaller heaps strand less free space in heaps with a texture or two left
+/// (an 8 GB card at 4K: 306 to 214 MB stranded, MiniXS v2.1.1 `429399a`).
+/// Textures larger than a heap get heaps of their own, as before.
+pub(crate) const SMALL_CARD_4K_BLOCK: u64 = 8 << 20;
+/// Cards under this at 4K have heaps of [`SMALL_CARD_4K_BLOCK`].
+const SMALL_CARD_4K: u64 = 9 << 30;
+/// Output pixels above which the output counts as 4K (2560 x 1440 is 3.7 MP).
+const PIXELS_4K: u64 = 4_000_000;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
-/// unknown, the default).
-pub(crate) fn block_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+/// unknown, the default) driving `pixels` output pixels (0: unknown).
+/// Cards of 10 GiB or more keep [`BLOCK`] at any resolution.
+pub(crate) fn block_for(dedicated: u64, pixels: u64) -> u64 {
+    match dedicated {
+        0 => BLOCK,
+        d if d < SMALL_CARD_4K && pixels > PIXELS_4K => SMALL_CARD_4K_BLOCK,
+        d if d < SMALL_CARD => SMALL_CARD_BLOCK,
+        _ => BLOCK,
+    }
+}
+
+/// The output's pixels as chosen at start (`larp_core::NATIVE_OUTPUT`); 0 when
+/// none was set.
+fn output_pixels() -> u64 {
+    larp_core::NATIVE_OUTPUT.get().map_or(0, |&(w, h)| u64::from(w) * u64::from(h))
 }
 
 /// The heap size chosen at the allocator's making ([`block_for`]).
@@ -109,7 +132,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
-                    let block = block_for(dedicated);
+                    let block = block_for(dedicated, output_pixels());
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
@@ -118,9 +141,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    // SAFETY: the allocator was just made and lives for the run.
+                    let tight_alignment = unsafe { larp_d3d12ma_tight_alignment(allocator.0) != 0 };
                     tracing::info!(
+                        tight_alignment,
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
+                         layer's pools, a heap made while the card's budget allows (best fit unless \
+                         LARP_TEXHEAP_FIT=0; tight alignment where the driver has it unless LARP_TIGHT_ALIGNMENT=0)",
                         block() >> 20
                     );
                     Some(allocator)
@@ -223,10 +250,25 @@ mod tests {
 
     #[test]
     fn small_cards_get_smaller_heaps() {
-        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
-        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
-        assert_eq!(block_for(12 << 30), BLOCK);
-        assert_eq!(block_for(0), BLOCK);
-        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+        const UHD: u64 = 3840 * 2160;
+        const QHD: u64 = 2560 * 1440;
+        const FHD: u64 = 1920 * 1080;
+        for pixels in [0, FHD, QHD] {
+            assert_eq!(block_for(6 << 30, pixels), SMALL_CARD_BLOCK);
+            assert_eq!(block_for(8 << 30, pixels), SMALL_CARD_BLOCK);
+        }
+        // Under 9 GiB at 4K: the tightest heaps.
+        assert_eq!(block_for(6 << 30, UHD), SMALL_CARD_4K_BLOCK);
+        assert_eq!(block_for(8 << 30, UHD), SMALL_CARD_4K_BLOCK);
+        // 9..10 GiB keeps 32 MiB at 4K; 10 GiB and more, and unknown cards, are untouched.
+        assert_eq!(block_for(9 << 30, UHD), SMALL_CARD_BLOCK);
+        for pixels in [0, FHD, UHD] {
+            assert_eq!(block_for(10 << 30, pixels), BLOCK);
+            assert_eq!(block_for(16 << 30, pixels), BLOCK);
+            assert_eq!(block_for(0, pixels), BLOCK);
+        }
+        for block in [SMALL_CARD_BLOCK, SMALL_CARD_4K_BLOCK] {
+            assert_eq!(block & 0xFFFF, 0);
+        }
     }
 }

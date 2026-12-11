@@ -556,7 +556,97 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    // (a shader not stored yet still holds its bytes: they are let go only once stored)
+    let bytes = shaders
+        .iter()
+        .map(|shader| {
+            shader.container_bytes().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("container bytes of {} not held nor stored", shader.hash))
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    append(path, whole, SHADERS_TAG, bytes.iter().map(|b| &b[..]))
+}
+
+/// Where each container lies in [`SHADERS_FILE`] (offset of its bytes and
+/// their length), by the first 8 bytes of its BLAKE3, and how far the file
+/// was indexed: the shader table lets go of a container once it is stored
+/// ([`Shader::mark_persisted`]) and reads it back from here. After MiniXS
+/// v2.1.2 (`179d80e`).
+static SHADER_AT: Mutex<ShaderIndex> = Mutex::new(None);
+
+/// Indexes the containers of the file at `path` from `start` (0: the file's
+/// beginning) into `at`; returns how far whole records go.
+fn index_shaders_from(path: &Path, start: u64, at: &mut HashMap<u64, (u64, u32)>) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    let mut whole = start;
+    if whole < SHADERS_TAG.len() as u64 {
+        let mut tag = [0; SHADERS_TAG.len()];
+        if file.read_exact(&mut tag).is_err() || &tag != SHADERS_TAG {
+            return Ok(0);
+        }
+        whole = SHADERS_TAG.len() as u64;
+    } else {
+        file.seek(SeekFrom::Start(whole))?;
+    }
+    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+    let mut length = [0; 4];
+    let mut body = Vec::new();
+    while reader.read_exact(&mut length).is_ok() {
+        let len = u32::from_le_bytes(length);
+        body.resize(len as usize, 0);
+        if reader.read_exact(&mut body).is_err() {
+            break;
+        }
+        at.insert(short_hash(blake3::hash(&body)), (whole + 4, len));
+        whole += 4 + u64::from(len);
+    }
+    Ok(whole)
+}
+
+fn read_container_at(path: &Path, offset: u64, len: u32) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The container whose BLAKE3 begins with `short`, read back from
+/// [`SHADERS_FILE`] in the cache folder (checked against its hash).
+pub(super) fn load_shader_bytes(short: u64) -> Option<Arc<[u8]>> {
+    let path = super::blobs::dir()?.join(SHADERS_FILE);
+    let mut index = SHADER_AT.lock().unwrap_or_else(|e| e.into_inner());
+    load_shader_bytes_in(&mut index, &path, short)
+}
+
+type ShaderIndex = Option<(u64, HashMap<u64, (u64, u32)>)>;
+
+fn load_shader_bytes_in(index: &mut ShaderIndex, path: &Path, short: u64) -> Option<Arc<[u8]>> {
+    let (end, at) = index.get_or_insert_with(|| (0, HashMap::new()));
+    for _ in 0..2 {
+        if let Some(&(offset, len)) = at.get(&short) {
+            if let Some(bytes) = read_container_at(path, offset, len)
+                && short_hash(blake3::hash(&bytes)) == short
+            {
+                return Some(Arc::from(bytes));
+            }
+            // The file is not the one indexed: read it again from its start.
+            at.clear();
+            *end = 0;
+        }
+        match index_shaders_from(path, *end, at) {
+            Ok(whole) => *end = whole,
+            Err(e) => {
+                tracing::warn!(error = %e, "shader containers: created-shaders.bin could not be read back");
+                return None;
+            }
+        }
+    }
+    at.get(&short)
+        .and_then(|&(offset, len)| read_container_at(path, offset, len))
+        .filter(|bytes| short_hash(blake3::hash(bytes)) == short)
+        .map(Arc::from)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -635,7 +725,12 @@ fn save_to_with_hot_limit(
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let (new_shaders, stored_shaders): (Vec<_>, Vec<_>) =
+        fresh_shaders.into_iter().partition(|s| !disk.shaders.contains(&s.hash));
+    // (stored already: the shader table may let go of their bytes)
+    for shader in &stored_shaders {
+        shader.mark_persisted();
+    }
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let mut new_drawn = fresh_drawn;
@@ -657,6 +752,9 @@ fn save_to_with_hot_limit(
             Ok(whole) => {
                 disk.shaders_whole = whole;
                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                for shader in &new_shaders {
+                    shader.mark_persisted();
+                }
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn, new_hot);
@@ -837,7 +935,32 @@ impl<'a> ListedShaders<'a> {
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(&short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        let shader = held.get_or_insert_with(|| {
+            let shader = super::shader_hashed(stage, bytes, *full);
+            // (read from the file: stored already)
+            shader.mark_persisted();
+            shader
+        });
+        Some(shader.clone())
+    }
+
+    /// Records where each container lies in `file` (the bytes the index was
+    /// made from, the whole of [`SHADERS_FILE`] up to `whole`), so a container
+    /// the shader table let go is read back without indexing the file again.
+    fn seed_read_back(&self, file: &[u8], whole: u64) {
+        let mut index = SHADER_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if index.as_ref().is_none_or(|(end, _)| *end <= whole) {
+            *index = Some((whole, self.read_back_offsets(file)));
+        }
+    }
+
+    /// Each container's (offset, length) in `file`, the bytes the index was made from.
+    fn read_back_offsets(&self, file: &[u8]) -> HashMap<u64, (u64, u32)> {
+        let base = file.as_ptr() as usize;
+        self.0
+            .iter()
+            .map(|(&short, &(_, container, _))| (short, ((container.as_ptr() as usize - base) as u64, container.len() as u32)))
+            .collect()
     }
 
     #[cfg(test)]
@@ -1185,6 +1308,7 @@ pub(crate) fn read_listed(
 ) -> io::Result<ListedRead> {
     let shaders_catalog = Catalog::open(&dir.join(SHADERS_FILE), shader_whole)?;
     let (mut stored, shaders_whole) = ListedShaders::new(shaders_catalog.bytes());
+    stored.seed_read_back(shaders_catalog.bytes(), shaders_whole);
     let shaders_fingerprint = catalog_fingerprint(&shaders_catalog);
     let list_catalog = Catalog::open(&dir.join(FILE), list_whole)?;
     let list_fingerprint = catalog_fingerprint(&list_catalog);
@@ -2140,6 +2264,34 @@ mod seed_tests {
         u64::from_str_radix(&blake3::hash(container).to_hex()[..16], 16).unwrap()
     }
 
+    #[test]
+    fn let_go_containers_are_read_back_by_hash_and_survive_a_replaced_file() {
+        let dir = temp_dir("read-back");
+        let path = dir.join(SHADERS_FILE);
+        let (a, b, c) = (&b"container A"[..], &b"container BB"[..], &b"container CCC"[..]);
+        std::fs::write(&path, file_of(SHADERS_TAG, &[a, b], None)).unwrap();
+        let mut index = None;
+        assert_eq!(load_shader_bytes_in(&mut index, &path, stored_short(b)).as_deref(), Some(b));
+        assert_eq!(load_shader_bytes_in(&mut index, &path, stored_short(a)).as_deref(), Some(a));
+        // Appended later: indexed from where the last read stopped.
+        std::fs::write(&path, file_of(SHADERS_TAG, &[a, b, c], None)).unwrap();
+        assert_eq!(load_shader_bytes_in(&mut index, &path, stored_short(c)).as_deref(), Some(c));
+        // Replaced with other offsets: the hash check catches it and the file is indexed again.
+        std::fs::write(&path, file_of(SHADERS_TAG, &[c, b, a], None)).unwrap();
+        assert_eq!(load_shader_bytes_in(&mut index, &path, stored_short(a)).as_deref(), Some(a));
+        // Not stored: none, never another container's bytes.
+        assert!(load_shader_bytes_in(&mut index, &path, stored_short(b"absent")).is_none());
+
+        // Seeded from a listed read: offsets into the file match the bytes.
+        let bytes = std::fs::read(&path).unwrap();
+        let (listed, whole) = ListedShaders::new(&bytes);
+        let mut seeded = Some((whole, listed.read_back_offsets(&bytes)));
+        for body in [a, b, c] {
+            assert_eq!(load_shader_bytes_in(&mut seeded, &path, stored_short(body)).as_deref(), Some(body));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A record body: its shaders by stage number and hash, then a stream
     /// with no subobjects (`stream`) or no stream.
     fn body(shaders: &[(u8, u64)], stream: bool) -> Vec<u8> {
@@ -2279,12 +2431,12 @@ mod seed_tests {
     fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
         let a = super::super::shader("pixel", b"stored shader container A");
         let b = super::super::shader("pixel", b"stored shader container B");
-        assert_eq!(a.container.len(), b.container.len());
+        assert_eq!(a.container_len(), b.container_len());
         assert_ne!(a.hash, b.hash);
         for mode in ["renamed", "in-place", "in-place-same-mtime"] {
             let dir = temp_dir(&format!("replaced-{mode}"));
             let path = dir.join(SHADERS_FILE);
-            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
+            let seeded = file_of(SHADERS_TAG, &[&a.container_vec()], None);
             std::fs::write(&path, &seeded).unwrap();
             let seed = Mutex::new(None);
             assert!(seed_like_listed(&dir, &seed).unwrap());
@@ -2293,7 +2445,7 @@ mod seed_tests {
             // Untouched, the seed is trusted.
             assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
 
-            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
+            let replaced = file_of(SHADERS_TAG, &[&b.container_vec()], None);
             assert_eq!(replaced.len(), seeded.len());
             match mode {
                 "renamed" => {
@@ -2328,7 +2480,7 @@ mod seed_tests {
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container_vec(), a.container_vec()], "mode={mode}: A written again");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
