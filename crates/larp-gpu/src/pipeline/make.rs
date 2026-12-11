@@ -2240,10 +2240,14 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    // A bulk build: the driver's compiler threads at normal priority
+    // (`LARP_THROTTLE_NV_COMPILER`).
+    super::drivercomp::sync(true);
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    super::drivercomp::sync(false);
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -2319,6 +2323,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    super::drivercomp::sync(false);
                     crate::cpus::WARM_OVER.store(true, Ordering::Relaxed);
                     // (before the collection, so the allocator returns the DXIL's pages)
                     super::shed_dxil();
@@ -2804,6 +2809,11 @@ fn workers() -> bool {
                         // start, and set back after it ([`after_made`]).
                         if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
                             BOOSTS.fetch_add(1, Ordering::Relaxed);
+                            super::drivercomp::waited();
+                        } else if !holding_input() && !AT_PHASES.load(Ordering::Relaxed) {
+                            // In the world: the driver's compiler threads below
+                            // normal (`LARP_THROTTLE_NV_COMPILER`, re-looked at every 5 s).
+                            super::drivercomp::sync(false);
                         }
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
@@ -3053,6 +3063,9 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
 fn boost_maker(p: &Pending) {
+    // `LARP_THROTTLE_NV_COMPILER`: the driver threads that may be doing
+    // this compile go back to normal priority too.
+    super::drivercomp::waited();
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
