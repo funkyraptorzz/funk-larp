@@ -743,8 +743,12 @@ static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Mode for post-menu low-priority background pre-warming (`LARP_BG_PREWARM`).
-/// Defaults to `Mesh` on native Windows (where NVIDIA cached blobs average ~36 KB)
-/// and `Off` under Wine (where vkd3d-proton blobs average ~165 KB).
+/// Defaults to `Off` on every platform: the startup hot set (`hot_keys`)
+/// already makes the pipelines gameplay draws, and the 2026-12-11 warm run
+/// measured the `Mesh` pass (28k candidates, 100% shader-cache hits) pinning
+/// NVIDIA's `D3D Background Thread` pool at 261-458% CPU right as gameplay
+/// began (ss-prologue 58.2 -> 55.6 FPS, sx-prologue 1% low 26.0 -> 21.6 FPS).
+/// `mesh` / `all` stay opt-in and are paced (`bg_pace_due`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BgPrewarmMode {
     Off,
@@ -752,8 +756,8 @@ enum BgPrewarmMode {
     All,
 }
 
-fn parse_bg_prewarm_mode(raw: Option<&str>, on_wine: bool) -> BgPrewarmMode {
-    let default = if on_wine { BgPrewarmMode::Off } else { BgPrewarmMode::Mesh };
+fn parse_bg_prewarm_mode(raw: Option<&str>) -> BgPrewarmMode {
+    let default = BgPrewarmMode::Off;
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return default;
     };
@@ -771,11 +775,20 @@ fn parse_bg_prewarm_mode(raw: Option<&str>, on_wine: bool) -> BgPrewarmMode {
 fn bg_prewarm_mode() -> BgPrewarmMode {
     static MODE: OnceLock<BgPrewarmMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        parse_bg_prewarm_mode(
-            std::env::var("LARP_BG_PREWARM").ok().as_deref(),
-            crate::host::on_wine(),
-        )
+        parse_bg_prewarm_mode(std::env::var("LARP_BG_PREWARM").ok().as_deref())
     })
+}
+
+/// Opted-in background pre-warm workers sleep `BG_PACE_SLEEP` after every
+/// `BG_PACE_EVERY` pipelines they actually make (`CreatePipelineState`), so
+/// the driver's compile threads get idle gaps instead of being pinned for
+/// the whole pass.
+const BG_PACE_EVERY: u64 = 4;
+const BG_PACE_SLEEP: Duration = Duration::from_millis(2);
+
+/// Whether a worker that has made `made` pipelines should pause now.
+fn bg_pace_due(made: u64) -> bool {
+    made != 0 && made.is_multiple_of(BG_PACE_EVERY)
 }
 
 fn parse_bg_prewarm_threads(raw: Option<&str>) -> usize {
@@ -916,6 +929,7 @@ fn start_bg_prewarm() {
                     SetThreadPriority(GetCurrentThread(), prio);
                 }
                 let started = Instant::now();
+                let mut made_here = 0u64;
                 loop {
                     if BG_STOPPED.load(Ordering::Relaxed) {
                         break;
@@ -954,8 +968,11 @@ fn start_bg_prewarm() {
                         break;
                     }
                     let p = &queue[idx];
-                    if claim_bg(p)
-                        && let Some(loaded) = p.make_bg()
+                    if !claim_bg(p) {
+                        continue;
+                    }
+                    let made = p.make_bg();
+                    if let Some(loaded) = made
                         && loaded.is_multiple_of(2500)
                     {
                         tracing::info!(
@@ -964,6 +981,12 @@ fn start_bg_prewarm() {
                             s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                             "pipelines: background pre-warm progress"
                         );
+                    }
+                    // Each claim made a pipeline (`CreatePipelineState`):
+                    // leave the driver's compile threads a gap every few.
+                    made_here += 1;
+                    if bg_pace_due(made_here) {
+                        std::thread::sleep(BG_PACE_SLEEP);
                     }
                 }
             });
@@ -4168,12 +4191,24 @@ mod leave_out_tests {
 
     #[test]
     fn parse_bg_prewarm_settings() {
-        assert_eq!(parse_bg_prewarm_mode(None, false), BgPrewarmMode::Mesh);
-        assert_eq!(parse_bg_prewarm_mode(None, true), BgPrewarmMode::Off);
-        assert_eq!(parse_bg_prewarm_mode(Some("off"), false), BgPrewarmMode::Off);
-        assert_eq!(parse_bg_prewarm_mode(Some("0"), false), BgPrewarmMode::Off);
-        assert_eq!(parse_bg_prewarm_mode(Some("mesh"), true), BgPrewarmMode::Mesh);
-        assert_eq!(parse_bg_prewarm_mode(Some("all"), false), BgPrewarmMode::All);
+        // Off by default on every platform, native Windows included.
+        assert_eq!(parse_bg_prewarm_mode(None), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("")), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("bogus")), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("off")), BgPrewarmMode::Off);
+        assert_eq!(parse_bg_prewarm_mode(Some("0")), BgPrewarmMode::Off);
+        // Explicit opt-ins still work.
+        assert_eq!(parse_bg_prewarm_mode(Some("mesh")), BgPrewarmMode::Mesh);
+        assert_eq!(parse_bg_prewarm_mode(Some(" MESH ")), BgPrewarmMode::Mesh);
+        assert_eq!(parse_bg_prewarm_mode(Some("1")), BgPrewarmMode::Mesh);
+        assert_eq!(parse_bg_prewarm_mode(Some("on")), BgPrewarmMode::Mesh);
+        assert_eq!(parse_bg_prewarm_mode(Some("all")), BgPrewarmMode::All);
+        assert_eq!(parse_bg_prewarm_mode(Some("full")), BgPrewarmMode::All);
+        // Opted-in workers pause after every few pipelines they make.
+        assert!(!bg_pace_due(0));
+        assert!(!bg_pace_due(BG_PACE_EVERY - 1));
+        assert!(bg_pace_due(BG_PACE_EVERY));
+        assert!(bg_pace_due(BG_PACE_EVERY * 3));
         assert_eq!(parse_bg_prewarm_threads(None), 2);
         assert_eq!(parse_bg_prewarm_threads(Some("0")), 0);
         assert_eq!(parse_bg_prewarm_threads(Some("4")), 4);
