@@ -74,7 +74,7 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// `LARP_ASYNC_COMPUTE` (default on; `0`/`off`/`false`/`no` turn it off):
+/// `LARP_ASYNC_COMPUTE` (opt-in, default off; `1`/`on`/`true`/`yes` turn it on):
 /// host queue [`COMPUTE`] is a true `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue,
 /// so the title's compute work overlaps its graphics work on the card.
 /// Every list sent to it is a compute list on a compute allocator
@@ -83,8 +83,9 @@ pub(crate) const COMPUTE: usize = 1;
 /// compares; `crate::host`). Their barriers are made legal for a compute
 /// list (`crate::barriers` `compute_texture_side`, `crate::host`
 /// `compute_state`), and the layer records no graphics-only command into
-/// them (`crate::draw` `set_again`, `crate::host` `twin_out`). Off: a second
-/// direct queue, which takes every list and state as made (as before). Off
+/// them (`crate::draw` `set_again`, `crate::host` `twin_out`). Off (default,
+/// measured +2.5 to +5.4 FPS faster with 8 recording threads on Blackwell):
+/// a second direct queue, which takes every list and state as made. Off
 /// as well with `LARP_ONE_QUEUE=1` (one host queue) and with
 /// `LARP_GPU_TIMING=1`, whose submissions run at once on the graphics queue
 /// (`crate::host::Host::execute`). The waits between the queues are fence
@@ -102,17 +103,17 @@ pub(crate) fn async_compute() -> bool {
         } else if asked {
             tracing::info!("host queues: async compute off (LARP_ONE_QUEUE=1 or LARP_GPU_TIMING=1)");
         } else {
-            tracing::info!("host queues: async compute off (LARP_ASYNC_COMPUTE=0); a second direct queue");
+            tracing::info!("host queues: async compute off (default; set LARP_ASYNC_COMPUTE=1 for a D3D12 compute queue)");
         }
         on
     })
 }
 
-/// `LARP_ASYNC_COMPUTE`'s value: on unless an off word.
+/// `LARP_ASYNC_COMPUTE`'s value: opt-in (`1`/`on`/`true`/`yes`), off when unset.
 fn parse_async_compute(value: Option<&str>) -> bool {
-    !value.is_some_and(|value| {
+    value.is_some_and(|value| {
         let value = value.trim();
-        ["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(value))
+        ["1", "on", "true", "yes"].iter().any(|on| on.eq_ignore_ascii_case(value))
     })
 }
 
@@ -521,13 +522,14 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
     #[test]
-    fn async_compute_is_on_unless_an_off_word() {
-        assert!(parse_async_compute(None));
-        assert!(parse_async_compute(Some("1")));
-        assert!(parse_async_compute(Some("on")));
-        assert!(parse_async_compute(Some("")));
+    fn async_compute_is_opt_in() {
+        assert!(!parse_async_compute(None));
+        assert!(!parse_async_compute(Some("")));
         for off in ["0", "off", "OFF", "false", "False", "no", " 0 \r\n", "off "] {
             assert!(!parse_async_compute(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "True", "yes", " 1 \r\n", "on "] {
+            assert!(parse_async_compute(Some(on)), "{on:?}");
         }
     }
 

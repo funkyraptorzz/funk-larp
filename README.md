@@ -63,7 +63,8 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
 ## Quick Start (Release ZIP)
 
 1. **Unzip** `funk-larp-v1.4.2-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
-   - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`.
+   - *Migrating existing saves:* copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\` (that is `C:\Users\<your username>\AppData\Roaming\funk-larp\data\7952987A\` — press `Win+R`, type `%APPDATA%\funk-larp\data` and press Enter to open it directly).
+   - *Streaming stutters on 10 GB+ GPUs:* `LARP_HEAP_AHEAD` (background placed-buffer heap creation) is **enabled automatically** on GPUs with `>= 10 GiB` dedicated VRAM (stays off on 8 GB cards to save VRAM; override with `LARP_HEAP_AHEAD=1` or `0`).
    - *Upgrading from `v1.0.0` / `v1.1.0` / `v1.2.x`:* **replace your entire `bin\` folder (including `bin\shader-replace\`) and update `options.ini`** so `pipeline_wait_ms = 0`, `pipeline_drop_ms = 0`, `rt_fast_build = off`, and `memory_waterfall = off`. Your saves & shader cache carry over automatically!
 2. **Download official runtime DLLs & apply NVIDIA crash fix:** double-click **`setup-runtime.cmd`** (downloads Microsoft-signed D3D12 Agility SDK, SHA-256-verified SDL3, AMD-signed FSR, and NVIDIA-signed DLSS directly from Microsoft / GitHub, and offers to raise NVIDIA's shader heap from 512 MiB to 2048/1024 MiB so you don't hit `exit -2005270523` / `0x887A0005` crashes after the loading screen).
    - *NVIDIA `0x887A0005` (`-2005270523`) crash fix:* if you skipped the prompt during setup or upgraded from an older version, double-click **`fix-nvidia-crash.cmd`** once (sets `bin\larp.exe nv-profile --mb 2048`, or `1024` on 8–10 GB cards). You can also check/change it live in **F10**.

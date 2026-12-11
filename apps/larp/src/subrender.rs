@@ -697,9 +697,10 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`, unless the host runs the
-/// title's compute queues on a compute queue (`LARP_ASYNC_COMPUTE`, on by
-/// default): more threads turn the title's async compute off (the switch
-/// [`recording_threads`] patches), so unasked the title keeps its own.
+/// title's compute queues on a compute queue (`LARP_ASYNC_COMPUTE`, opt-in,
+/// off by default): more threads turn the title's async compute off (the switch
+/// [`recording_threads`] patches), so unasked the title keeps its own when
+/// async compute is enabled.
 fn asked(most: usize) -> Option<usize> {
     let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     asked_with(text.as_deref(), most, larp_gpu::async_compute_enabled)
