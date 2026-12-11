@@ -888,6 +888,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: how many `cbufferLoadLegacy` calls the lowered IR has, before clean-up.
+    #[cfg(test)]
+    pub(super) cbuffer_loads: usize,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -4729,6 +4732,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let cbuffer_loads = self.s.m.cbuffer_loads();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4738,6 +4743,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            cbuffer_loads,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -6003,6 +6010,17 @@ impl<'a> Lower<'a> {
         if super::switches::fast_float() & super::switches::fast_float::MAX_MIN != 0 {
             return r;
         }
+        match max_min_constant(max, [a, b].map(|x| self.s.m.float_k(x))) {
+            Some(MaxMinConstant::Plain) => return r,
+            Some(MaxMinConstant::Sign(bit)) => {
+                let ir = self.as_int(r);
+                let k = self.s.m.i32(if bit { 0x8000_0000 } else { 0x7FFF_FFFF });
+                let op = if bit { Bin::Or } else { Bin::And };
+                let fixed = self.s.m.bin(c, op, ir, k);
+                return self.as_float(fixed);
+            }
+            None => {}
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -6150,7 +6168,18 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
+        self.f16_narrow_exact(f, false)
+    }
+
+    /// [`Self::f16_narrow`]; `exact`: `f` is already a half (or an infinity or a NaN), as
+    /// the results of max, min, med3, max3, min3, trunc, floor, ceil and rndne of halves are
+    /// with no output modifier (a clamp keeps them one), so `LARP_F16_NATIVE`'s short form
+    /// skips its rounding ([`super::f16native`]: the same bits for every such `f`).
+    fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
+        if super::f16native::f16_native_live() {
+            return self.f16_short(f, rtz, exact);
+        }
         self.f16_bits(f, rtz)
     }
 
@@ -6161,7 +6190,7 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if super::f16native::f16_native_live() {
-            return self.f16_short(f, rtz);
+            return self.f16_short(f, rtz, false);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -6234,13 +6263,17 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// `LARP_F16_NATIVE=1`: [`Self::f16_bits`]'s result by a shorter sequence of operations
-    /// D3D fixes exactly (integers, bit casts, `Round_ne`/`Round_z` to an integer, `fptoui`
-    /// of an integer under 2^11): the normal halves as there; below the smallest normal half
-    /// `fptoui(round(|x| * 2^24))`, the product made exactly by adding 24 to the exponent
-    /// field; the NaN as there. Proof: [`super::f16native`]'s tests (every half, a sample
-    /// of f32, every f32 behind `--ignored`).
-    fn f16_short(&mut self, f: V, rtz: bool) -> V {
+    /// `LARP_F16_NATIVE` (on unless `0`): [`Self::f16_bits`]'s result by a shorter sequence
+    /// of operations D3D fixes exactly (integers, bit casts, `Round_ne`/`Round_z` to an
+    /// integer, `fptoui` of an integer under 2^11): the normal halves as there; below the
+    /// smallest normal half `fptoui(round(|x| * 2^24))`, the product made exactly by adding
+    /// 24 to the exponent field; the NaN as there. `exact`: `f` is already a half, an
+    /// infinity or a NaN, so neither part rounds (and none overflows; the rounding mode
+    /// changes nothing). Proof: [`super::f16native`]'s tests (every half in both forms, a
+    /// sample of f32, every f32 behind `--ignored`).
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        // (an exact half narrows the same toward zero and to nearest)
+        let rtz = rtz && !exact;
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -6253,7 +6286,7 @@ impl<'a> Lower<'a> {
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
+        let normal = if rtz || exact {
             self.s.m.bin(c, Bin::LShr, rebased, k13)
         } else {
             let one = k(self, 1);
@@ -6282,8 +6315,12 @@ impl<'a> Lower<'a> {
         let scale = k(self, 0x0C00_0000);
         let scaled = self.s.m.bin(c, Bin::Add, a, scale);
         let scaled = self.as_float(scaled);
-        // (DXIL unary 29 Round_z, 26 Round_ne)
-        let scaled = self.unary(if rtz { 29 } else { 26 }, scaled);
+        // (DXIL unary 29 Round_z, 26 Round_ne; an exact half's scaled value is whole)
+        let scaled = if exact {
+            scaled
+        } else {
+            self.unary(if rtz { 29 } else { 26 }, scaled)
+        };
         let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
         let min_normal = k(self, 0x3880_0000);
         let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
@@ -6347,25 +6384,16 @@ impl<'a> Lower<'a> {
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
+    ///
+    /// A clamp (one variable, two distinct non-NaN constants) is `min(max(v, low), high)`
+    /// whatever `LARP_NV_FAST_FLOAT` says: the general form's value for every `v`
+    /// ([`med3_clamp`]).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        if super::switches::fast_float() & super::switches::fast_float::MED3 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
-            let ordered = match k {
-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-                _ => None,
-            };
-            if let Some((v, p, q, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
-                && x != y
-            {
-                let (low, high) = if x < y { (p, q) } else { (q, p) };
-                let t = self.binary(35, v, low);
-                return self.binary(36, t, high);
-            }
+        let ops = [a, b, third];
+        if let Some([v, low, high]) = med3_clamp(ops.map(|x| self.s.m.float_k(x))) {
+            let t = self.binary(35, ops[v], ops[low]);
+            return self.binary(36, t, ops[high]);
         }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -9596,14 +9624,8 @@ impl<'a> Lower<'a> {
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            let dwords = self.cbuffer_dwords(h, addr, count);
+            let both: Vec<_> = dwords.into_iter().zip(raw.iter().copied()).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -9676,35 +9698,33 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let Some(base) = constant else {
+            // At an offset the code computes: one load per row the dwords span.
+            for (k, x) in self.cbuffer_dwords(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        };
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
+            let byte = base + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
                 None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    let ri = self.s.m.i32(byte >> 4);
+                    let r = self.s.op(
+                        c,
+                        "cbufferLoadLegacy.i32",
+                        Attr::ReadOnly,
+                        self.s.t.cbuf_ret,
+                        59,
+                        &[h, ri],
+                    );
+                    rows.insert(byte >> 4, r);
+                    r
                 }
             };
+            let x = self.s.m.extract(c, row, (byte >> 2) & 3);
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -10042,6 +10062,63 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// The `count` dwords from a computed byte address `a` of a constant buffer: as
+    /// [`Self::cbuffer_dword`] at `a + 4k` each, from one load per row they span
+    /// ([`cbuffer_rows`], [`cbuffer_pick`]) instead of one per dword.
+    fn cbuffer_dwords(&mut self, h: V, a: V, count: u32) -> Vec<V> {
+        if count == 1 {
+            return vec![self.cbuffer_dword(h, a)];
+        }
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let rows: Vec<V> = cbuffer_rows(count)
+            .into_iter()
+            .map(|off| {
+                let at = if off == 0 {
+                    a
+                } else {
+                    let off = self.s.m.i32(off);
+                    self.s.m.bin(c, Bin::Add, a, off)
+                };
+                let ri = self.s.m.bin(c, Bin::LShr, at, four);
+                self.s.op(
+                    c,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, ri],
+                )
+            })
+            .collect();
+        // The first dword's place in its row, which every dword's place follows.
+        let (two, three) = (self.s.m.i32(2), self.s.m.i32(3));
+        let first = self.s.m.bin(c, Bin::LShr, a, two);
+        let first = self.s.m.bin(c, Bin::And, first, three);
+        let is: Vec<V> = (1..4)
+            .map(|i| {
+                let i = self.s.m.i32(i);
+                self.s.m.cmp(c, pred::EQ, first, i)
+            })
+            .collect();
+        let mut parts: HashMap<(usize, u32), V> = HashMap::new();
+        let mut part = |l: &mut Self, (slot, comp): (usize, u32)| {
+            *parts
+                .entry((slot, comp))
+                .or_insert_with(|| l.s.m.extract(c, rows[slot], comp))
+        };
+        (0..count)
+            .map(|k| {
+                let mut x = part(self, cbuffer_pick(count, k, 0));
+                for i in 1..4 {
+                    let e = part(self, cbuffer_pick(count, k, i));
+                    x = self.s.m.select(c, is[i as usize - 1], e, x);
+                }
+                x
+            })
+            .collect()
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -12897,8 +12974,10 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
+            // Rounded as MODE says ([`Self::f16_narrow`]); with no output modifier these
+            // give one of their half operands or a whole number made from one, a half.
+            let exact = v.omod == 0 && F16_EXACT_RESULTS.contains(&name);
+            let h = l.f16_narrow_exact(f, exact);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -13228,7 +13307,8 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                // (min and max give a half operand; packed operations have no omod)
+                self.f16_narrow_exact(f, matches!(op, "min_f16" | "max_f16"))
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -15247,13 +15327,19 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
+            let dwords: Vec<V> = match placed {
+                Some((_, at)) => (0..count)
+                    .map(|k| {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        self.constants_dword(h, at, a)
+                    })
+                    .collect(),
+                // Per lane, dword k lies at `byte + 4k` as for a scalar read: one load per
+                // row the dwords span.
+                None => self.cbuffer_dwords(h, byte, count),
+            };
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -16775,6 +16861,91 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// The rows [`Lower::cbuffer_dwords`] loads for `count` (2 or more) dwords from byte `a`,
+/// as byte offsets from `a` (the row is `(a + off) >> 4`, wrapping as `a + 4k` does): the
+/// rows of dwords 0, 4, 8, ... (`a + 16i`), then the row of the last dword
+/// (`a + 4(count - 1)`), which is the next row or, from a row's start, the one before.
+/// Every one is a row some dword reads (none past what one load per dword would read).
+fn cbuffer_rows(count: u32) -> Vec<u32> {
+    let fixed = (count - 1) / 4 + 1;
+    (0..fixed).map(|i| 16 * i).chain([4 * (count - 1)]).collect()
+}
+
+/// Where dword `k` lies when the first lies at place `first` (0 to 3) of its row: the
+/// [`cbuffer_rows`] slot and the place in that row. Dword `k` is place `first + k` counting
+/// on from the first row's start: in slot `(first + k) / 4` while that is one of the
+/// fixed rows, else in the last slot (the next row).
+fn cbuffer_pick(count: u32, k: u32, first: u32) -> (usize, u32) {
+    let fixed = (count - 1) / 4 + 1;
+    let j = first + k;
+    ((j / 4).min(fixed) as usize, j % 4)
+}
+
+/// 16-bit float operations whose f32 result, from half operands and with no output
+/// modifier, is itself a half, an infinity or a NaN: an operand, a zero, or a whole number
+/// next to a half (every half from 1024 up is whole, every whole number up to 2048 a half).
+/// Their narrowing needs no rounding ([`Lower::f16_narrow_exact`]); a clamp keeps them halves.
+const F16_EXACT_RESULTS: &[&str] = &[
+    "v_max_f16",
+    "v_min_f16",
+    "v_max3_f16",
+    "v_min3_f16",
+    "v_med3_f16",
+    "v_trunc_f16",
+    "v_floor_f16",
+    "v_ceil_f16",
+    "v_rndne_f16",
+];
+
+/// What [`Lower::max_min`]'s zero tie-break reduces to with a constant operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaxMinConstant {
+    /// A constant that is not a zero (NaN included): the two are never both zeros, so the
+    /// host's FMax/FMin is the result as it is.
+    Plain,
+    /// `max(x, +0)` (`false`: its result, never negative nor NaN, with the sign bit
+    /// cleared) or `min(x, -0)` (`true`: never positive nor NaN, the sign bit set). Exactly
+    /// the tie-break's zero where `x` is a zero, the result untouched elsewhere. (On the
+    /// bits rather than `+ 0.0`, which a driver assuming no signed zeros may fold away.)
+    Sign(bool),
+}
+
+/// [`MaxMinConstant`] for `max` (or min) of operands with constant values `k` (`None` for
+/// a variable); `None` where the general tie-break stays (no constant, `max(x, -0)`,
+/// `min(x, +0)`).
+fn max_min_constant(max: bool, k: [Option<f32>; 2]) -> Option<MaxMinConstant> {
+    if k.iter().flatten().any(|x| x.to_bits() & 0x7FFF_FFFF != 0) {
+        return Some(MaxMinConstant::Plain);
+    }
+    // Only zero constants from here: one of them with a variable.
+    match k {
+        [None, Some(z)] | [Some(z), None] if (z.to_bits() == 0) == max => {
+            Some(MaxMinConstant::Sign(!max))
+        }
+        _ => None,
+    }
+}
+
+/// Which of `med3`'s operands (their constant values, `None` for a variable) make it a
+/// clamp: `[variable, low, high]` when exactly one is variable and the other two are
+/// constants, neither NaN, `low < high`. Then for every `v`, NaN and both zeros included,
+/// `min(max(v, low), high)` is the general form's result: the median, or for a NaN `v` the
+/// least number among them (`low`); the result is never NaN. +0 and -0 (equal) are not a
+/// clamp: which one is lower is the zero tie the general form leaves to the host.
+fn med3_clamp(k: [Option<f32>; 3]) -> Option<[usize; 3]> {
+    let (v, p, q) = match k {
+        [None, Some(_), Some(_)] => (0, 1, 2),
+        [Some(_), None, Some(_)] => (1, 0, 2),
+        [Some(_), Some(_), None] => (2, 0, 1),
+        _ => return None,
+    };
+    let (x, y) = (k[p]?, k[q]?);
+    if x.is_nan() || y.is_nan() || x == y {
+        return None;
+    }
+    Some(if x < y { [v, p, q] } else { [v, q, p] })
+}
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -16792,6 +16963,348 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
     let t = ma as i32;
     rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+/// Host models of the float shortcuts in [`Lower`] next to the general forms they replace,
+/// operation for operation as emitted.
+#[cfg(test)]
+mod float_shortcut_tests {
+    /// How a host's FMax/FMin (DXIL `binary` 35/36, IEEE maxNum/minNum: a NaN operand is
+    /// skipped) picks between +0 and -0, which DXIL leaves open.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Tie {
+        First,
+        Second,
+        /// -0 below +0 (IEEE 754-2019 maximumNumber, RDNA2).
+        Ordered,
+    }
+
+    pub(super) const TIES: [Tie; 3] = [Tie::First, Tie::Second, Tie::Ordered];
+
+    pub(super) fn fmax(t: Tie, a: f32, b: f32) -> f32 {
+        pick(t, true, a, b)
+    }
+
+    pub(super) fn fmin(t: Tie, a: f32, b: f32) -> f32 {
+        pick(t, false, a, b)
+    }
+
+    fn pick(t: Tie, max: bool, a: f32, b: f32) -> f32 {
+        if a.is_nan() {
+            return b;
+        }
+        if b.is_nan() {
+            return a;
+        }
+        if a == b && a == 0.0 && a.to_bits() != b.to_bits() {
+            return match t {
+                Tie::First => a,
+                Tie::Second => b,
+                Tie::Ordered => {
+                    // max: +0 unless both -0; min: -0 unless both +0.
+                    let neg = a.is_sign_negative();
+                    if neg == max { b } else { a }
+                }
+            };
+        }
+        if (a > b) == max { a } else { b }
+    }
+
+    /// `Lower::med3`'s general form.
+    fn med3_general(t: Tie, a: f32, b: f32, c: f32) -> f32 {
+        let lo = fmin(t, a, b);
+        let hi = fmax(t, a, b);
+        let u = fmin(t, hi, c);
+        let median = fmax(t, lo, u);
+        let least = fmin(t, lo, c);
+        if a.is_nan() || b.is_nan() || c.is_nan() { least } else { median }
+    }
+
+    /// `Lower::med3` as emitted: the clamp when [`super::med3_clamp`] finds one.
+    fn med3_emitted(t: Tie, ops: [f32; 3], constant: [bool; 3]) -> f32 {
+        let k = [0, 1, 2].map(|i| constant[i].then_some(ops[i]));
+        match super::med3_clamp(k) {
+            Some([v, low, high]) => fmin(t, fmax(t, ops[v], ops[low]), ops[high]),
+            None => med3_general(t, ops[0], ops[1], ops[2]),
+        }
+    }
+
+    /// NaNs, both zeros, both infinities, denormals, the ends of the normal range and the
+    /// neighbours of the constants used.
+    pub(super) fn edges() -> Vec<f32> {
+        let mut v = vec![
+            0.0f32,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::from_bits(0x007F_FFFF),
+            f32::MAX,
+            f32::MIN,
+            0.5,
+            1.0,
+            -1.0,
+            2.0,
+            65504.0,
+        ];
+        for x in v.clone() {
+            if x.is_finite() {
+                v.extend([x.next_up(), x.next_down()]);
+            }
+        }
+        v
+    }
+
+    fn nans() -> [f32; 4] {
+        [
+            f32::NAN,
+            f32::from_bits(0xFFC0_0000),
+            f32::from_bits(0x7F80_0001),
+            f32::from_bits(0xFFBF_FFFF),
+        ]
+    }
+
+    #[test]
+    fn med3_clamp_finds_one_variable_and_two_ordered_constants() {
+        use super::med3_clamp;
+        assert_eq!(med3_clamp([None, Some(0.0), Some(1.0)]), Some([0, 1, 2]));
+        assert_eq!(med3_clamp([None, Some(1.0), Some(0.0)]), Some([0, 2, 1]));
+        assert_eq!(med3_clamp([Some(1.0), None, Some(-1.0)]), Some([1, 2, 0]));
+        assert_eq!(med3_clamp([Some(-1.0), Some(f32::INFINITY), None]), Some([2, 0, 1]));
+        // Equal constants (the zeros among them), NaN constants, and not one variable.
+        assert_eq!(med3_clamp([None, Some(0.0), Some(-0.0)]), None);
+        assert_eq!(med3_clamp([None, Some(1.0), Some(1.0)]), None);
+        assert_eq!(med3_clamp([None, Some(f32::NAN), Some(1.0)]), None);
+        assert_eq!(med3_clamp([None, None, Some(1.0)]), None);
+        assert_eq!(med3_clamp([Some(0.0), Some(1.0), Some(2.0)]), None);
+    }
+
+    /// The clamp gives the general form's bits for every edge value and NaN in the variable,
+    /// every ordered pair of edge constants, in every operand position. Where the variable is
+    /// a zero meeting the other zero as a constant, both forms are the host's zero tie: on a
+    /// host that orders -0 below +0 still the same bits, on one that does not the same value.
+    #[test]
+    fn med3_clamp_is_the_general_form() {
+        let edges = edges();
+        let mut vars = edges.clone();
+        vars.extend(nans());
+        let mut checked = 0u32;
+        for &x in &edges {
+            for &y in &edges {
+                if x == y {
+                    continue;
+                }
+                for &v in &vars {
+                    for pos in 0..3 {
+                        let mut ops = [x, y, x];
+                        let mut constant = [true; 3];
+                        let (p, q) = [(1, 2), (0, 2), (0, 1)][pos];
+                        (ops[pos], ops[p], ops[q]) = (v, x, y);
+                        constant[pos] = false;
+                        for t in TIES {
+                            let got = med3_emitted(t, ops, constant);
+                            let want = med3_general(t, ops[0], ops[1], ops[2]);
+                            assert!(!got.is_nan(), "{ops:?} {t:?}");
+                            let zero_tie = v == 0.0 && (x == 0.0 || y == 0.0);
+                            if zero_tie && !matches!(t, Tie::Ordered) {
+                                assert_eq!(got, want, "{ops:?} {t:?}");
+                            } else {
+                                assert_eq!(got.to_bits(), want.to_bits(), "{ops:?} {t:?}");
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
+
+    /// `Lower::max_min`'s general form: the host's FMax/FMin, the sign-combined zero where
+    /// both operands are zeros.
+    fn max_min_general(t: Tie, max: bool, a: f32, b: f32) -> f32 {
+        let r = if max { fmax(t, a, b) } else { fmin(t, a, b) };
+        let (ia, ib) = (a.to_bits(), b.to_bits());
+        if (ia | ib) & 0x7FFF_FFFF == 0 {
+            return f32::from_bits(if max { ia & ib } else { ia | ib });
+        }
+        r
+    }
+
+    /// `Lower::max_min` as emitted with the tie-break on (`LARP_NV_FAST_FLOAT` without
+    /// `MAX_MIN`).
+    fn max_min_emitted(t: Tie, max: bool, ops: [f32; 2], constant: [bool; 2]) -> f32 {
+        use super::MaxMinConstant;
+        let r = if max { fmax(t, ops[0], ops[1]) } else { fmin(t, ops[0], ops[1]) };
+        let k = [0, 1].map(|i| constant[i].then_some(ops[i]));
+        match super::max_min_constant(max, k) {
+            Some(MaxMinConstant::Plain) => r,
+            Some(MaxMinConstant::Sign(false)) => f32::from_bits(r.to_bits() & 0x7FFF_FFFF),
+            Some(MaxMinConstant::Sign(true)) => f32::from_bits(r.to_bits() | 0x8000_0000),
+            None => max_min_general(t, max, ops[0], ops[1]),
+        }
+    }
+
+    #[test]
+    fn max_min_constant_picks_the_shortcut() {
+        use super::{MaxMinConstant::*, max_min_constant};
+        for max in [true, false] {
+            for k in [1.0f32, -1.0, f32::from_bits(1), f32::INFINITY, f32::NAN] {
+                assert_eq!(max_min_constant(max, [None, Some(k)]), Some(Plain));
+                assert_eq!(max_min_constant(max, [Some(k), None]), Some(Plain));
+                assert_eq!(max_min_constant(max, [Some(k), Some(0.0)]), Some(Plain));
+            }
+            assert_eq!(max_min_constant(max, [None, None]), None);
+            assert_eq!(max_min_constant(max, [Some(0.0), Some(-0.0)]), None);
+        }
+        assert_eq!(max_min_constant(true, [None, Some(0.0)]), Some(Sign(false)));
+        assert_eq!(max_min_constant(true, [Some(0.0), None]), Some(Sign(false)));
+        assert_eq!(max_min_constant(false, [None, Some(-0.0)]), Some(Sign(true)));
+        assert_eq!(max_min_constant(true, [None, Some(-0.0)]), None);
+        assert_eq!(max_min_constant(false, [None, Some(0.0)]), None);
+    }
+
+    /// With a constant operand (nonzero, NaN, +0 or -0) in either position, the emitted
+    /// form is the general form's bits for every edge value and NaN in the other, on every
+    /// host zero tie: `max(x, +0)` is +0 for both zeros, `max(-0, +0)` too, and never NaN.
+    #[test]
+    fn max_min_with_a_constant_is_the_general_form() {
+        let mut values = edges();
+        values.extend(nans());
+        let mut checked = 0u32;
+        for &k in &values {
+            for &x in &values {
+                for max in [true, false] {
+                    for t in TIES {
+                        for (ops, constant) in [([x, k], [false, true]), ([k, x], [true, false])] {
+                            let got = max_min_emitted(t, max, ops, constant);
+                            let want = max_min_general(t, max, ops[0], ops[1]);
+                            assert_eq!(got.to_bits(), want.to_bits(), "max={max} {ops:?} {t:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        for t in TIES {
+            for x in [0.0f32, -0.0] {
+                let r = max_min_emitted(t, true, [x, 0.0], [false, true]);
+                assert_eq!(r.to_bits(), 0, "max({x:?}, +0) {t:?}");
+                let r = max_min_emitted(t, false, [x, -0.0], [false, true]);
+                assert_eq!(r.to_bits(), 0x8000_0000, "min({x:?}, -0) {t:?}");
+            }
+            for nan in nans() {
+                let r = max_min_emitted(t, true, [nan, 0.0], [false, true]);
+                assert_eq!(r.to_bits(), 0, "max(NaN, +0) {t:?}");
+                let r = max_min_emitted(t, false, [-0.0, nan], [true, false]);
+                assert_eq!(r.to_bits(), 0x8000_0000, "min(-0, NaN) {t:?}");
+                let r = max_min_emitted(t, true, [nan, 2.0], [false, true]);
+                assert_eq!(r, 2.0);
+            }
+            let r = max_min_emitted(t, true, [-3.0, 0.0], [false, true]);
+            assert_eq!(r.to_bits(), 0);
+            let r = max_min_emitted(t, false, [f32::INFINITY, -0.0], [false, true]);
+            assert_eq!(r.to_bits(), 0x8000_0000);
+        }
+    }
+
+    /// A NaN variable clamps to the low constant, in either order of the constants.
+    #[test]
+    fn med3_clamp_of_a_nan_is_the_low_constant() {
+        for nan in nans() {
+            for t in TIES {
+                let r = med3_emitted(t, [nan, 1.0, -2.0], [false, true, true]);
+                assert_eq!(r.to_bits(), (-2.0f32).to_bits());
+                let r = med3_emitted(t, [0.0, nan, f32::INFINITY], [true, false, true]);
+                assert_eq!(r.to_bits(), 0);
+            }
+        }
+    }
+}
+
+/// [`Lower::cbuffer_dwords`]'s row plan against one load per dword ([`Lower::cbuffer_dword`]).
+#[cfg(test)]
+mod cbuffer_rows_tests {
+    use super::{cbuffer_pick, cbuffer_rows};
+
+    /// A constant buffer's row `r`, distinct in every dword.
+    fn row(r: u32) -> [u32; 4] {
+        [0, 1, 2, 3].map(|j| r.wrapping_mul(0x9E37_79B9) ^ j << 28 ^ j)
+    }
+
+    /// `count` dwords from byte `a`, one row load per dword (`cbuffer_dword` at `a + 4k`),
+    /// and the rows loaded.
+    fn per_dword(a: u32, count: u32) -> (Vec<u32>, Vec<u32>) {
+        (0..count)
+            .map(|k| {
+                let at = a.wrapping_add(4 * k);
+                (row(at >> 4)[(at >> 2 & 3) as usize], at >> 4)
+            })
+            .unzip()
+    }
+
+    /// The same dwords as `cbuffer_dwords` picks them: its rows, then by the first place.
+    fn per_row(a: u32, count: u32) -> (Vec<u32>, Vec<u32>) {
+        let rows: Vec<u32> = cbuffer_rows(count).iter().map(|&off| a.wrapping_add(off) >> 4).collect();
+        let first = a >> 2 & 3;
+        let dwords = (0..count)
+            .map(|k| {
+                // As emitted: every place's candidate, the one for `first` selected.
+                let cands = [0, 1, 2, 3].map(|i| {
+                    let (slot, comp) = cbuffer_pick(count, k, i);
+                    row(rows[slot])[comp as usize]
+                });
+                cands[first as usize]
+            })
+            .collect();
+        (dwords, rows)
+    }
+
+    fn addresses() -> Vec<u32> {
+        let mut v: Vec<u32> = (0..512).collect();
+        v.extend((0..64).map(|i| u32::MAX - i));
+        v.extend((0..64).map(|i| 0x8000_0000 - 32 + i));
+        let mut x = 0x2545_F491u32;
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            v.push(x);
+        }
+        v
+    }
+
+    /// Every dword is the one a load per dword gives, at aligned and unaligned offsets
+    /// (low 2 bits too, which both ignore) and where `a + 4k` wraps past 2^32; every row
+    /// loaded is one those loads read; and the loads drop from `count` to the rows spanned.
+    #[test]
+    fn row_plan_gives_the_dwords_one_load_each_gives() {
+        for (count, loads) in [(2u32, 2usize), (3, 2), (4, 2), (8, 3), (16, 5)] {
+            assert_eq!(cbuffer_rows(count).len(), loads, "x{count}");
+            for a in addresses() {
+                let (want, read) = per_dword(a, count);
+                let (got, rows) = per_row(a, count);
+                assert_eq!(got, want, "x{count} a={a:#x}");
+                for r in &rows {
+                    assert!(read.contains(r), "x{count} a={a:#x}: row {r:#x} not read per dword");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_plan_shapes() {
+        assert_eq!(cbuffer_rows(4), [0, 12]);
+        assert_eq!(cbuffer_rows(8), [0, 16, 28]);
+        assert_eq!(cbuffer_rows(16), [0, 16, 32, 48, 60]);
+        // x4 from a row's start: every dword in slot 0; from place 3: one, then the next row.
+        assert_eq!((0..4).map(|k| cbuffer_pick(4, k, 0)).collect::<Vec<_>>(), [(0, 0), (0, 1), (0, 2), (0, 3)]);
+        assert_eq!((0..4).map(|k| cbuffer_pick(4, k, 3)).collect::<Vec<_>>(), [(0, 3), (1, 0), (1, 1), (1, 2)]);
+    }
 }
 
 #[cfg(test)]
@@ -17025,6 +17538,152 @@ mod int_image_load_tests {
         let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
         super::TEST_USER_ZERO.set(None);
         (lowered.user_data, lowered.dxil)
+    }
+
+    /// A compute program that reads `count` dwords of its root constant buffer (a buffer
+    /// descriptor built around the address in user data `s[6:7]`) at the byte offset in its
+    /// root constant `s0` (`s_buffer_load_dwordxN` with soffset `s0`) and stores each: the
+    /// constant buffer loads it lowers to, beside the user data's own.
+    fn dynamic_cbuffer_loads(count: u32) -> usize {
+        let op = match count {
+            1 => 0x08,
+            2 => 0x09,
+            4 => 0x0A,
+            8 => 0x0B,
+            _ => 0x0C,
+        };
+        // s_buffer_load_dwordxN s[16:], s[12:15], s0
+        let load = [0x3D << 26 | op << 18 | 16 << 6 | 12 >> 1, 0];
+        let mut words = Vec::new();
+        for k in 0..count as u8 {
+            words.push(vop1(0x001, 0, u16::from(16 + k)));
+            words.extend_from_slice(&buffer_store_dword(0, 8, 4 * u16::from(k)));
+        }
+        cbuffer_loads_of(&load, &words)
+    }
+
+    /// As [`dynamic_cbuffer_loads`], read per lane: `buffer_load_dwordxN v[2:], v0, s[12:15]`
+    /// (offen: each lane's byte offset its thread id in `v0`), each dword stored.
+    fn per_lane_cbuffer_loads(count: u32) -> usize {
+        let op = match count {
+            1 => 0x0C,
+            2 => 0x0D,
+            3 => 0x0F,
+            _ => 0x0E,
+        };
+        let load = [0x38 << 26 | op << 18 | 1 << 12, 0x80 << 24 | (12 >> 2) << 16 | 2 << 8];
+        let mut words = Vec::new();
+        for k in 0..count as u8 {
+            words.extend_from_slice(&buffer_store_dword(2 + k, 8, 4 * u16::from(k)));
+        }
+        cbuffer_loads_of(&load, &words)
+    }
+
+    /// The constant buffer loads (beside the user data's own) of a compute program that
+    /// builds a root constant buffer's descriptor `s[12:15]` around the address in user data
+    /// `s[6:7]`, then runs `load` and `body`.
+    fn cbuffer_loads_of(load: &[u32], body: &[u32]) -> usize {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        // s[12:15] = { s6, s7, -1, 0 }
+        words.extend([s_mov_b32(12, 6), s_mov_b32(13, 7), s_mov_b32(14, 0xC1), s_mov_b32(15, 0x80)]);
+        words.extend_from_slice(load);
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let l = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        l.cbuffer_loads - l.user_rows.len()
+    }
+
+    /// A dynamic-offset scalar constant buffer read loads each row its dwords span once
+    /// (the dwords themselves: `cbuffer_rows_tests`), not once per dword.
+    #[test]
+    fn dynamic_scalar_cbuffer_reads_load_each_row_once() {
+        for (count, loads) in [(1, 1), (2, 2), (4, 2), (8, 3), (16, 5)] {
+            assert_eq!(dynamic_cbuffer_loads(count), loads, "s_buffer_load_dwordx{count}");
+        }
+    }
+
+    /// The same for a per-lane read of a constant buffer (`buffer_load_dwordxN`, a
+    /// dynamically indexed array): each lane loads the rows its dwords span once.
+    #[test]
+    fn per_lane_cbuffer_reads_load_each_row_once() {
+        for (count, loads) in [(1, 1), (2, 2), (3, 2), (4, 2)] {
+            assert_eq!(per_lane_cbuffer_loads(count), loads, "buffer_load_dwordx{count}");
+        }
     }
 
     #[test]
@@ -17404,13 +18063,19 @@ mod int_image_load_tests {
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
         // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
+        // With `bitcode::opt::RANGE` the masked lane is known to be below 32, the
+        // count is known to be 0, and the instruction is its src1: no `and` at all.
         let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        let ranged = crate::emit::shader_opt() & crate::emit::bitcode::opt::RANGE != 0;
+        let expect = if ranged { 0 } else { wave64 + 1 };
+        assert_eq!(wave32, expect, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
-        // `and` more for the two of them.
+        // `and` more for the two of them. With `RANGE` the high half is its src1,
+        // and the pair is the masked low half alone.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        let expect = if ranged { ands(false, true, false) } else { wave64 + 1 };
+        assert_eq!(wave32, expect, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]

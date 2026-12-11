@@ -34,29 +34,32 @@
 //! - the sign or'ed back.
 //!
 //! Results that are already a half (`exact`: max, min, med3, max3, min3,
-//! floor, ceil, trunc, rndne, with no output modifier; clamp keeps them one)
-//! skip the rounding: `(a - 0x3800_0000) >> 13`, and `fptoui(f)` without the
-//! round. These equal the emulation for every f32 that is a half, an
-//! infinity or a NaN; the f32 those operations give is always one of these
-//! (D3D: min/max return an operand, the rounding operations are exact).
+//! floor, ceil, trunc, rndne, packed min and max, with no output modifier;
+//! clamp keeps them one) skip the rounding: `(a - 0x3800_0000) >> 13`, and
+//! `fptoui(f)` without the round. These equal the emulation for every f32
+//! that is a half, an infinity or a NaN; the f32 those operations give is
+//! always one of these (D3D: min/max return an operand, the rounding
+//! operations are exact).
 //!
-//! Modes (unset, `0`, `off`: today's translation byte for byte):
-//! - `1`: the short form at every narrowing. Part of the shader cache's key
-//!   (`larp_shader::SWITCHES`). GIMZZY's `report` (counts by producing
-//!   operation) and its exact form for results that are already a half are
-//!   not ported: every narrowing takes the rounded short form.
+//! On by default: the short form at every narrowing (the exact form where the
+//! result is already a half). `0` (or `off`, `false`, `no`) keeps the
+//! emulation, byte for byte the translation before the short form. Part of
+//! the shader cache's key (`larp_shader::SWITCHES`). GIMZZY's `report`
+//! (counts by producing operation) is not ported.
 //!
 //! Ported from GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later).
 
-/// `LARP_F16_NATIVE`, read once: `1` (or `on`) takes the short form; anything else is
-/// today's emulation.
+/// `LARP_F16_NATIVE`, read once: the short form unless `0` (`off`, `false`, `no`), which
+/// keeps the emulation.
 pub fn f16_native_live() -> bool {
     static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LIVE.get_or_init(|| parse(std::env::var("LARP_F16_NATIVE").ok().as_deref()))
 }
 
 fn parse(v: Option<&str>) -> bool {
-    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
+    !v.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
 }
 
 #[cfg(test)]
@@ -148,12 +151,17 @@ mod tests {
     use super::parse;
 
     #[test]
-    fn the_switch_parses_or_stays_off() {
-        assert!(!parse(None));
-        assert!(!parse(Some("0")));
-        assert!(!parse(Some("report")));
+    fn the_switch_is_on_unless_turned_off() {
+        assert!(parse(None));
+        assert!(parse(Some("")));
         assert!(parse(Some(" 1 ")));
         assert!(parse(Some("on")));
+        assert!(parse(Some("report")));
+        assert!(!parse(Some("0")));
+        assert!(!parse(Some(" 0 ")));
+        assert!(!parse(Some("OFF")));
+        assert!(!parse(Some("false")));
+        assert!(!parse(Some("no")));
     }
 
     /// The f32 of half `h`, exactly, built in f64 (independent of both forms).
@@ -348,14 +356,34 @@ mod tests {
     }
 
     /// Every f32 bit pattern, both roundings: `cargo test --release -p larp-shader
-    /// -- --ignored f16_every_f32`.
+    /// -- --ignored f16_every_f32`. The exact form too, on every f32 it is given: every
+    /// NaN and infinity, and every finite f32 that is a half (its narrowing widens back to
+    /// it; f32 denormals, which no half is, included as inputs all the same).
     #[test]
     #[ignore = "2^32 inputs; run with --release"]
     fn f16_every_f32() {
+        let (mut exact, mut nans) = (0u64, 0u64);
         for x in 0..=u32::MAX {
+            let a = x & 0x7FFF_FFFF;
+            let special = a >= 0x7F80_0000;
+            let e = emulated(x, false);
+            let is_half = special || widen(e) == x || a < 0x80_0000;
             for rtz in [false, true] {
-                assert_eq!(short(x, rtz, false), emulated(x, rtz), "x={x:#010x} rtz={rtz}");
+                let want = emulated(x, rtz);
+                assert_eq!(short(x, rtz, false), want, "x={x:#010x} rtz={rtz}");
+                if is_half {
+                    assert_eq!(short(x, rtz, true), want, "exact x={x:#010x} rtz={rtz}");
+                }
+            }
+            if is_half {
+                exact += 1;
+                nans += u64::from(a > 0x7F80_0000);
             }
         }
+        // The 2^16 halves less their 2046 NaNs (counted among every f32 NaN instead), every
+        // f32 NaN, and the f32 denormals (the zeros already counted as halves).
+        assert_eq!(nans, 2 * ((1 << 23) - 1));
+        assert_eq!(exact, 65536 - 2046 + nans + 2 * ((1 << 23) - 1));
+        eprintln!("f16_every_f32: 2^32 x 2 roundings checked, {exact} exact-form inputs x 2");
     }
 }

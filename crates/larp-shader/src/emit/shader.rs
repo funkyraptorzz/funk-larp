@@ -498,7 +498,11 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                // A constant at or below the bound is its own clamp.
+                let bounded = |m: &Module, v: V| {
+                    m.int_k(v).is_some_and(|(_, k)| k <= u64::from(most))
+                };
+                if args.len() > at && self.m.type_of(args[at]) == i32t && !bounded(&self.m, args[at]) {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -1310,9 +1314,8 @@ mod tests {
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+                // A constant offset at or below the bound takes no clamp.
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
@@ -1326,9 +1329,7 @@ mod tests {
         if use_fast {
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
@@ -1337,6 +1338,40 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// The clamp of a buffer offset: none for a constant at or below the
+    /// bound, kept for one above it and for a computed offset.
+    #[test]
+    fn shader_op_skips_clamp_of_bounded_constant_offset() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(0);
+        let undef = s.m.undef(s.t.i32);
+        let (mask, four) = (s.m.i8(1), s.m.i32(4));
+        let res_ret = s.t.res_ret;
+        let clamps = |s: &mut Shader, off: V, opcode: u32| {
+            let (_, all) = recording(|| {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, opcode, &[h, off, undef, mask, four])
+            });
+            all.iter().filter(|n| n.as_str() == "binary.i32").count()
+        };
+        let at_bound = s.m.i32(0x7fff_ffc0);
+        assert_eq!(clamps(&mut s, at_bound, 139), 0);
+        let zero = s.m.i32(0);
+        assert_eq!(clamps(&mut s, zero, 139), 0);
+        let above = s.m.i32(0x7fff_ffc1);
+        assert_eq!(clamps(&mut s, above, 139), 1);
+        let wrapped = s.m.i32(u32::MAX);
+        assert_eq!(clamps(&mut s, wrapped, 139), 1);
+        // bufferLoad: elements, bound 0x07ff_ffff.
+        let elem_above = s.m.i32(0x0800_0000);
+        assert_eq!(clamps(&mut s, elem_above, 68), 1);
+        let elem_at = s.m.i32(0x07ff_ffff);
+        assert_eq!(clamps(&mut s, elem_at, 68), 0);
+        let one = s.m.i32(1);
+        let computed = s.m.bin(b, Bin::Add, undef, one);
+        assert_eq!(clamps(&mut s, computed, 139), 1);
     }
 }
 
