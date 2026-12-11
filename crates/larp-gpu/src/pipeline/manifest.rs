@@ -47,8 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, stall and crash diagnostics, the launchers'
+/// input, controller and overlay knobs, and this switch itself.
+const RUNTIME_ONLY: [&str; 25] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,9 +65,35 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    // Stall, stack-dump and watchdog switches: they change what a run
+    // reports or whether the title's watchdog may end it (`crate::stall`,
+    // `larp_loader`'s stacks and crash handler, the launcher), never a
+    // pipeline's description.
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
+    // The input mapping and button prompts, and the mouse and driving knobs
+    // with them: the play launchers set different values of these between
+    // them (mnk/pad, keys/xbox/playstation), and all of them are read in
+    // `larp_hle`'s input module (`gameinput`) or in the host's window -
+    // none reaches a pipeline's description or a translation's settings.
+    // Leaving them in the identity threw the warm manifest away every time
+    // a run switched launcher, and every drawn pipeline was described again.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    // The performance overlay: drawn with its own pipeline
+    // (`crate::overlay::perf`), made outside the blob cache.
+    "LARP_PERF_OVERLAY",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do those with these prefixes: logging and preload, the DualSense
+/// controller's haptics, triggers, lightbar and touchpad (`gameinput`), and
+/// the overlay panels' look (`crate::overlay`), none of which reaches a
+/// pipeline's description.
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,7 +404,7 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
-    /// The loaded D3D12 runtime's modules: path, size and time.
+    /// The loaded D3D12 runtime's modules: path and the hash of its bytes.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -489,8 +516,8 @@ fn exe_hash() -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -514,15 +541,26 @@ fn module(name: &str) -> Vec<u8> {
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
         }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
     }
     out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -619,6 +657,93 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// The launchers' input mapping and button prompts, the mouse and
+    /// driving knobs, the DualSense controller's knobs, the overlay's and the
+    /// stall/watchdog switches are read outside any pipeline's description,
+    /// so switching launcher (keyboard/mouse to a pad, keys to playstation
+    /// prompts) or turning on the overlay keeps the warm manifest and its
+    /// identity; a description input still changes it.
+    #[test]
+    fn launcher_input_overlay_and_diagnostic_knobs_keep_the_warm_manifest() {
+        let base = parts();
+        let identity = base.identity();
+        let bytes = encode(&identity, vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "keys"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
+            ("LARP_DS_HAPTICS", "1"),
+            ("LARP_DS_TRIGGERS", "1"),
+            ("LARP_DS_TRIGGER_STRENGTH", "high"),
+            ("LARP_DS_TRIGGER_RUMBLE", "1"),
+            ("LARP_DS_LIGHTBAR", "1"),
+            ("LARP_DS_TOUCHPAD", "1"),
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_PANEL_SCALE", "1.5"),
+            ("LARP_PANEL_CORNER", "top-left"),
+            ("LARP_PANEL_OPACITY", "80"),
+            ("LARP_PANEL_COLOR", "blue"),
+            ("LARP_PANEL_SMALL_DETAIL", "1"),
+            ("LARP_PANEL_PICTURES", "C:/pictures"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "1"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), identity, "{key}={value} changed the identity hash");
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        // A description input still changes the identity.
+        let mut changed = base.clone();
+        changed.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("1"))].into_iter()));
+        assert_ne!(changed.identity(), identity);
+        assert!(decode(&bytes, &changed.identity()).is_none());
+        // No runtime-only prefix swallows a translator switch.
+        for switch in larp_shader::SWITCHES {
+            assert!(
+                !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| switch.starts_with(prefix)),
+                "{switch} falls under a runtime-only prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The bytes change, the size and the time do not, so a path/size/mtime
+        // identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
