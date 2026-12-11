@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 38] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -70,6 +70,11 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_THROTTLE_NV_COMPILER",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
+    // The card memory reservation and kept-texture trim
+    // (`crate::cardmem::reserve`): accounting with the system and a cache's
+    // size, never a pipeline's description.
+    "LARP_CARD_RESERVE",
+    "LARP_CARD_TRIM",
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",

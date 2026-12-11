@@ -1897,6 +1897,8 @@ impl Store {
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
+        // Nothing kept while the use is over the target (LARP_CARD_TRIM, LarpCity Neo).
+        self.limit = crate::cardmem::reserve::kept_limit(self.limit, kept_cap().is_some(), f.used, f.target());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
