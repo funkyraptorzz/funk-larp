@@ -846,7 +846,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1391,6 +1391,30 @@ fn mesh_pipeline(
 /// description at.
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
+}
+
+/// Root-descriptor flags for a non-tabled root parameter:
+/// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
+///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` (their entries cannot mutate while an
+///   executing command list reads them without racing the descriptor heap itself),
+///   letting drivers cache metadata loads without volatile coherence overhead.
+/// - Title root CBVs stay `DATA_VOLATILE` because 256B-aligned title CBVs can
+///   bind GPU-owned `shadow.buffer` memory written by compute/copies while
+///   graphics root CBVs stay bound across `Sent` deduplication.
+/// - `SLOT_MEMORY` stays `DATA_VOLATILE` because `memory.rs` mutates the shared
+///   CPU-mapped directory buffer concurrently while earlier lists run.
+/// - Title root SRVs, ray-tracing TLAS SRVs (`SLOT_RTAS + k`), and all UAVs
+///   (including `SLOT_FAULTS`, which shares `SLOT_SHIFTS`' register number)
+///   stay `DATA_VOLATILE`.
+fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    match kind {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+            if matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
+        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+    }
 }
 
 fn root_signature(
