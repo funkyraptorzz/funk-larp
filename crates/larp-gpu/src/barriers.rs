@@ -107,11 +107,14 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
 use crate::host::HostList;
+
+mod compute;
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -1652,8 +1655,21 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+/// barriers `textures` (not both empty), a group of each kind there is. On
+/// a compute list (`crate::queues::async_compute`) each is first made legal
+/// there ([`compute`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // SAFETY: a plain query of a live list.
+    if crate::queues::async_compute() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        let globals: Vec<Global> = globals.iter().map(compute::global).collect();
+        let textures: Vec<Texture> = textures.iter().map(compute::texture).collect();
+        return record_as_is(list7, &globals, &textures);
+    }
+    record_as_is(list7, globals, textures);
+}
+
+/// [`record`] with the barriers as they are.
+fn record_as_is(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {

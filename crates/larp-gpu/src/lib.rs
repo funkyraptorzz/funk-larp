@@ -160,6 +160,14 @@ pub use host::{
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+/// Whether the title's compute queues run on a true D3D12 compute queue,
+/// overlapping its graphics work (`LARP_ASYNC_COMPUTE`, on by default; off
+/// with `LARP_ONE_QUEUE=1` or `LARP_GPU_TIMING=1`). Read from the
+/// environment once.
+pub fn async_compute_enabled() -> bool {
+    queues::async_compute()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

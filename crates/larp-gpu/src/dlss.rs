@@ -1659,6 +1659,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        if list.is_compute() {
+            // (NGX records into the title's list as it is: said once, so a
+            // run tells where the upscaler went with async compute.)
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!("DLSS: the title's upscaler dispatch is on a compute list (async compute)");
+            }
+        }
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);

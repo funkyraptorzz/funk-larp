@@ -329,10 +329,15 @@ fn spare_state() -> crate::draw::State {
     spare.unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list that has run and was given back ([`IDLE`]), if one is kept,
+/// of the type a title list of type `kind` records into
+/// (`crate::host::title_compute`): a compute list
+/// (`crate::host::HostList::is_compute`) takes no graphics command, and a
+/// direct list cannot run on a compute queue.
+fn idle_list(kind: u32) -> Option<crate::host::HostList> {
+    let compute = crate::host::title_compute(kind);
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let Idle(list, bytes) = take_newest(&mut idle.0, |Idle(list, _)| list.is_compute() == compute)?;
     if idle.0.len() == IDLE_MOST.0 - 1 {
         IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
     }
@@ -340,30 +345,47 @@ fn idle_list() -> Option<crate::host::HostList> {
     Some(list)
 }
 
+/// The newest of `items` that `fits` (the last), taken out; the order of
+/// the others kept.
+fn take_newest<T>(items: &mut Vec<T>, fits: impl Fn(&T) -> bool) -> Option<T> {
+    let at = items.iter().rposition(fits)?;
+    Some(items.remove(at))
+}
+
+/// The type of title list `this` (`D3D12_COMMAND_LIST_TYPE`; 0 for none).
+fn kind_of(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: one of our lists.
+    unsafe { (*this.cast::<List>()).kind }
+}
+
 /// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// the part after a cut of a title list of type `kind`): one that has run,
+/// or a new one.
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
+    match idle_list(kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(kind).ok()?;
             list.mark_title();
             Some(list)
         }),
     }
 }
 
-/// A closed host list on no allocator, for a title list whose host side a
-/// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+/// A closed host list on no allocator, for a title list of type `kind`
+/// whose host side a submission takes: the title's next call on its list is
+/// a reset, which opens it on the thread that records ([`reset`]). One that
+/// has run, or a new one.
+fn spare_list(kind: u32) -> Option<crate::host::HostList> {
+    idle_list(kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for(kind).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -488,7 +510,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
+    let kind = kind_of(this);
+    cut_with(this, wait, crate::pix::forward_enabled(), move || fresh_list(kind));
 }
 
 fn cut_with(
@@ -590,13 +613,14 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    let kind = kind_of(this);
     end_at_write_with(
         this,
         address,
         what,
         bytes,
         crate::pix::forward_enabled(),
-        fresh_list,
+        move || fresh_list(kind),
     );
 }
 
@@ -720,7 +744,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(kind_of(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -815,7 +839,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(kind_of(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -930,7 +954,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(kind) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
@@ -3069,6 +3093,29 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod idle_type_tests {
+    use super::{kind_of, take_newest};
+
+    #[test]
+    fn an_idle_list_is_taken_only_of_the_type_asked() {
+        // (compute, id): the pool as `IDLE` keeps it, newest last.
+        let mut pool = vec![(false, 1), (true, 2), (false, 3), (true, 4), (false, 5)];
+        assert_eq!(take_newest(&mut pool, |&(c, _)| c), Some((true, 4)));
+        assert_eq!(take_newest(&mut pool, |&(c, _)| !c), Some((false, 5)));
+        assert_eq!(take_newest(&mut pool, |&(c, _)| c), Some((true, 2)));
+        // No compute list left: none is handed out for a compute title
+        // list (a direct one would take graphics state it cannot run).
+        assert_eq!(take_newest(&mut pool, |&(c, _)| c), None);
+        assert_eq!(pool, vec![(false, 1), (false, 3)]);
+    }
+
+    #[test]
+    fn no_title_list_is_a_direct_type() {
+        assert_eq!(kind_of(std::ptr::null()), 0);
+    }
+}
 
 #[cfg(test)]
 mod pix_table_tests {

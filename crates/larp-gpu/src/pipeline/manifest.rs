@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 38] = [
+const RUNTIME_ONLY: [&str; 40] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -68,6 +68,12 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_THROTTLE_NV_COMPILER",
+    // The host's compute queue type and the title's recording threads: they
+    // change which queue and list type a title list is recorded into, and
+    // how many threads record, never a pipeline's description (a compute
+    // pipeline runs on direct and compute lists alike).
+    "LARP_ASYNC_COMPUTE",
+    "LARP_SUBRENDER_WORKERS",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     // The card memory reservation and kept-texture trim
