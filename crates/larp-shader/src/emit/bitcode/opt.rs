@@ -110,9 +110,14 @@ pub const HOIST: u32 = 512;
 /// Exact for every input whether the host flushes denormals or not, in its
 /// compares, its multiplies, both or neither.
 pub const FPCLASS: u32 = 1024;
+/// Inline ray queries (`allocateRayQuery`) of the same constant flags whose
+/// lives never meet share one allocation ([`Module::coalesce_ray_queries`]):
+/// fewer queries for the driver to keep state for. None is removed
+/// otherwise, used or not.
+pub const RAYQ: u32 = 2048;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST | FPCLASS;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST | FPCLASS | RAYQ;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -552,6 +557,9 @@ impl Module {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
+        if passes & RAYQ != 0 {
+            self.coalesce_ray_queries();
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST | FPCLASS)
             != 0
         {
@@ -2868,6 +2876,177 @@ impl Module {
             moved.push(i);
         }
         ok
+    }
+
+    /// [`RAYQ`]: inline ray queries (`dx.op.allocateRayQuery`) of the same
+    /// constant flags whose lives never meet share one allocation. A query
+    /// lives from its allocation to its last use (`rayQuery_*` calls, the
+    /// handle their first operand); two interfere where one is live at the
+    /// other's allocation (strict SSA: lives that meet always do so there).
+    /// Queries are coloured greedily, in dominator-tree order, per flags;
+    /// each colour of two or more is one allocation, the first member's,
+    /// made at the start of the entry block (it dominates every use of
+    /// every member) and given to the others' uses in place of theirs.
+    /// `TraceRayInline` starts each query afresh, so a query that only runs
+    /// where none other of its colour is live sees what its own did.
+    /// Nothing runs where a handle is used other than as a `rayQuery_*`
+    /// operand (none is, as `lower.rs` makes them). An allocation alone in
+    /// its colour, or that nothing uses, stays where it is.
+    fn coalesce_ray_queries(&mut self) -> bool {
+        let Some(alloc) = self.funcs.iter().position(|f| f.name == "dx.op.allocateRayQuery") else {
+            return false;
+        };
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let query_op: Vec<bool> =
+            self.funcs.iter().map(|f| f.name.starts_with("dx.op.rayQuery_")).collect();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // The allocations, by instruction: (block, place, flags).
+        let mut at: FxHashMap<u32, (usize, usize, u64)> = FxHashMap::default();
+        let mut order = Vec::new();
+        for &b in &tree.order {
+            for (p, &i) in self.blocks[b].body.iter().enumerate() {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && *f as usize == alloc
+                {
+                    let Some((_, flags)) = args.get(1).and_then(|&v| self.int_k(v)) else {
+                        return false;
+                    };
+                    at.insert(i, (b, p, flags));
+                    order.push(i);
+                }
+            }
+        }
+        if order.len() < 2 {
+            return false;
+        }
+        // Their uses: (block, place). Any other use and nothing changes.
+        let mut uses: FxHashMap<u32, Vec<(usize, usize)>> = FxHashMap::default();
+        for b in 0..n {
+            let blk = &self.blocks[b];
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term
+                && at.contains_key(&c)
+            {
+                return false;
+            }
+            for &i in &blk.phis {
+                let mut escapes = false;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    escapes |= matches!(v, V::Inst(x) if at.contains_key(&x));
+                });
+                if escapes {
+                    return false;
+                }
+            }
+            for (p, &i) in blk.body.iter().enumerate() {
+                let op = &self.insts[i as usize].op;
+                let query = matches!(op, Op::Call(f, _) if query_op[*f as usize]);
+                let mut k = 0;
+                let mut escapes = false;
+                for_each_operand(op, |v| {
+                    if let V::Inst(x) = v
+                        && at.contains_key(&x)
+                    {
+                        // A call's arguments: the opcode, then the handle.
+                        if query && k == 1 {
+                            uses.entry(x).or_default().push((b, p));
+                        } else {
+                            escapes = true;
+                        }
+                    }
+                    k += 1;
+                });
+                if escapes {
+                    return false;
+                }
+            }
+        }
+        // Liveness by block: live in, live out, and the last use in a block.
+        struct Life {
+            live_in: Vec<bool>,
+            live_out: Vec<bool>,
+            last: FxHashMap<usize, usize>,
+        }
+        let life_of = |q: u32| -> Life {
+            let (db, dp, _) = at[&q];
+            let mut l = Life { live_in: vec![false; n], live_out: vec![false; n], last: FxHashMap::default() };
+            let mut work = Vec::new();
+            for &(ub, up) in uses.get(&q).map(Vec::as_slice).unwrap_or(&[]) {
+                let last = l.last.entry(ub).or_insert(up);
+                *last = (*last).max(up);
+                if ub == db && up > dp {
+                    continue;
+                }
+                if !l.live_in[ub] {
+                    l.live_in[ub] = true;
+                    work.push(ub);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    l.live_out[p] = true;
+                    if p != db && !l.live_in[p] {
+                        l.live_in[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            l
+        };
+        let lives: FxHashMap<u32, Life> = order.iter().map(|&q| (q, life_of(q))).collect();
+        // Whether `q` is live just after place `p` of block `b`.
+        let live_at = |q: u32, b: usize, p: usize| -> bool {
+            let (db, dp, _) = at[&q];
+            let l = &lives[&q];
+            let born = if b == db { p >= dp } else { l.live_in[b] };
+            born && (l.live_out[b] || l.last.get(&b).is_some_and(|&u| u > p))
+        };
+        let meet = |a: u32, b: u32| -> bool {
+            let (ab, ap, _) = at[&a];
+            let (bb, bp, _) = at[&b];
+            live_at(b, ab, ap) || live_at(a, bb, bp)
+        };
+        let mut colours: Vec<(u64, Vec<u32>)> = Vec::new();
+        // An allocation nothing uses is left as it is (removing those slowed
+        // Blackwell cards 2-5x).
+        for &q in order.iter().filter(|q| uses.contains_key(q)) {
+            let flags = at[&q].2;
+            match colours.iter_mut().find(|(f, members)| *f == flags && members.iter().all(|&m| !meet(m, q))) {
+                Some((_, members)) => members.push(q),
+                None => colours.push((flags, vec![q])),
+            }
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut gone: Vec<u32> = Vec::new();
+        for (_, members) in &colours {
+            let [first, rest @ ..] = &members[..] else { continue };
+            if rest.is_empty() {
+                continue;
+            }
+            gone.push(*first);
+            for &q in rest {
+                repl[q as usize] = Some(V::Inst(*first));
+                gone.push(q);
+            }
+        }
+        if gone.is_empty() {
+            return false;
+        }
+        // The first members move to the start of the entry block; the rest go.
+        let firsts: Vec<u32> = gone.iter().copied().filter(|q| repl[*q as usize].is_none()).collect();
+        for blk in &mut self.blocks {
+            blk.body.retain(|i| !gone.contains(i));
+        }
+        self.blocks[0].body.splice(0..0, firsts);
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 }
 
@@ -5332,6 +5511,201 @@ mod tests {
         assert_eq!(run(true), (true, (0, 0), 1), "guard and clamp of a table shift go");
         let (is_sum, (selects, cmps), clamps) = run(false);
         assert!(!is_sum && selects == 1 && cmps == 1 && clamps == 1, "any shift keeps both");
+    }
+
+    // ---- RAYQ ----
+
+    /// A module for [`RAYQ`]: `allocateRayQuery`, `TraceRayInline`,
+    /// `Proceed` and a committed scalar, as `rayquery.rs` makes them.
+    struct RqKit {
+        m: Module,
+        entry: usize,
+        alloc: V,
+        trace: V,
+        proceed: V,
+        status: V,
+        writes: V,
+    }
+
+    fn rq_kit() -> RqKit {
+        let mut m = Module::default();
+        let (void, i1t, i32t) = (m.void(), m.int(1), m.int(32));
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f = |m: &mut Module, name: &str, ret, params: Vec<Ty>, attr| {
+            let fty = m.func_ty(ret, params);
+            m.ptr(fty);
+            m.function(name, fty, Some(attr), false)
+        };
+        let alloc = f(&mut m, "dx.op.allocateRayQuery", i32t, vec![i32t, i32t], Attr::NoUnwind);
+        let trace = f(&mut m, "dx.op.rayQuery_TraceRayInline", void, vec![i32t, i32t], Attr::NoUnwind);
+        let proceed = f(&mut m, "dx.op.rayQuery_Proceed.i1", i1t, vec![i32t, i32t], Attr::NoUnwind);
+        let status = f(&mut m, "dx.op.rayQuery_StateScalar.i32", i32t, vec![i32t, i32t], Attr::ReadOnly);
+        let writes = f(&mut m, "dx.op.bufferStore.i32", void, vec![i32t, i32t], Attr::NoUnwind);
+        let entry = m.new_block();
+        RqKit { m, entry, alloc, trace, proceed, status, writes }
+    }
+
+    impl RqKit {
+        fn alloc(&mut self, block: usize, flags: u32) -> V {
+            let (op, f) = (self.m.i32(178), self.m.i32(flags));
+            self.m.call(block, self.alloc, vec![op, f])
+        }
+        fn trace(&mut self, block: usize, rq: V) {
+            let op = self.m.i32(179);
+            self.m.call(block, self.trace, vec![op, rq]);
+        }
+        /// `while Proceed(q) {}` from `from`, then the committed status kept, in
+        /// the block returned (terminate it).
+        fn walk(&mut self, from: usize, rq: V) -> usize {
+            let (walk, done) = (self.m.new_block(), self.m.new_block());
+            self.m.terminate(from, Term::Br(walk));
+            let op = self.m.i32(180);
+            let more = self.m.call(walk, self.proceed, vec![op, rq]);
+            self.m.terminate(walk, Term::CondBr(more, walk, done));
+            self.status_kept(done, rq);
+            done
+        }
+        fn status_kept(&mut self, block: usize, rq: V) {
+            let op = self.m.i32(184);
+            let s = self.m.call(block, self.status, vec![op, rq]);
+            self.m.call(block, self.writes, vec![s, s]);
+        }
+        /// The allocations left, by block, and every query handle used.
+        fn allocs(&self) -> (Vec<usize>, Vec<V>) {
+            let V::Func(alloc) = self.alloc else { unreachable!() };
+            let mut blocks = Vec::new();
+            let mut used = Vec::new();
+            for (b, blk) in self.m.blocks.iter().enumerate() {
+                for &i in &blk.body {
+                    if let Op::Call(f, args) = &self.m.insts[i as usize].op {
+                        if *f == alloc {
+                            blocks.push(b);
+                        } else if self.m.funcs[*f as usize].name.starts_with("dx.op.rayQuery_") {
+                            used.push(args[1]);
+                        }
+                    }
+                }
+            }
+            used.sort_by_key(|v| format!("{v:?}"));
+            used.dedup();
+            (blocks, used)
+        }
+    }
+
+    /// Two sites one after the other (each traced in its own branch, as
+    /// `ray_query` makes them) with the same flags share one allocation, at
+    /// the start of the entry block; with other flags they do not.
+    #[test]
+    fn rayq_coalesces_queries_whose_lives_never_meet() {
+        let build = |flags: [u32; 2]| {
+            let mut k = rq_kit();
+            let mut from = k.entry;
+            for f in flags {
+                let trace = k.m.new_block();
+                k.m.terminate(from, Term::Br(trace));
+                let rq = k.alloc(trace, f);
+                k.trace(trace, rq);
+                from = k.walk(trace, rq);
+            }
+            k.m.terminate(from, Term::Ret);
+            k.m.optimise(ALL);
+            k.m.write();
+            k.allocs()
+        };
+        let (blocks, used) = build([0x205, 0x205]);
+        assert_eq!(blocks, vec![0], "one allocation, in the entry block");
+        assert_eq!(used.len(), 1, "both sites use it");
+        let (blocks, used) = build([0x205, 0x215]);
+        assert_eq!((blocks.len(), used.len()), (2, 2), "other flags: two queries");
+    }
+
+    /// Lives that meet keep their own allocations: two queries traced before
+    /// either is read, and a query live across a loop whose body runs another.
+    #[test]
+    fn rayq_keeps_queries_whose_lives_meet() {
+        let mut k = rq_kit();
+        let e = k.entry;
+        let a = k.alloc(e, 0x205);
+        let b = k.alloc(e, 0x205);
+        k.trace(e, a);
+        k.trace(e, b);
+        k.status_kept(e, a);
+        k.status_kept(e, b);
+        k.m.terminate(e, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.allocs().0.len(), 2, "both traced before either is read");
+
+        // a: traced before the loop, read after it; b: traced and read in the body.
+        let mut k = rq_kit();
+        let e = k.entry;
+        let a = k.alloc(e, 0x205);
+        k.trace(e, a);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(e, Term::Br(head));
+        let b = k.alloc(head, 0x205);
+        k.trace(head, b);
+        let body_end = k.walk(head, b);
+        let op = k.m.i32(180);
+        let again = k.m.call(body_end, k.proceed, vec![op, b]);
+        k.m.terminate(body_end, Term::CondBr(again, head, exit));
+        k.status_kept(exit, a);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.allocs().0.len(), 2, "a lives across the loop that runs b");
+
+        // b after a's loop, its trace in the loop's exit: they share.
+        let mut k = rq_kit();
+        let e = k.entry;
+        let a = k.alloc(e, 0x205);
+        k.trace(e, a);
+        let done = k.walk(e, a);
+        let b = k.alloc(done, 0x205);
+        k.trace(done, b);
+        let done = k.walk(done, b);
+        k.m.terminate(done, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.allocs().0, vec![0], "a's last read before b's allocation: one");
+    }
+
+    /// An allocation nothing uses stays where it is, and a handle used
+    /// other than as a ray-query operand leaves every query as it was.
+    #[test]
+    fn rayq_leaves_unused_and_escaping_queries() {
+        let mut k = rq_kit();
+        let e = k.entry;
+        let t = k.m.new_block();
+        k.m.terminate(e, Term::Br(t));
+        let _unused = k.alloc(t, 0x205);
+        let a = k.alloc(t, 0x205);
+        k.trace(t, a);
+        let done = k.walk(t, a);
+        k.m.terminate(done, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.allocs().0.len(), 2, "the unused allocation stays, and so does the one alone");
+
+        let mut k = rq_kit();
+        let e = k.entry;
+        let (t1, t2) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(e, Term::Br(t1));
+        let a = k.alloc(t1, 0x205);
+        k.trace(t1, a);
+        let d1 = k.walk(t1, a);
+        k.m.terminate(d1, Term::Br(t2));
+        let b = k.alloc(t2, 0x205);
+        k.trace(t2, b);
+        // The handle as data.
+        k.m.call(t2, k.writes, vec![b, b]);
+        let d2 = k.walk(t2, b);
+        k.m.terminate(d2, Term::Ret);
+        k.m.optimise(ALL);
+        k.m.write();
+        assert_eq!(k.allocs().0.len(), 2, "a handle used as data: nothing moves");
     }
 
     // ---- FPCLASS ----

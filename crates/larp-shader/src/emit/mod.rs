@@ -198,7 +198,9 @@ pub fn loop_report() -> bool {
 ///   alike, made once before the loop. 1024 (`FPCLASS`) legacy multiplies
 ///   (`0 × anything = +0`) whose operands' float classes (zero, denormal,
 ///   normal, infinity, NaN) show the zero guards, or one of them, give
-///   nothing: the plain product, or the one guard left.
+///   nothing: the plain product, or the one guard left. 2048 (`RAYQ`)
+///   inline ray queries of the same flags whose lives never meet, one
+///   allocation.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
