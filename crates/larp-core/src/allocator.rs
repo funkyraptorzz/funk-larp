@@ -9,23 +9,37 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+// `mi_option_e` IDs, checked against the mimalloc v3 `mimalloc.h` vendored by
+// `libmimalloc-sys 0.1.49` (Cargo.lock; v3 unless its `v2` feature is on).
+// 3 and 12 are `mi_option_deprecated_*` in v3 (kept: harmless, and live on v2).
 const MI_OPTION_EAGER_COMMIT: i32 = 3;
 const MI_OPTION_ABANDONED_PAGE_PURGE: i32 = 12;
 const MI_OPTION_PURGE_DELAY: i32 = 15;
 const MI_OPTION_ARENA_PURGE_MULT: i32 = 24;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+/// Purge delay (ms): freed pages are decommitted in batches after 200 ms
+/// rather than at once, so a frame's alloc/free churn does not pay a
+/// VirtualFree/VirtualAlloc pair each time (1% lows). After MiniXS v2.1.2
+/// (`179d80e`); `MIMALLOC_PURGE_DELAY` still overrides.
+const PURGE_DELAY_MS: std::ffi::c_long = 200;
 
 #[cfg(windows)]
 fn configure_mimalloc() {
     unsafe extern "C" {
         fn mi_option_set(option: i32, value: std::ffi::c_long);
+        fn mi_option_set_default(option: i32, value: std::ffi::c_long);
     }
     // Return retired/abandoned segments promptly on Windows and commit pages on
-    // demand rather than eagerly committing 32 MiB segments per worker thread.
-    // SAFETY: `mi_option_set` mutates only static option descriptors without allocating.
+    // demand rather than eagerly committing whole pages per worker thread (v3:
+    // `page_commit_on_demand`; v2: `eager_commit=0`). The two v3 defaults are set
+    // as defaults, so explicit `MIMALLOC_*` environment variables still win.
+    // SAFETY: both calls mutate only static option descriptors without allocating.
     unsafe {
         mi_option_set(MI_OPTION_EAGER_COMMIT, 0);
         mi_option_set(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
-        mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
         mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
     }
 }
@@ -203,5 +217,26 @@ mod tests {
         let _active = use_mimalloc();
         collect();
         let _commit = commit_bytes();
+    }
+
+    /// The IDs are mimalloc v3's: what it reads back after the configuration
+    /// is what was set (unless the environment says otherwise).
+    #[cfg(windows)]
+    #[test]
+    fn v3_purge_delay_and_commit_on_demand_take_effect() {
+        unsafe extern "C" {
+            fn mi_option_get(option: i32) -> std::ffi::c_long;
+        }
+        super::configure_mimalloc();
+        // SAFETY: reads a static option descriptor.
+        let (delay, on_demand) = unsafe {
+            (mi_option_get(super::MI_OPTION_PURGE_DELAY), mi_option_get(super::MI_OPTION_PAGE_COMMIT_ON_DEMAND))
+        };
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+            assert_eq!(delay, super::PURGE_DELAY_MS);
+        }
+        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+            assert_eq!(on_demand, 1);
+        }
     }
 }
