@@ -610,6 +610,7 @@ impl Module {
                     // The title's reads in the first round only: each
                     // round's budget would otherwise add to the last's.
                     changed |= self.hoist(round == 0);
+                    changed |= self.hoist_heap_handles(passes);
                 }
                 if passes & FPCLASS != 0 {
                     changed |= self.fold_fp_classes();
@@ -642,10 +643,17 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                if passes & LOADS != 0 && self.coalesce_raw_loads() {
+                    changed = true;
+                    dead_clean = false;
+                }
                 if !changed {
                     break;
                 }
             }
+        }
+        if self.vectorise(passes) {
+            dead_clean = false;
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -3698,6 +3706,8 @@ impl Module {
 
 #[path = "fpclass.rs"]
 mod fpclass;
+#[path = "vec_loads.rs"]
+mod vec_loads;
 #[cfg(test)]
 use fpclass::{
     LegacyMul, fp_abs, fp_class_of_bits, fp_flush, fp_max_min_class, fp_neg_sign, fp_negate,
@@ -3864,7 +3874,7 @@ mod tests {
         assert!(ref_map.is_empty());
     }
 
-    fn build_random_module(seed: u64) -> Module {
+    pub(super) fn build_random_module(seed: u64) -> Module {
         let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
         let mut next = || {
             rng ^= rng << 13;
