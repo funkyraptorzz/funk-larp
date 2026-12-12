@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -292,6 +293,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    generation: u64,
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
@@ -310,7 +312,14 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        File {
+            generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+        }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -587,6 +596,19 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// On smaller non-hybrid CPUs (<= 12 threads), cap default DirectStorage
+/// decompression workers to 2 so aiming/zoom streaming bursts don't starve
+/// title recording and command-list translation (VODKA v0.6.2).
+fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+    if ecores >= 4 {
+        base.min(ecores)
+    } else if parallelism <= 12 {
+        base.min(2)
+    } else {
+        base
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -615,7 +637,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let ecores = crate::modules::placement::background_core_count().unwrap_or(0);
+        let default_workers = streaming_workers(dstorage_workers_for(total_ram_gib(), parallelism), parallelism, ecores);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -1395,6 +1418,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
+    if let Some(result) = inflate_cache::serve(request) {
+        let data = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            })
+        })?;
+        return Ok(Served::Decoded);
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1622,8 +1655,11 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let whole = request.destination_size as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1642,6 +1678,13 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1715,6 +1758,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: 1,
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1795,6 +1839,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: 2,
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),

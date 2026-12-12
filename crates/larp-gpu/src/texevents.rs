@@ -2723,31 +2723,82 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Publish a drain's completed exchanges in queue order under one registry lock,
+/// notifying watchers outside the lock (larpcity/larp#5698).
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut changed = with_registry(|r| {
+        let mut changed = Vec::with_capacity(sent.len().min(r.waiting.len()));
+        for (handle, hosted) in sent {
+            if r.waiting.is_empty() {
+                break;
+            }
+            if handle_sent_in(r, *handle, hosted) {
+                changed.push(*handle);
+            }
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
+        changed
     });
-    if made {
+    distinct_handles(&mut changed, None);
+    for handle in changed {
         told(handle);
+    }
+}
+
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    let Some(entry) = ahead.pop() else { return false };
+    add(HANDLE_PASSED, ahead.len() as u64);
+    for e in ahead {
+        e.hosted.leave();
+    }
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
+/// First occurrence in drain order. The small case needs no hash table.
+fn distinct_handles(first: &mut Vec<u64>, second: Option<&mut Vec<u64>>) {
+    let total = first.len() + second.as_ref().map_or(0, |v| v.len());
+    if total <= 1 {
+        return;
+    }
+    if second.as_ref().is_none_or(|v| v.is_empty()) && first.is_sorted() {
+        first.dedup();
+        return;
+    }
+    if total <= 8 {
+        let mut seen = [0; 8];
+        let mut n = 0;
+        let mut unique = |h: &u64| {
+            if seen[..n].contains(h) {
+                return false;
+            }
+            seen[n] = *h;
+            n += 1;
+            true
+        };
+        first.retain(&mut unique);
+        if let Some(second) = second {
+            second.retain(unique);
+        }
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(total, Default::default());
+    first.retain(|&h| seen.insert(h));
+    if let Some(second) = second {
+        second.retain(|&h| seen.insert(h));
     }
 }
 
@@ -3828,7 +3879,7 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mut mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -3871,6 +3922,7 @@ pub(crate) fn take() -> Option<Drained> {
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
+    distinct_handles(&mut mirrors, None);
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
     Some(Drained { unbind, uploads, mirrors })
