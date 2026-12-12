@@ -3,3 +3,11 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# Link the MSVC C runtime statically into `larp.exe` instead of importing
+# `vcruntime140.dll`, `vcruntime140_1.dll`, and `msvcp140.dll`: a Windows PC
+# without the Visual C++ redistributable otherwise exits at once with
+# 0xC0000135 (STATUS_DLL_NOT_FOUND) before logging a line (MiniXS #538).
+# `cc` builds D3D12 Memory Allocator to match (`/MT`).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
