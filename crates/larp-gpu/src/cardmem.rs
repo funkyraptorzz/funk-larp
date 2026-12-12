@@ -436,6 +436,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    // An idle spare heap of placed buffers goes back while the card is at
+    // its target (`crate::heaps`; VODKA v0.6.1), whatever the card's size.
+    crate::heaps::trim_idle_card_spare();
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
@@ -648,10 +651,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture; compacted since the \
+             start: {moved} textures moved ({} MB), {dropped} kept ones dropped from sparse heaps, {no_room} moves \
+             with no room",
             mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
+            mb(all.saturating_sub(pooled)),
+            mb(moved_bytes)
         )
     });
     format!(

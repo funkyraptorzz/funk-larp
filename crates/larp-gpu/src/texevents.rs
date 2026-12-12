@@ -461,6 +461,11 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// The heap of the layer's texture pools its texture was placed in
+    /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
+    /// its own, or not made yet). For the heaps' compaction (`crate::mips`
+    /// `compact`, LarpCity PR #5691 via VODKA v0.6.0 Wave 3).
+    heap: AtomicU64,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -632,9 +637,15 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted {
+        Some(Self::described(desc, shape.desc, kind))
+    }
+
+    /// Of host description `desc` and title description `title`, not made
+    /// yet (no device asked: the registry's tests make them so).
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+        Hosted {
             desc,
-            title: shape.desc,
+            title,
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -645,9 +656,56 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
+            heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        }
+    }
+
+    /// A copy of this one in `texture` (`bytes` on the card, placed in a
+    /// fuller heap by `crate::texheap::relocate`, in the copy-destination
+    /// state): the same description and resting state, made already, never
+    /// drained. `crate::mips` copies every level into it and shows it in
+    /// this one's place. (LarpCity PR #5691: heap compaction.)
+    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        Arc::new(Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: self.rest,
+            heap: AtomicU64::new(heap),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
+    }
+
+    /// The heap of the layer's pools its texture lies in; 0: none.
+    /// (LarpCity PR #5691: heap compaction.)
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap.load(Relaxed)
+    }
+
+    /// Its first drain's copy is behind every list: what is in it now is
+    /// on the card for any copy out of it. (LarpCity PR #5691.)
+    pub(crate) fn settled(&self) -> bool {
+        self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -772,6 +830,8 @@ impl Hosted {
         sized[1].fetch_add(bytes, Relaxed);
         MADE[self.kind].fetch_add(1, Relaxed);
         MADE_BY[by as usize].fetch_add(1, Relaxed);
+        // For the heaps' compaction (`crate::mips` `compact`, LarpCity PR #5691).
+        self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
         Some((texture, bytes))
     }
 
@@ -876,22 +936,24 @@ struct Registry {
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    // Slot and handle lookups are exact (VODKA v0.6.2): only `entries` and
+    // `by_address` need ordered ranges, for released address intervals.
+    by_handle: crate::host::FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: crate::host::FastMap<u64, u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: crate::host::FastMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    waiting: crate::host::FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -901,12 +963,36 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        // A mip change mostly makes the same slot again at the same address
+        // (VODKA v0.6.2 `bc10254`): the reverse index and its allocation are
+        // kept, with the same result as `forget_slot` then a push.
+        if let Some(old) = self.by_handle.get_mut(&handle)
+            && old.address == at
+            && let Some(slots) = self.by_address.get_mut(&at)
+            && let Some(i) = slots.iter().position(|(slot, _)| *slot == handle)
+        {
+            *old = shown;
+            if !Arc::ptr_eq(&slots[i].1, hosted) {
+                slots[i].1 = hosted.clone();
+            }
+            // Last, as a push would leave it: the next drain remakes the
+            // other slots there in the same order as before.
+            if i + 1 < slots.len() {
+                slots[i..].rotate_left(1);
+            }
+            self.lingering.remove(&handle);
+            return;
+        }
+        self.forget_slot(handle);
+        self.by_handle.insert(handle, shown);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -1762,11 +1848,17 @@ impl Found {
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
     let address = address(desc);
+    find_entry(r.entries.get(&address), address, crate::resource::placed_desc_key(resource), desc)
+}
+
+/// [`find`] on the entry at `address` already looked up (`entry`): [`hold`]
+/// judges and makes the slot from the same lookup (VODKA v0.6.2 `bc10254`).
+/// A matching entry can still give a refused view, which is kept.
+fn find_entry(entry: Option<&Entry>, address: u64, key: [u32; 14], desc: &[u32; 16]) -> Found {
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
-    let key = crate::resource::placed_desc_key(resource);
-    let e = match r.entries.get(&address) {
+    let e = match entry {
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
@@ -2133,7 +2225,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
-        let texture = find(r, view);
+        // (One lookup of the entry for both, VODKA v0.6.2.)
+        let entry = r.entries.get(&address);
+        let texture = find_entry(entry, address, new_key, desc);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -2141,7 +2235,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -5193,5 +5287,66 @@ mod slots_showing_and_early_tests {
         assert_eq!(make_early_counted(&early, &track, &undrained, || Some(99)), MadeEarly::Already);
         track.drained(&undrained);
         assert_eq!(undrained.get(), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod registry_show_tests {
+    use super::*;
+
+    /// A slot made again at the same address keeps its place in the reverse
+    /// index (VODKA v0.6.2 `bc10254`): its view and texture are updated,
+    /// the texture it showed before is let go, the order of the other slots
+    /// there is as a forget and a push would leave it, and a move to another
+    /// address still goes the slow way.
+    #[test]
+    fn rebind_updates_the_resource_and_view_without_losing_other_slots() {
+        let mut registry = Registry::default();
+        let make = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
+        let (first, second) = (make(), make());
+        let show = |r: &mut Registry, slot, address, level, hosted: &Arc<Hosted>| {
+            let mut desc = [0; 16];
+            desc[10] = address;
+            desc[4] = level;
+            let view = View::Placed(false, [0; 14], desc);
+            let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
+            r.show(slot, &view, &found);
+        };
+        show(&mut registry, 1, 4096, 0, &first);
+        show(&mut registry, 1, 4096, 1, &second);
+        assert_eq!(registry.by_handle[&1].view[4], 1);
+        assert_eq!(registry.by_address[&4096].len(), 1);
+        assert!(Arc::ptr_eq(&registry.by_address[&4096][0].1, &second));
+        assert_eq!(Arc::strong_count(&first), 1);
+        show(&mut registry, 2, 4096, 0, &first);
+        show(&mut registry, 1, 4096, 2, &first);
+        assert_eq!(registry.by_handle[&1].view[4], 2);
+        assert_eq!(collect_slots_showing(&[4096], &registry.by_address), [2, 1]);
+        assert!(Arc::ptr_eq(&registry.by_address[&4096][1].1, &first));
+        assert_eq!(Arc::strong_count(&second), 1);
+        show(&mut registry, 1, 8192, 0, &first);
+        assert_eq!(registry.by_address[&4096][0].0, 2);
+        assert_eq!(registry.by_address[&8192][0].0, 1);
+        registry.forget_slot(1);
+        assert!(!registry.by_address.contains_key(&8192));
+        assert_eq!(registry.by_handle.len(), 1);
+    }
+
+    /// The fast path leaves no lingering record behind, as `forget_slot`
+    /// would not.
+    #[test]
+    fn rebind_at_the_same_address_clears_a_lingering_slot() {
+        let mut registry = Registry::default();
+        let hosted = Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
+        let mut desc = [0; 16];
+        desc[10] = 4096;
+        let view = View::Placed(false, [0; 14], desc);
+        let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
+        registry.show(1, &view, &found);
+        let shown = Shown { address: 4096, key: [0; 14], view: [0; 10] };
+        registry.lingering.insert(1, (shown, hosted.clone()));
+        registry.show(1, &view, &found);
+        assert!(registry.lingering.is_empty());
+        assert_eq!(registry.by_address[&4096].len(), 1);
     }
 }

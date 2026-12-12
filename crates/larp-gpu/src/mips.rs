@@ -539,9 +539,89 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in order. A burst has its
+/// textures made by helpers while the drain records ([`prepare_burst`]).
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    prepare_burst(&ops);
+    ops
+}
+
+/// The least textures not made yet in one drain for [`prepare_burst`] to
+/// help with.
+const BURST_MIN: usize = 64;
+
+/// Helps the drain (`Host::mips_send`) through a large burst (a camera cut,
+/// a zoom: hundreds of changes at once) without making every texture on its
+/// own thread while the road's levels wait behind them (the 144p roads of
+/// a fast drive): helper threads make the textures not made yet, from the
+/// back, while the drain visits the ops front to back. `Hosted::texture`
+/// makes each once (`OnceLock`: a drain that reaches one a helper is making
+/// waits for that making), so the drain still resolves every texture itself
+/// and owns the order of the commands. A full queue, no helper thread, or a
+/// small CPU leaves the rest to the drain, as before. Adapted from LarpCity
+/// `#5698` via VODKA v0.6.2 `bc10254`.
+pub(crate) fn prepare_burst(ops: &[Op]) {
+    if ops.len() < BURST_MIN {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    let mut note = |h: &Arc<Hosted>| {
+        if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
+            pending.push(h.clone());
+        }
+    };
+    for op in ops.iter().rev() {
+        match op {
+            Op::Copy { from, into, .. } => {
+                note(into);
+                note(from);
+            }
+            Op::Upload { into, .. } => note(into),
+            Op::Shows { hosted, .. } => note(hosted),
+        }
+    }
+    if pending.len() < BURST_MIN {
+        return;
+    }
+    static HELPERS: std::sync::OnceLock<Vec<Ahead<Vec<Arc<Hosted>>>>> = std::sync::OnceLock::new();
+    let helpers = HELPERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (0..burst_workers(cpus))
+            .filter_map(|_| {
+                Ahead::start("larp-mips-burst", 1, |batch: Vec<Arc<Hosted>>| {
+                    for h in batch {
+                        let _ = h.texture(crate::texevents::Maker::Drain);
+                    }
+                })
+            })
+            .collect()
+    });
+    if helpers.is_empty() {
+        return;
+    }
+    // The drain takes a share too (the front): it reaches those first.
+    let share = pending.len().div_ceil(helpers.len() + 1);
+    for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
+        let _ = helper.give(chunk.to_vec());
+    }
+}
+
+/// Burst helpers for `cpus` logical processors: half less one, at most
+/// three, so the title's threads and the drain keep their cores.
+fn burst_workers(cpus: usize) -> usize {
+    (cpus / 2).saturating_sub(1).min(3)
+}
+
+#[test]
+fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
+    assert_eq!(burst_workers(1), 0);
+    assert_eq!(burst_workers(2), 0);
+    assert_eq!(burst_workers(4), 1);
+    assert_eq!(burst_workers(6), 2);
+    assert_eq!(burst_workers(12), 3);
+    assert_eq!(burst_workers(64), 3);
 }
 
 /// One copy step of `Host::mips_send`, its textures resolved to their
@@ -1928,6 +2008,32 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_named(frame, name)
+    }
+
+    /// The kept textures `which` picks leave the store (counted, as
+    /// [`Store::drop_oldest`]'s): how many. (LarpCity PR #5691: heap
+    /// compaction.)
+    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let picked: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = 0;
+        for since in picked {
+            if let Some(name) = self.kept.remove(&since) {
+                self.drop_named(frame, name);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
+    /// (counted): its bytes.
+    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2016,6 +2122,253 @@ pub(crate) fn submission() {
         return;
     }
     with_mips(|m| m.store.trim());
+    if compact_enabled() {
+        check_compaction();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compaction. (LarpCity PR #5691, via VODKA v0.6.0 Wave 3 / 3.1.)
+//
+// A heap of the host textures' pools goes back to the system only when it is
+// empty (`crate::texheap`), and the title's streamed textures come and go a
+// few megabytes at a time: after a while of streaming most heaps hold a few
+// textures each, and the free space between them is the card's memory held
+// for nothing (on a 10 GB card that is what drives the use past the budget
+// minutes into a drive, and WDDM then pages the frame's own resources). So
+// while the card is within [`COMPACT_NEAR`] of its target and the pools'
+// free space is past their slack (`crate::texheap::compaction_wanted`), the
+// textures of the heaps that hold least (at most half their size,
+// `crate::texheap::sparse`) are moved into the free space of fuller heaps, a
+// few each frame: kept ones (`Store::kept`) are dropped, shown ones copied on
+// the card, bit for bit, into a texture placed there
+// (`crate::texheap::relocate`, never a new heap) which the handles showing
+// them show from then on, as a change's texture is (the copy and the
+// exchange are one with a change's: [`exchange`], `Host::mips_send`). The
+// texture left is retired as any texture a handle stops showing. A heap
+// whose textures are all gone is the allocator's to give back. Nothing is
+// thinned or scaled: a moved texture is the same texture.
+//
+// What is moved: a handle's shown texture once its first drain's copy is
+// behind every list (`Hosted::settled`), with no change of the handle open,
+// and every user of it a handle that shows it (the store's count). A loaded
+// handle's texture is moved only while no resource object of the layer's
+// holds it and its upload has gone. Textures of several planes stay.
+//
+// `LARP_COMPACT_TEXTURES=0` opts out (A/B), `=always` runs it without the
+// pressure gate (diagnostics).
+
+/// The most bytes and textures moved at one look.
+const COMPACT_MOST_BYTES: u64 = 32 << 20;
+const COMPACT_MOST_TEXTURES: usize = 48;
+/// The most sparse heaps looked at, and what a heap holds at most to be one
+/// (thousandths of its size).
+const COMPACT_HEAPS: usize = 64;
+const SPARSE_MILLI: u64 = 500;
+/// Relocations refused in a look before it ends (no room in fuller heaps).
+const COMPACT_MOST_REFUSED: u32 = 4;
+/// How near the card's target the use must be for the heaps to be looked
+/// at (VODKA Wave 3.1): a card with room never pays for the walk.
+const COMPACT_NEAR: u64 = 256 << 20;
+
+/// Since the start: textures moved and their bytes, kept ones dropped from
+/// sparse heaps, moves refused.
+static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `LARP_COMPACT_TEXTURES`: unset, on under pressure; `0`, off; `always`,
+/// on without the pressure gate. Read once.
+fn compact_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_compact_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
+}
+
+fn parse_compact_mode(v: Option<&str>) -> u8 {
+    match v.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => 0,
+        Some(v) if v.eq_ignore_ascii_case("always") => 2,
+        _ => 1,
+    }
+}
+
+fn compact_enabled() -> bool {
+    compact_mode() != 0
+}
+
+/// The subresources of a texture of `desc` with one plane; none for a format
+/// of several planes (depth with stencil, video) or several samples.
+fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels) * slices)
+}
+
+/// Whether the heaps are looked at this frame, and if so whether the card is
+/// past its target: `figures` the card's use and target. Heap statistics
+/// take the allocator's locks, so pressure is checked first.
+fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
+    match figures {
+        Some((used, target)) if always || used > target.saturating_sub(COMPACT_NEAR) => Some(used > target),
+        _ if always => Some(false),
+        _ => None,
+    }
+}
+
+/// Samples the pools under pressure and moves a few textures; never waits
+/// for the handles' lock (a worker publishing a change keeps it: the next
+/// frame looks again).
+fn check_compaction() {
+    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let Some(card_over) = compaction_pressure(figures, compact_mode() == 2) else { return };
+    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
+    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+        return;
+    }
+    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    if sparse.is_empty() || free == 0 {
+        return;
+    }
+    if let Ok(mut guard) = MIPS.try_lock()
+        && let Some(m) = guard.as_mut()
+    {
+        compact(m, &sparse);
+    }
+}
+
+fn compact(m: &mut Mips, sparse: &[u64]) {
+    let Some(host) = crate::host::host() else { return };
+    let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
+    // Kept textures there go first: nothing shows them.
+    let frame = crate::frame::current();
+    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
+    COMPACTED[2].fetch_add(dropped, Relaxed);
+    // The shown textures there, by texture: the handles showing each.
+    struct Group {
+        rank: usize,
+        hosted: Arc<Hosted>,
+        name: Option<Name>,
+        handles: Vec<u64>,
+    }
+    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
+    let mut blocked: std::collections::HashSet<*const Hosted> = std::collections::HashSet::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let Some(at) = rank(hosted.heap()) else { continue };
+        let key = Arc::as_ptr(hosted);
+        let movable = r.changes.is_empty()
+            && hosted.settled()
+            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
+        if !movable {
+            blocked.insert(key);
+            continue;
+        }
+        let handle = handle_of(index as u32, slot.generation);
+        groups
+            .entry(key)
+            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .handles
+            .push(handle);
+    }
+    let mut order: Vec<Group> = groups
+        .into_iter()
+        .filter(|(key, g)| {
+            !blocked.contains(key)
+                && match g.name {
+                    // Every user of it shows it: no open change took it.
+                    Some(name) => m
+                        .store
+                        .by_name
+                        .get(&name)
+                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+                    None => g.handles.len() == 1,
+                }
+        })
+        .map(|(_, g)| g)
+        .collect();
+    order.sort_by_key(|g| g.rank);
+    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    for g in order {
+        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+            break;
+        }
+        let Some(old) = g.hosted.made() else { continue };
+        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            refused += 1;
+            COMPACTED[3].fetch_add(1, Relaxed);
+            continue;
+        };
+        let new = g.hosted.moved(texture, size);
+        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+        for &handle in &g.handles {
+            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+            let Some((first, shape, _)) = r.shown.clone() else { continue };
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            r.shown = Some((first, shape, new.clone()));
+        }
+        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        {
+            s.hosted = new;
+        }
+        moved += 1;
+        bytes += size;
+    }
+    COMPACTED[0].fetch_add(moved as u64, Relaxed);
+    COMPACTED[1].fetch_add(bytes, Relaxed);
+}
+
+/// The compaction since the start (the budget's line, `crate::cardmem`):
+/// textures moved, their bytes, kept textures dropped from sparse heaps,
+/// moves refused for room.
+pub(crate) fn compacted() -> [u64; 4] {
+    std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::{COMPACT_NEAR, compaction_pressure, parse_compact_mode};
+
+    #[test]
+    fn heap_scans_require_pressure_or_an_explicit_override() {
+        let target = 8u64 << 30;
+        assert_eq!(compaction_pressure(None, false), None);
+        assert_eq!(compaction_pressure(None, true), Some(false));
+        assert_eq!(compaction_pressure(Some((target - COMPACT_NEAR, target)), false), None);
+        assert_eq!(compaction_pressure(Some((target - COMPACT_NEAR + 1, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
+        // A tiny target never underflows into "always under pressure".
+        assert_eq!(compaction_pressure(Some((0, 1 << 20)), false), None);
+    }
+
+    #[test]
+    fn compaction_is_on_by_default_and_can_be_switched() {
+        assert_eq!(parse_compact_mode(None), 1);
+        assert_eq!(parse_compact_mode(Some("")), 1);
+        assert_eq!(parse_compact_mode(Some(" 0 ")), 0);
+        assert_eq!(parse_compact_mode(Some("OFF")), 0);
+        assert_eq!(parse_compact_mode(Some("always")), 2);
+    }
 }
 
 /// Textures that wait to be made early, or made early wait for their drain,
