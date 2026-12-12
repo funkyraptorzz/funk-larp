@@ -755,6 +755,27 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    // A console wave64 compute program on a host that runs the console's waves (64 lanes,
+    // AMD) refused where not every lane runs: once more without its early-outs, then
+    // without its skips, as the 32-lane forms below do. Both forms are the program as it
+    // is (EXEC still masks every vector instruction and effect, and a wave with no lane
+    // left walks the region inert), so the cross-lane code then sits where every lane
+    // runs. Only for programs that do not translate otherwise; every other program's
+    // translation stays as it was, and a 32-lane host (NVIDIA) never takes it. Without
+    // this, such programs (`b22a16a178976e1b`, `a26a38d61f256901`: facial animation
+    // skinning) were dropped on such a host (MiniXS 49c61a8).
+    if wave64_host_retries(host_uses_wave32(), native.stage, native.wave64, &original) {
+        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
+            let Some(p) = form else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(io) = io::raise(&p, native) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+            let again = emit_program(c, native, &p, &st, &io, &res);
+            if again.is_ok() {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -991,6 +1012,46 @@ fn emit_forms(
         r => r,
     }
     .map(|(shader, _)| shader)
+}
+
+/// Whether [`emit_forms`] retries a refused program without its early-outs and skips on a
+/// host that runs 64-lane waves (AMD): a console wave64 compute program refused where not
+/// every lane runs ([`lower::needs_every_lane`]). Never on a 32-lane host (NVIDIA), never for
+/// another stage or a 32-lane program, and never for one that translated.
+fn wave64_host_retries<T>(wave32_host: bool, stage: HwStage, wave64: bool, original: &Result<T, ShaderError>) -> bool {
+    !wave32_host
+        && stage == HwStage::Cs
+        && wave64
+        && matches!(original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+}
+
+#[cfg(test)]
+mod wave64_host_retry_tests {
+    use super::{HwStage, ShaderError, wave64_host_retries};
+
+    const LANES: &str = "wave reduction where not every lane runs";
+
+    fn refused(what: &'static str) -> Result<(), ShaderError> {
+        Err(ShaderError::Unsupported { offset: 0, what })
+    }
+
+    #[test]
+    fn a_wave64_compute_program_refused_where_not_every_lane_runs_is_retried_on_a_64_lane_host() {
+        assert!(wave64_host_retries(false, HwStage::Cs, true, &refused(LANES)));
+    }
+
+    #[test]
+    fn a_32_lane_host_never_retries_so_nvidia_translations_stay_as_they_were() {
+        assert!(!wave64_host_retries(true, HwStage::Cs, true, &refused(LANES)));
+    }
+
+    #[test]
+    fn other_stages_32_lane_programs_other_refusals_and_successes_are_not_retried() {
+        assert!(!wave64_host_retries(false, HwStage::Ps, true, &refused(LANES)));
+        assert!(!wave64_host_retries(false, HwStage::Cs, false, &refused(LANES)));
+        assert!(!wave64_host_retries(false, HwStage::Cs, true, &refused("an unknown instruction")));
+        assert!(!wave64_host_retries(false, HwStage::Cs, true, &Ok::<(), ShaderError>(())));
+    }
 }
 
 #[cfg(test)]
