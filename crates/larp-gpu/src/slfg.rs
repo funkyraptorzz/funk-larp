@@ -1049,32 +1049,173 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
-/// After the present: what DLSS-G says it showed.
+/// After the present: what DLSS-G says it showed, and the stuck / focus
+/// recovery ([`Stuck`]).
 pub(crate) fn after_present() {
     if !live() {
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
+    let Some(functions) = FUNCTIONS.get() else { return };
+    let Some(get_state) = functions.dlssg_get_state else { return };
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fg) = guard.as_mut().filter(|s| s.on) else {
+        // Off (a menu, a load, untagged frames): nothing to recover, and a
+        // focus change seen meanwhile needs no re-arm (the next switch on
+        // is a fresh one).
+        held_stuck().was_focused = window_focused();
         return;
-    }
+    };
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
-        return;
+    // A failing slDLSSGGetState still feeds the stuck recovery (as one frame
+    // shown), rather than silently bypassing it (VODKA #205).
+    let presented = if code == 0 { state.num_frames_actually_presented } else { 1 };
+    if code == 0 {
+        FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+        SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+        let before = FG_STATUS.swap(state.status, Relaxed);
+        if state.status != before {
+            tracing::warn!(
+                status = format_args!("{:#x}", state.status),
+                "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+            );
+        }
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
-    SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
-    let before = FG_STATUS.swap(state.status, Relaxed);
-    if state.status != before {
-        tracing::warn!(
-            status = format_args!("{:#x}", state.status),
-            "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
-        );
+    let rearm = held_stuck().step(window_focused(), presented, std::time::Instant::now());
+    let Some(why) = rearm else { return };
+    let Some(set_options) = functions.dlssg_set_options else { return };
+    // Off now; the next tagged present's `switch` sees `on != state.on` and
+    // switches DLSS-G on again a frame later, so slDLSSGSetOptions is never
+    // given twice on one frame (VODKA #227).
+    let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    // SAFETY: filled options for viewport 0, on the presenting thread.
+    let code = unsafe { set_options(&viewport, &options) };
+    let ok = code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM;
+    if ok {
+        fg.on = false;
+        fg.generated = 0;
+        fg.previous_sizes = None;
+        FG_PER.store(1, Relaxed);
     }
+    tracing::warn!(
+        reason = why.name(),
+        status = format_args!("{:#x}", state.status),
+        presented,
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation {}",
+        if ok { "re-armed (on again at the next tagged present)" } else { "re-arm refused" }
+    );
+}
+
+/// Whether the foreground window is one of this process's (true where none
+/// is reported, as DWM does around Alt-Tab and the secure desktop).
+fn window_focused() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window.
+    unsafe {
+        let window = GetForegroundWindow();
+        window.is_invalid() || (GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id())
+    }
+}
+
+/// Presents in a row with DLSS-G on (and focused) that show one frame each
+/// before it is switched off to be switched on again.
+const STUCK_AFTER: u32 = 90;
+/// Such re-arms before waiting [`STUCK_COOLDOWN`] for the next.
+const STUCK_TRIES: u32 = 3;
+/// After [`STUCK_TRIES`], the wait before re-arming again: 30 fps map and
+/// pause screens, or transient SDK errors, otherwise leave DLSS-G stuck at
+/// one frame a present until an Alt-Tab (VODKA #67 / #205).
+const STUCK_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Why DLSS-G is re-armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rearm {
+    /// The window has focus again (DWM pauses DLSS-G pacing while it has not).
+    FocusRegained,
+    /// [`STUCK_AFTER`] presents showed one frame each.
+    Stuck,
+    /// [`STUCK_COOLDOWN`] passed since the last of [`STUCK_TRIES`].
+    Cooldown,
+}
+
+impl Rearm {
+    fn name(self) -> &'static str {
+        match self {
+            Rearm::FocusRegained => "window focus regained",
+            Rearm::Stuck => "one frame shown a present for too long",
+            Rearm::Cooldown => "cooldown elapsed after stuck re-arms",
+        }
+    }
+}
+
+/// The stuck DLSS-G recovery of VODKA's Streamline path (`4da4a90`,
+/// `bc10254`): on, yet showing one frame a present for [`STUCK_AFTER`]
+/// presents in a row while focused, it is re-armed, at most [`STUCK_TRIES`]
+/// times, then again each [`STUCK_COOLDOWN`]; and re-armed when the window
+/// regains focus.
+struct Stuck {
+    count: u32,
+    tries: u32,
+    last_retry: Option<std::time::Instant>,
+    was_focused: bool,
+}
+
+impl Stuck {
+    const fn new() -> Self {
+        Stuck { count: 0, tries: 0, last_retry: None, was_focused: true }
+    }
+
+    /// One present with DLSS-G on, `presented` frames shown for it.
+    fn step(&mut self, focused: bool, presented: u32, now: std::time::Instant) -> Option<Rearm> {
+        let regained = focused && !self.was_focused;
+        self.was_focused = focused;
+        if regained {
+            self.count = 0;
+            self.tries = 0;
+            self.last_retry = None;
+            return Some(Rearm::FocusRegained);
+        }
+        if presented >= 2 {
+            self.count = 0;
+            self.tries = 0;
+            self.last_retry = None;
+            return None;
+        }
+        if !focused {
+            // Never burn tries while DWM pauses the pacing.
+            self.count = 0;
+            return None;
+        }
+        if self.tries < STUCK_TRIES {
+            self.count += 1;
+            if self.count >= STUCK_AFTER {
+                self.count = 0;
+                self.tries += 1;
+                self.last_retry = Some(now);
+                return Some(Rearm::Stuck);
+            }
+            return None;
+        }
+        if self.last_retry.is_none_or(|t| now.saturating_duration_since(t) >= STUCK_COOLDOWN) {
+            self.count = 0;
+            self.tries = 0;
+            self.last_retry = Some(now);
+            return Some(Rearm::Cooldown);
+        }
+        None
+    }
+}
+
+static STUCK: Mutex<Stuck> = Mutex::new(Stuck::new());
+
+fn held_stuck() -> std::sync::MutexGuard<'static, Stuck> {
+    STUCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Before the swap chain's buffers are made again: frame generation off
@@ -1175,6 +1316,49 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
         assert!(same_path(&paths[1], dlss));
+    }
+
+    #[test]
+    fn stuck_dlssg_rearms_after_90_single_frame_presents_then_after_cooldown() {
+        let t0 = std::time::Instant::now();
+        let mut s = Stuck::new();
+        for tries in 1..=STUCK_TRIES {
+            for _ in 1..STUCK_AFTER {
+                assert_eq!(s.step(true, 1, t0), None);
+            }
+            assert_eq!(s.step(true, 1, t0), Some(Rearm::Stuck), "try {tries}");
+        }
+        // Tries spent: nothing until the cooldown has passed (the 30 fps map).
+        for _ in 0..STUCK_AFTER * 2 {
+            assert_eq!(s.step(true, 1, t0 + STUCK_COOLDOWN / 2), None);
+        }
+        assert_eq!(s.step(true, 1, t0 + STUCK_COOLDOWN), Some(Rearm::Cooldown));
+        // Re-armed with fresh tries.
+        for _ in 1..STUCK_AFTER {
+            assert_eq!(s.step(true, 0, t0 + STUCK_COOLDOWN), None);
+        }
+        assert_eq!(s.step(true, 0, t0 + STUCK_COOLDOWN), Some(Rearm::Stuck));
+    }
+
+    #[test]
+    fn stuck_dlssg_counter_resets_on_generated_frames_and_ignores_unfocused_presents() {
+        let t0 = std::time::Instant::now();
+        let mut s = Stuck::new();
+        for _ in 1..STUCK_AFTER {
+            assert_eq!(s.step(true, 1, t0), None);
+        }
+        assert_eq!(s.step(true, 3, t0), None, "3x shown: healthy");
+        for _ in 1..STUCK_AFTER {
+            assert_eq!(s.step(true, 1, t0), None);
+        }
+        // Unfocused (Alt-Tab): DWM pauses pacing, never a try burnt.
+        for _ in 0..STUCK_AFTER * 3 {
+            assert_eq!(s.step(false, 1, t0), None);
+        }
+        assert_eq!(s.tries, 0);
+        // Focus back: re-armed at once.
+        assert_eq!(s.step(true, 1, t0), Some(Rearm::FocusRegained));
+        assert_eq!(s.step(true, 1, t0), None);
     }
 
     #[test]

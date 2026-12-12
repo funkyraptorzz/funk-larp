@@ -63,9 +63,19 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed)
-        && (crate::dlssfg::generated_each() != 0
-            || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
+    !OFF.load(Ordering::Relaxed) && generating(crate::dlssfg::generated_each(), streamline_asked(), crate::xefg::presents())
+}
+
+fn streamline_asked() -> bool {
+    crate::slfg::live() && crate::dlssfg::asked_count() != 0
+}
+
+/// Whether a generator that reads the colour without the interface runs:
+/// larp's own (NGX DLSS-G, or FSR FG through `crate::fsrfg`, either one
+/// counted in `generated_each`), Streamline's DLSS-G, or Intel's XeSS FG
+/// swap chain (`crate::xefg`).
+fn generating(generated_each: u32, streamline: bool, xefg: bool) -> bool {
+    generated_each != 0 || streamline || xefg
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -343,4 +353,18 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generating;
+
+    #[test]
+    fn hudless_capture_runs_for_every_generator_that_reads_it() {
+        assert!(!generating(0, false, false), "no generator");
+        assert!(generating(1, false, false), "larp NGX DLSS-G or FSR FG");
+        assert!(generating(3, false, false), "multi-frame");
+        assert!(generating(0, true, false), "Streamline DLSS-G");
+        assert!(generating(0, false, true), "Intel XeSS FG swap chain");
+    }
 }
