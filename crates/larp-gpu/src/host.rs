@@ -19025,6 +19025,15 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// Whether the host GPU adapter is an AMD RDNA 4 GPU (`0x1002:0x75xx`,
+    /// RX 9000 / Radeon AI PRO R9000 series).
+    pub(crate) fn is_amd_rdna4(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x1002 && (d.DeviceId & 0xFF00) == 0x7500)
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter

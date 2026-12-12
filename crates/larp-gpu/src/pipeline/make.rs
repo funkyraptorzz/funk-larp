@@ -2986,12 +2986,35 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
+    let windows_amd_rdna4 = is_windows_amd_rdna4();
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => {
+            let cap = if windows_amd_rdna4 { WIN_AMD_BUSY_CAP } else { usize::MAX };
+            (default.min(cap), hold_workers_for(logical, ram_gib).min(cap))
+        }
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        ram_gib = ?ram_gib,
+        windows_amd_rdna4,
+        "host pipeline workers: started"
+    );
     (workers, while_held)
+}
+
+/// Maximum default warmup workers on native Windows AMD RDNA 4 (`0x1002:0x75xx` /
+/// RX 9000 series), avoiding `amdxc64.dll` parallel compiler crashes/hangs unless
+/// overridden via `LARP_PRELOAD_THREADS`.
+const WIN_AMD_BUSY_CAP: usize = 4;
+
+fn is_windows_amd_rdna4() -> bool {
+    static IS_WINDOWS_AMD_RDNA4: OnceLock<bool> = OnceLock::new();
+    *IS_WINDOWS_AMD_RDNA4.get_or_init(|| {
+        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd_rdna4())
+    })
 }
 
 /// Windows system memory status (`GlobalMemoryStatusEx`).
@@ -3132,10 +3155,16 @@ fn worker_stack() -> Option<usize> {
 
 /// Whether pipeline worker `index` should offload onto overflow cores
 /// (Intel E-cores / secondary Ryzen CCD): only in-world workers (`0..in_world_cap`)
-/// outside `LARP_PRELOAD=1` runs, so menu/loading warmup and preload bursts keep
-/// full multi-core throughput across all fast + overflow cores (MiniXS `c057e8c`).
+/// outside `LARP_PRELOAD=1` runs, and only after startup/menu bulk compilation
+/// finishes (`should_offload_now`), so first-run and menu warmup bursts keep
+/// full multi-core throughput across all P + E cores.
 fn offload_worker(index: usize, in_world_cap: usize, preload: bool) -> bool {
     !preload && index < in_world_cap
+}
+
+/// Defers E-core/overflow-core offloading until startup/menu compilation is over.
+fn should_offload_now(index: usize, in_world_cap: usize, preload: bool, warm_done: bool, bulk: bool) -> bool {
+    offload_worker(index, in_world_cap, preload) && warm_done && !bulk
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -3153,9 +3182,7 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     register_worker(i);
-                    if offload_worker(i, steady, preload) {
-                        crate::host::background_thread();
-                    }
+                    let mut offloaded = false;
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -3200,6 +3227,14 @@ fn workers() -> bool {
                             set_own_thread_priority(normal);
                         });
                         crate::cpus::bulk_thread("pipeline makers");
+                        if !offloaded {
+                            let warm_done = crate::cpus::WARM_OVER.load(Ordering::Relaxed)
+                                || PHASES_DONE.load(Ordering::Relaxed);
+                            if should_offload_now(i, steady, preload, warm_done, bulk_building()) {
+                                crate::host::background_thread();
+                                offloaded = true;
+                            }
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
@@ -4059,6 +4094,13 @@ mod tests {
         assert!(!offload_worker(15, 3, false));
         assert!(!offload_worker(0, 3, true));
         assert!(!offload_worker(2, 3, true));
+        // Startup/menu bulk compile keeps all workers across P + E cores;
+        // offloading begins only after warm-up finishes and bulk is over.
+        assert!(!should_offload_now(0, 8, false, false, true));
+        assert!(!should_offload_now(0, 8, false, false, false));
+        assert!(!should_offload_now(0, 8, false, true, true));
+        assert!(should_offload_now(0, 8, false, true, false));
+        assert!(!should_offload_now(0, 8, true, true, false));
     }
 
     #[test]

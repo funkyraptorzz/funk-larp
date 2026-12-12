@@ -1332,11 +1332,17 @@ impl Module {
             }
             b
         };
+        let index_kinds = self.heap_index_kinds();
         let mut keys: FxHashMap<Key, usize> = FxHashMap::default();
         let mut values: Vec<Placed> = Vec::new();
         let mut number = vec![None::<usize>; self.insts.len()];
         for &b in &dom.order {
             for &i in &self.blocks[b].body {
+                // Keep non-uniform heap indices (e.g. `getDimensions` handles)
+                // unmerged so AMD's `amdxc64` does not crash (`+0x861b9f`, #1723).
+                if index_kinds[i as usize] & 2 != 0 {
+                    continue;
+                }
                 let Some((target, unused)) = self.descriptor_op(&spans, i) else {
                     continue;
                 };

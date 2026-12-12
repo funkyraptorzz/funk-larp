@@ -686,13 +686,13 @@ fn frame_thread() {
 /// background I/O and cleanup never preempt fast cores.
 pub fn background_thread() {
     match plan() {
-        Plan::Hybrid { e_cores, .. } => {
+        Plan::Hybrid { e_cores, .. } if offload_background_wanted() => {
             let _ = bind_mask(current_thread(), Side::Background, e_cores);
         }
         Plan::BindFast { background: Some(bg), .. } => {
             let _ = bind_mask(current_thread(), Side::Background, bg);
         }
-        Plan::BindFast { background: None, .. } | Plan::Free => {}
+        Plan::Hybrid { .. } | Plan::BindFast { background: None, .. } | Plan::Free => {}
     }
 }
 
