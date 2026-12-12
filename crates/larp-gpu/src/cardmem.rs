@@ -193,6 +193,19 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
+/// The card's room under the target at the last look, in bytes: the target
+/// less the use, 0 past it; `u64::MAX` before a look or where the system
+/// reports no figures ([`room`]).
+static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The card's room under the target as of the last look ([`ROOM`]), without a
+/// look: for a caller under a lock of the title's, which a look (this
+/// module's lock, the system's figures, the heaps' count) must not be taken
+/// under (`crate::pager`'s `#2203` streaming-pause loan).
+pub(crate) fn room() -> u64 {
+    ROOM.load(Relaxed)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -224,6 +237,7 @@ fn refresh_look(l: &mut Look) {
         reserve::looked(host, f.system, f.target());
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -482,10 +496,61 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// Card budget threshold under which [`may_place`] tightens card copy
+/// placement so streamed textures and RT structures keep VRAM room.
+const PLACE_TIGHT_UNDER: u64 = 9 << 30;
+/// Card budget threshold under which active hardware RT tightens
+/// [`may_place`] to `68%` (`9..12 GiB` cards).
+const PLACE_RT_TIGHT_UNDER: u64 = 12 << 30;
+/// Output pixel count above which `< 9 GiB` GPUs reserve extra VRAM headroom
+/// for high-resolution render targets (`1440p`/`4K`) when placing optional
+/// `Pool::Copies` buffers on the card.
+const HIGH_RES_PIXELS: u64 = 2_500_000;
+const BASE_1080P_PIXELS: u64 = 1920 * 1080;
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget` and
+/// whether hardware ray tracing is active:
+/// - `< 9 GiB` + RT ON: `64%`
+/// - `< 9 GiB` + RT OFF: `72%`
+/// - `9..12 GiB` + RT ON: `68%`
+/// - `>= 9 GiB` + RT OFF (or `>= 12 GiB`): `80%`
+pub(crate) fn may_place_cap_with_rt(budget: u64, hw_rt: bool) -> u64 {
+    if budget > 0 && budget < PLACE_TIGHT_UNDER {
+        let pct = if hw_rt { 64 } else { 72 };
+        ((u128::from(budget) * pct) / 100) as u64
+    } else if hw_rt && budget > 0 && budget < PLACE_RT_TIGHT_UNDER {
+        ((u128::from(budget) * 68) / 100) as u64
+    } else {
+        (budget / 10) * 8
+    }
+}
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget`,
+/// whether hardware ray tracing is active, and output `pixels`:
+/// reserves `180 MiB` per extra megapixel above 1080p (up to `1200 MiB`,
+/// floored at `budget / 3`) on `< 9 GiB` GPUs driving `> 2.5 MP`.
+pub(crate) fn may_place_cap_with_rt_res(budget: u64, hw_rt: bool, pixels: u64) -> u64 {
+    let base = may_place_cap_with_rt(budget, hw_rt);
+    if budget > 0 && budget < PLACE_TIGHT_UNDER && pixels > HIGH_RES_PIXELS {
+        let extra_px = pixels.saturating_sub(BASE_1080P_PIXELS);
+        let rt_reserve = ((u128::from(extra_px) * (180u128 << 20)) / 1_000_000)
+            .min(1200u128 << 20) as u64;
+        let floor = (budget / 3).min(base);
+        base.saturating_sub(rt_reserve).max(floor)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn may_place_cap(budget: u64) -> u64 {
+    may_place_cap_with_rt_res(budget, crate::bvh::hooked(), crate::pager::resolved_output_pixels())
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under [`may_place_cap`] (`64%` on `< 9 GiB` with RT, `72%` on `< 9 GiB`
+/// without RT, `68%` on `9..12 GiB` with RT, `80%` otherwise). Copies are
+/// made as the world loads, before its textures and targets are on the card.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
@@ -500,7 +565,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 fn placement_room_since(f: Figures, placed: u64) -> u64 {
-    (f.budget / 10 * 8).saturating_sub(f.used.saturating_add(placed))
+    may_place_cap(f.budget).saturating_sub(f.used.saturating_add(placed))
 }
 
 fn placement_room() -> u64 {
@@ -705,5 +770,28 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn may_place_cap_scales_by_vram_rt_and_resolution() {
+        const GIB: u64 = 1 << 30;
+        const FHD: u64 = 1920 * 1080;
+        const UHD: u64 = 3840 * 2160;
+        // < 9 GiB at 1080p: 64% RT-on, 72% RT-off.
+        assert_eq!(may_place_cap_with_rt(8 * GIB, true), ((u128::from(8 * GIB) * 64) / 100) as u64);
+        assert_eq!(may_place_cap_with_rt(8 * GIB, false), ((u128::from(8 * GIB) * 72) / 100) as u64);
+        // 9..12 GiB: 68% RT-on, 80% RT-off.
+        assert_eq!(may_place_cap_with_rt(10 * GIB, true), ((u128::from(10 * GIB) * 68) / 100) as u64);
+        assert_eq!(may_place_cap_with_rt(10 * GIB, false), (10 * GIB / 10) * 8);
+        // >= 12 GiB: 80% regardless of RT.
+        assert_eq!(may_place_cap_with_rt(12 * GIB, true), (12 * GIB / 10) * 8);
+        assert_eq!(may_place_cap_with_rt(16 * GIB, true), (16 * GIB / 10) * 8);
+        // < 9 GiB at 4K reserves extra RT/target headroom below the 1080p cap, staying >= budget/3.
+        let cap_8g_1080 = may_place_cap_with_rt_res(8 * GIB, true, FHD);
+        let cap_8g_4k = may_place_cap_with_rt_res(8 * GIB, true, UHD);
+        assert!(cap_8g_4k < cap_8g_1080);
+        assert!(cap_8g_4k >= (8 * GIB) / 3);
+        // >= 9 GiB ignores high-res extra reserve.
+        assert_eq!(may_place_cap_with_rt_res(10 * GIB, true, UHD), may_place_cap_with_rt(10 * GIB, true));
     }
 }

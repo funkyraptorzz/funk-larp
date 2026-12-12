@@ -136,6 +136,37 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
+/// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`: the texture's contents are not kept.
+const BARRIER_FLAG_DISCARD: u32 = 1;
+/// `D3D12_BARRIER_LAYOUT_{DIRECT,COMPUTE}_QUEUE_{COMMON,UNORDERED_ACCESS}`.
+const QUEUE_TWIN_LAYOUTS: [u32; 4] = [18, 20, 24, 26];
+
+/// Whether a depth texture in `layout` may have its colour twin read or
+/// written by shaders (`COMMON` / `UNORDERED_ACCESS`, generic or of a queue).
+fn layout_touches_twin(layout: u32) -> bool {
+    matches!(layout, LAYOUT_COMMON | LAYOUT_UNORDERED_ACCESS) || QUEUE_TWIN_LAYOUTS.contains(&layout)
+}
+
+/// For a barrier of a depth texture with a colour twin from layout `from`
+/// to `to` with texture barrier `flags`: whether the twin needs the entry's
+/// sync and access as a global barrier, and which copy it needs (`Some(true)`
+/// the depth plane into the twin, `HostList::twin_in`; `Some(false)` the twin
+/// back into the plane, `HostList::twin_out`). A discarded or undefined side
+/// has no contents to carry, so no copy is made for it (Vodka).
+fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
+    let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
+    let discarded = flags & BARRIER_FLAG_DISCARD != 0;
+    let copy = if discarded {
+        None
+    } else if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+        Some(true)
+    } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+        Some(false)
+    } else {
+        None
+    };
+    (emit_global, copy)
+}
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -322,13 +353,59 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` covers flattened
+/// `subresource` on a texture of `shape = [mips, slices, planes]`.
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == subresource;
+    }
+    let mip = subresource % mips;
+    let slice = (subresource / mips) % slices;
+    let plane = subresource / (mips * slices);
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
+/// Resolves the current host layout of flattened `subresource` starting from
+/// `initial` and applying barrier `(sub, layout)` entries in recording order.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+        }
+    }
+    Some(layout)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -851,16 +928,18 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            let (emit_global, into_twin) = twin_barrier_actions(from, to, r.flags);
+            if emit_global {
+                // The shaders' unordered access is the twin's, a texture the
+                // entry does not name: its sync and access also as a global
+                // barrier when entering, leaving, or staying in a twin
+                // layout, which orders the twin's writes and reads as the
+                // entry orders the depth texture's.
+                self.take(Global { sync: r.sync, access: r.access });
+            }
+            if let Some(into_twin) = into_twin {
+                self.twins.push((into_twin, at, twin, r.sub));
             }
         }
         self.textures.push(Texture {
@@ -2436,6 +2515,85 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_source_holds_only_compatible_layouts() {
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should allow COPY_SOURCE");
+        }
+        for layout in [
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_COPY_DEST,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED,
+        ] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
+        }
+    }
+
+    #[test]
+    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
+        // 4 mips x 3 array slices x 1 plane (12 subresources total)
+        let shape = [4, 3, 1];
+        let mip2_slice0 = 2; // mip 2, slice 0
+        let mip1_slice2 = 1 + 2 * 4; // mip 1, slice 2 => flattened index 9
+
+        let entries = [
+            // Whole texture starts in shader resource
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            // Transition mip 2, slice 0 (single-subresource index) to render target
+            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            // Transition mips 1..3 of slices 1..3 (range) to UAV
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            // Unrelated transition on slice 0 mip 0 must not overwrite mip 2 or slice 2
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+
+        let rt_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0).unwrap();
+        assert_eq!(rt_layout, LAYOUT_RENDER_TARGET);
+        assert!(!holds(rt_layout, ACCESS_COPY_SOURCE));
+
+        let uav_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2).unwrap();
+        assert_eq!(uav_layout, LAYOUT_UNORDERED_ACCESS);
+        assert!(!holds(uav_layout, ACCESS_COPY_SOURCE));
+
+        // Mip 0, slice 0 was moved to COPY_SOURCE and needs no layout bracket
+        let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
+        assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
+        assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
+
+        // Out-of-bounds subresource returns None
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn twin_barrier_actions_gates_global_and_discard() {
+        // Non-UAV transitions on a depth texture never touch its colour twin.
+        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, 0), (false, None));
+        assert_eq!(twin_barrier_actions(LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, 0), (false, None));
+        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ, 0), (false, None));
+
+        // Entering UNORDERED_ACCESS: global barrier + twin_in unless discarded or UNDEFINED.
+        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, 0), (true, Some(true)));
+        assert_eq!(
+            twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, BARRIER_FLAG_DISCARD),
+            (true, None)
+        );
+        assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
+
+        // Leaving UNORDERED_ACCESS: global barrier + twin_out unless discarded or UNDEFINED.
+        assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, 0), (true, Some(false)));
+        assert_eq!(
+            twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, BARRIER_FLAG_DISCARD),
+            (true, None)
+        );
+        assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
+
+        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
+        assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
+        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
     #[test]

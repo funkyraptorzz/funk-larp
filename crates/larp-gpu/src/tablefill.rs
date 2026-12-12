@@ -26,8 +26,7 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -56,20 +55,10 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 
-struct CachedLayout {
-    header: u64,
-    count: u32,
-    entries: Box<[u32]>,
-}
-
-const LAYOUT_CACHE_LIMIT: usize = 2048;
-
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-    /// Thread-local cache of parsed descriptor table layouts (`(layout, persistent)`).
-    static LAYOUT_CACHE: RefCell<HashMap<(u64, bool), CachedLayout>> = RefCell::new(HashMap::new());
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -134,34 +123,57 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    // SAFETY: a layout the title's fill or table object names, title data that
-    // lives as long as the program or object; +8 holds count (u16) through +15 (u8 CBV count).
-    let header = unsafe { ((layout + 8) as *const u64).read_unaligned() };
-    let hit = LAYOUT_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let entry = cache.get(&(layout, persistent))?;
-        if entry.header == header {
-            out.extend_from_slice(&entry.entries);
-            Some(entry.count)
-        } else {
-            None
-        }
-    });
-    if let Some(count) = hit {
-        return Some(count);
-    }
-    let byte = |off: usize| -> u32 { (header >> (off * 8)) as u32 & 0xFF };
-    let count = (header & 0xFFFF) as u32;
+    let byte = |at: u64| -> usize {
+        // SAFETY: a layout the title's fill or table object names, title
+        // data that lives as long as the program or the object using it.
+        usize::from(unsafe { ((layout + at) as *const u8).read() })
+    };
+    // SAFETY: as above, its slot count.
+    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
-        [(SRV, byte(2) + byte(3)), (UAV, byte(4) + byte(5)), (CBV, byte(7))]
+        [byte(10) + byte(11), byte(12) + byte(13), byte(15)]
     } else {
-        [(SRV, byte(3)), (UAV, byte(5)), (CBV, byte(7))]
+        [byte(11), byte(13), byte(15)]
     };
+    let len = runs.iter().sum::<usize>();
+    if len == 0 {
+        return Some(count);
+    }
+    // Reserve once and validate the whole layout before publishing the
+    // new entries. This keeps per-entry pushes and bounds branches out of
+    // the regular table-build path.
+    let start = out.len();
+    out.reserve(len);
+    let mut spare = &mut out.spare_capacity_mut()[..len];
     let mut at = layout + 24;
-    let start_len = out.len();
-    out.reserve(runs.iter().map(|r| r.1 as usize).sum());
-    for (class, n) in runs {
+    let mut highest = 0;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
+        let (run, rest) = spare.split_at_mut(n);
+        spare = rest;
+        for entry in run {
+            // SAFETY: the layout's `len` words begin at +24.
+            let word = unsafe { (at as *const u32).read_unaligned() };
+            at += 4;
+            let index = word >> 16 & 0x3FF;
+            highest = highest.max(index);
+            entry.write(index | class << CLASS_SHIFT);
+        }
+    }
+    if highest < count {
+        // SAFETY: all `len` entries in the reserved prefix were written.
+        unsafe { out.set_len(start + len) };
+    } else {
+        append_valid_entries(layout, count, runs, out);
+    }
+    Some(count)
+}
+
+/// The malformed layout path compacts the valid entries in the same order.
+#[cold]
+fn append_valid_entries(layout: u64, count: u32, runs: [usize; 3], out: &mut Vec<u32>) {
+    let mut at = layout + 24;
+    for (class, n) in [SRV, UAV, CBV].into_iter().zip(runs) {
         for _ in 0..n {
             // SAFETY: as above, the layout's words.
             let word = unsafe { (at as *const u32).read_unaligned() };
@@ -182,15 +194,39 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
-    let parsed: Box<[u32]> = out[start_len..].into();
-    LAYOUT_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= LAYOUT_CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert((layout, persistent), CachedLayout { header, count, entries: parsed });
-    });
-    Some(count)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {
+        let mut layout = [0u8; 32];
+        layout[8] = 6;
+        layout[11] = 1;
+        layout[13] = 1;
+        layout[26] = 1;
+        layout[30] = 4;
+        let decode = |layout: &[u8], out: &mut Vec<u32>| entries(Described::Transient(layout.as_ptr() as u64), out);
+        let mut decoded = vec![99];
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        let uav = UAV << CLASS_SHIFT;
+        assert_eq!(decoded, [99, 1, uav | 4, 1, uav | 4]);
+
+        decoded.clear();
+        layout[26] = 3;
+        assert_eq!(decode(&layout, &mut decoded), Some(6));
+        assert_eq!(decoded, [3, uav | 4]);
+
+        decoded.clear();
+        layout[8] = 4;
+        layout[11] = 0;
+        layout[13] = 2;
+        assert_eq!(decode(&layout, &mut decoded), Some(4));
+        assert_eq!(decoded, [uav | 3]);
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
