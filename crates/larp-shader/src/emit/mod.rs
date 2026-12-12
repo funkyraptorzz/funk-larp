@@ -127,7 +127,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_nvidia, host_uses_wave32, set_host_intel, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_nvidia, host_uses_wave32, set_host_amd, set_host_intel, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{
@@ -590,8 +590,8 @@ pub fn no_live_quads_key() -> Option<String> {
 /// of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
 /// Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
 fn live_quads_host() -> bool {
-    // `set_host_intel(is_intel())` already accounts for Windows-only.
-    live_quads_host_for(false, lower::host_is_intel(), false)
+    // `set_host_amd` and `set_host_intel` already account for Windows-only.
+    live_quads_host_for(lower::host_is_amd(), lower::host_is_intel(), false)
 }
 
 /// [`live_quads_host`] of a host: whether its card is AMD's, whether Intel's, whether the

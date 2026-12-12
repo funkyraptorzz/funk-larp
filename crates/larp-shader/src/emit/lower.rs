@@ -3323,6 +3323,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel on Windows (`VendorId == 0x8086`),
 /// enabling `LARP_NO_LIVE_QUADS` by default without affecting NVIDIA or AMD.
@@ -3333,6 +3334,17 @@ pub fn set_host_intel(on: bool) {
 /// Whether [`set_host_intel`] said the host GPU is Intel on Windows.
 pub(super) fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU is AMD on Windows (`VendorId == 0x1002`),
+/// enabling `LARP_NO_LIVE_QUADS` and skipping `LARP_DXC_OPT`'s `-early-cse` on `amdxc64`.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_amd`] said the host GPU is AMD on Windows.
+pub(super) fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

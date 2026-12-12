@@ -421,18 +421,28 @@ pub fn rewrap(container: &[u8], bitcode: &[u8]) -> Option<Vec<u8>> {
     Some(super::container::build(&parts))
 }
 
-/// `LARP_DXC_OPT`: on by default when `dxcompiler.dll` and `dxil.dll` are
-/// available; set to `0`, `off`, `false`, or `no` to disable for A/B testing.
+/// `LARP_DXC_OPT`: on by default on NVIDIA when `dxcompiler.dll` and `dxil.dll`
+/// are available; off by default on Windows AMD/Intel hosts so LLVM's `-early-cse`
+/// does not undo `#1723` `heap_index_kinds` guards in `amdxc64.dll`. Set to `1`
+/// or `0` to force on/off explicitly.
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_switch(std::env::var("LARP_DXC_OPT").ok().as_deref()))
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    match *EXPLICIT.get_or_init(|| parse_explicit(std::env::var("LARP_DXC_OPT").ok().as_deref())) {
+        Some(on) => on,
+        None => !super::lower::host_is_amd() && !super::lower::host_is_intel(),
+    }
 }
 
+fn parse_explicit(value: Option<&str>) -> Option<bool> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| !["0", "off", "false", "no"].iter().any(|n| v.eq_ignore_ascii_case(n)))
+}
+
+#[cfg(test)]
 fn parse_switch(value: Option<&str>) -> bool {
-    match value.map(str::trim).filter(|v| !v.is_empty()) {
-        None => true,
-        Some(v) => !["0", "off", "false", "no"].iter().any(|n| v.eq_ignore_ascii_case(n)),
-    }
+    parse_explicit(value).unwrap_or(true)
 }
 
 /// What became of one program ([`optimise_with`]).

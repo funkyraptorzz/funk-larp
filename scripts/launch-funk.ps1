@@ -97,7 +97,11 @@ if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
         if (-not $t) { continue }
-        $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
+        $parts = $t -split '=', 2
+        if ($parts.Count -lt 2) { throw "${ini}: unknown option: $line" }
+        $k = $parts[0].Trim().ToLowerInvariant()
+        $v = $parts[1].Trim().Trim('"').Trim("'").Trim()
+        if ($k -notin @('data_dir', 'cache_dir')) { $v = $v.ToLowerInvariant() }
         if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: unknown option: $line" }
         $opt[$k] = $v
     }
