@@ -380,6 +380,43 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
     looked.iter().find(|d| d.is_dir()).cloned()
 }
 
+/// Replacements explicitly excluded due to known visual regressions (foliage/PBR
+/// mesh vertex explosions, blocky night sky/clouds, and hand-written graphics-stage
+/// replacements bypassing the `#2811` NVIDIA `USER_ZERO` fix). A launcher update
+/// only adds and overwrites files, so stale `.dxil` copies can linger in an
+/// installed folder; skipping them by name keeps the translation in use.
+const RETIRED: &[&str] = &[
+    // Blocky night sky/clouds / bright blocks in nightclub fog (removed in OceanDrive v0.9.28).
+    "6697dff15287e544.compute",
+    // VODKA #16: vertex explosions on palms, plants and ground cover.
+    "adc5c689b0552cc2.mesh",
+    "89a622617919c92a.mesh",
+    "a6a6702e5c2a8ba9.mesh",
+    "b7a81f5b96f4ca93.mesh",
+    // VODKA #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
+    // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
+    // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
+    // flicker, and tree model swapping on NVIDIA). Compute replacements remain active.
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43e24028d4a1faef.pixel",
+    "43fc2af1f70920f1.pixel",
+    "456f02b52910aabc.pixel",
+    "2d0cace65bc05bb2.pixel",
+    "e732a8b4bea4c0dd.vertex",
+    "1d7b30217b395cd8.vertex",
+    "23f70fe3863757dc.vertex",
+    "25ebc92075b62822.vertex",
+    "72c739b61097456d.vertex",
+    "f841ad74ec6e7367.mesh",
+    "5bd95fdec765c0d6.mesh",
+];
+
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -394,6 +431,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
+            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -1391,6 +1432,45 @@ mod tests {
                 nvidia_shadow_policy(H, "compute", Some("0"), Some(drv), true, true, at_ceiling),
                 NvidiaShadowPolicy::SkipByOverride
             );
+        }
+    }
+
+    #[test]
+    fn retired_list_blocks_known_broken_replacements_and_keeps_active_compute() {
+        for name in [
+            "6697dff15287e544.compute.dxil",
+            "89a622617919c92a.mesh.dxil",
+            "adc5c689b0552cc2.mesh.dxil",
+            "a6a6702e5c2a8ba9.mesh.dxil",
+            "b7a81f5b96f4ca93.mesh.dxil",
+            "64ea0f3428db6a24.pixel.dxil",
+            "6539386abadf88c7.pixel.dxil",
+            "43e24028d4a1faef.pixel.dxil",
+            "43fc2af1f70920f1.pixel.dxil",
+            "456f02b52910aabc.pixel.dxil",
+            "2d0cace65bc05bb2.pixel.dxil",
+            "e732a8b4bea4c0dd.vertex.dxil",
+            "1d7b30217b395cd8.vertex.dxil",
+            "23f70fe3863757dc.vertex.dxil",
+            "25ebc92075b62822.vertex.dxil",
+            "72c739b61097456d.vertex.dxil",
+            "f841ad74ec6e7367.mesh.dxil",
+            "5bd95fdec765c0d6.mesh.dxil",
+        ] {
+            assert!(super::retired(name), "{name} should be retired");
+        }
+        for active in [
+            "0908c3a85098c08c.compute.dxil",
+            "2dc364df5d3278b8.compute.dxil",
+            "34fb51b8a0312e82.compute.dxil",
+            "940c2635dc1312f4.compute.dxil",
+            "a25ed0e3d4d521ba.compute.dxil",
+            "b1317a69b11072be.compute.dxil",
+            "eae3498e6553afa8.compute.dxil",
+            "f0c91b4d2578f5bf.compute.dxil",
+            "191ecaed66eea3b1.compute.dxil",
+        ] {
+            assert!(!super::retired(active), "{active} must remain active");
         }
     }
 }

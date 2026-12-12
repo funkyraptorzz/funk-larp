@@ -26,6 +26,7 @@
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -193,6 +194,18 @@ fn replacements() {
     }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    // Debug, release and cross-target builds share this output, even with
+    // separate Cargo target directories. Serialize the freshness check,
+    // publication and stale-output pruning so another build cannot rename or
+    // delete the same DXC staging file.
+    let guard = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(repo.join("target").join("shader-replace.lock"))
+        .expect("open shader replacement build lock");
+    guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     shader_inputs(&shaders, &mut include);
     // The compiler is an input like an include: an output older than the
@@ -201,6 +214,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
+    let mut expected: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -228,7 +242,9 @@ fn replacements() {
                 ));
                 continue;
             }
-            let to = out.join(format!("{name}.{kind}"));
+            let file_name = format!("{name}.{kind}");
+            expected.entry(out.clone()).or_default().insert(file_name.clone());
+            let to = out.join(&file_name);
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -253,7 +269,9 @@ fn replacements() {
         .collect();
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
+            let file_name = format!("{name}.dxil");
+            expected.entry(dir.clone()).or_default().insert(file_name.clone());
+            let to = dir.join(&file_name);
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
@@ -285,6 +303,29 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    // Prune stale outputs (removed or retired replacement shaders) across the
+    // base output directory and each variant subdirectory so they cannot linger
+    // across builds.
+    for dir in [
+        out.clone(),
+        out.join("heap-2097152"),
+        out.join("nvidia-od"),
+        out.join("nvidia-od").join("heap-2097152"),
+    ] {
+        let Ok(existing) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let keep = expected.get(&dir);
+        for entry in existing.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
+                && keep.is_none_or(|names| !names.contains(file_name))
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

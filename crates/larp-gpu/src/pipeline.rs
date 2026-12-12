@@ -82,11 +82,20 @@ impl std::fmt::Debug for Shader {
 pub(crate) struct ContainerSlot {
     len: usize,
     bytes: Mutex<Option<Arc<[u8]>>>,
+    /// The original translation retained once if a replacement's PSO is refused (#6005).
+    unreplaced: OnceLock<Option<Translated>>,
+    /// The original quad-mask translation, when that variant needs the same fallback (#6005).
+    unreplaced_quad: OnceLock<Option<Translated>>,
 }
 
 impl ContainerSlot {
     fn new(bytes: &[u8]) -> Self {
-        Self { len: bytes.len(), bytes: Mutex::new(Some(Arc::from(bytes))) }
+        Self {
+            len: bytes.len(),
+            bytes: Mutex::new(Some(Arc::from(bytes))),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+        }
     }
 }
 
@@ -132,9 +141,11 @@ pub(crate) fn shed_dxil() {
     let (mut count, mut freed) = (0u64, 0u64);
     for s in &snapshot {
         for quad in [false, true] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad) {
-                count += 1;
-                freed += bytes;
+            for fallback in [false, true] {
+                if let Some(bytes) = s.shed_dxil_if_safe_for(quad, fallback) {
+                    count += 1;
+                    freed += bytes;
+                }
             }
         }
     }
@@ -228,6 +239,22 @@ impl Translated {
         KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(host: larp_shader::emit::HostShader, replaced: bool) -> Self {
+        let mut t = Self {
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+            dxil: Mutex::new(None),
+        };
+        t.store_dxil();
+        t
+    }
 }
 
 impl Shader {
@@ -286,8 +313,21 @@ impl Shader {
     /// The host DXIL for a pipeline's creation: the bytes held, or, once let
     /// go ([`shed_dxil`]), its translation read again from the shader cache
     /// by the same path as the first ([`host_code`]), not kept.
+    #[cfg(test)]
     pub(crate) fn dxil_bytes(&self, quad: bool) -> Option<Arc<[u8]>> {
-        let t = if quad { self.quad_translated()? } else { self.translated()? };
+        self.dxil_bytes_for(quad, false)
+    }
+
+    /// The host DXIL for a pipeline's creation (see `dxil_bytes`), selecting the cached unreplaced translation
+    /// when `fallback` is true (#6005).
+    pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
+        let t = if fallback {
+            self.translate_unreplaced(quad)?
+        } else if quad {
+            self.quad_translated()?
+        } else {
+            self.translated()?
+        };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
@@ -299,6 +339,7 @@ impl Shader {
                     stage = self.stage,
                     hash = %self.hash,
                     quad,
+                    fallback,
                     error = %e,
                     "shader: DXIL let go after warm-up could not be read again"
                 );
@@ -310,11 +351,21 @@ impl Shader {
     /// Lets go of this shader's DXIL where it can be read again from its
     /// container (not a synthetic stage, not a replacement's code): the
     /// bytes let go.
+    #[cfg(test)]
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
+        self.shed_dxil_if_safe_for(quad, false)
+    }
+
+    pub(crate) fn shed_dxil_if_safe_for(&self, quad: bool, fallback: bool) -> Option<u64> {
         if self.container.len == 0 || !shed_dxil_enabled() {
             return None;
         }
-        let slot = if quad { &self.quad } else { &self.translated };
+        let slot = match (quad, fallback) {
+            (false, false) => &self.translated,
+            (true, false) => &self.quad,
+            (false, true) => &self.container.unreplaced,
+            (true, true) => &self.container.unreplaced_quad,
+        };
         let t = slot.get()?.as_ref()?;
         if t.replaced {
             return None;
@@ -324,6 +375,62 @@ impl Shader {
         KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
         Some(len)
+    }
+
+    /// The original translation without applying a shader replacement. Made once
+    /// per shader (and variant), shared by every pipeline that needs the fallback.
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.container.unreplaced_quad } else { &self.container.unreplaced };
+        timed(cell, || {
+            let container = self.bytes_for_translation("PSO fallback")?;
+            let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&container, quad);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        %error,
+                        "shader fallback translation: does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        unreplaced: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let container = ContainerSlot::default();
+        if let Some(unreplaced) = unreplaced {
+            let _ = container.unreplaced.set(Some(unreplaced));
+        }
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            cull: false,
+            container,
+            translated: cell,
+            quad: OnceLock::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_unreplaced_cached(&self, quad: bool) -> bool {
+        let cell = if quad { &self.container.unreplaced_quad } else { &self.container.unreplaced };
+        cell.get().is_some()
     }
 
     /// The translation, made on first use; a shader that does not
@@ -549,11 +656,18 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+#[cfg(test)]
+pub(super) fn quad_mask_source(first: &Shader, fallback: bool) -> Option<Arc<[u8]>> {
+    first.dxil_bytes_for(false, fallback)
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false)?;
+/// nothing of the title's and stores nothing. On a replacement fallback,
+/// `fallback` makes its input signature from the same original translation
+/// that the first stage will use.
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let first_dxil = first.dxil_bytes_for(false, fallback)?;
     let host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -571,14 +685,18 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         replaced: false,
         dxil: Mutex::new(None),
     };
-    // (no container: never let go, [`Shader::shed_dxil_if_safe`])
+    // (no container: never let go, [`Shader::shed_dxil_if_safe_for`])
     t.store_dxil();
     let translated = OnceLock::new();
     let _ = translated.set(Some(t));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!(
+            "{}-quad-mask{}",
+            first.hash,
+            if fallback { "-fallback" } else { "" }
+        ),
         cull: false,
         container: ContainerSlot::default(),
         translated,
