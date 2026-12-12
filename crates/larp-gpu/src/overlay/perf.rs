@@ -258,6 +258,85 @@ mod sampler {
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
         columns: u16,
+        /// Process CPU utilization sampler (`GetProcessTimes`).
+        cpu: CpuMeter,
+    }
+
+    /// Process CPU utilization sampler (total `GetProcessTimes` kernel+user
+    /// delta over wall-clock delta divided by logical core count).
+    struct CpuMeter {
+        #[cfg(windows)]
+        last: Option<(Instant, u64)>,
+        #[cfg(windows)]
+        percent: Option<f32>,
+        #[cfg(windows)]
+        cores: usize,
+    }
+
+    impl CpuMeter {
+        fn new() -> Self {
+            Self {
+                #[cfg(windows)]
+                last: None,
+                #[cfg(windows)]
+                percent: None,
+                #[cfg(windows)]
+                cores: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            }
+        }
+
+        #[cfg(windows)]
+        fn sample(&mut self, now: Instant) -> Option<f32> {
+            const FIRST_INTERVAL: Duration = Duration::from_millis(200);
+            const STEADY_INTERVAL: Duration = Duration::from_millis(950);
+            let min_dt = if self.percent.is_none() { FIRST_INTERVAL } else { STEADY_INTERVAL };
+            if let Some((prev_at, _)) = self.last
+                && now.duration_since(prev_at) < min_dt
+            {
+                return self.percent;
+            }
+            let total_100ns = process_cpu_100ns()?;
+            if let Some((prev_at, prev_100ns)) = self.last {
+                let dt = now.duration_since(prev_at);
+                if let Some(pct) = cpu_percent(total_100ns.saturating_sub(prev_100ns), dt, self.cores) {
+                    self.percent = Some(pct);
+                }
+            }
+            self.last = Some((now, total_100ns));
+            self.percent
+        }
+
+        #[cfg(not(windows))]
+        fn sample(&mut self, _now: Instant) -> Option<f32> {
+            None
+        }
+    }
+
+    /// Converts a `GetProcessTimes` kernel+user delta (100 ns units) over
+    /// `wall_elapsed` across `logical_cores` into a clamped `0..=100%` share.
+    fn cpu_percent(delta_100ns: u64, wall_elapsed: Duration, logical_cores: usize) -> Option<f32> {
+        let wall_secs = wall_elapsed.as_secs_f64();
+        if !wall_secs.is_finite() || wall_secs <= 0.0 || logical_cores == 0 {
+            return None;
+        }
+        let cpu_secs = delta_100ns as f64 * 1e-7;
+        let pct = (cpu_secs / (wall_secs * logical_cores as f64)) * 100.0;
+        pct.is_finite().then(|| (pct as f32).clamp(0.0, 100.0))
+    }
+
+    #[cfg(windows)]
+    fn process_cpu_100ns() -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: querying our own process with four valid out pointers.
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(ticks(kernel).saturating_add(ticks(user)))
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -295,6 +374,7 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
+                cpu: CpuMeter::new(),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -319,7 +399,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
+        let panel = s.panel(now).fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
     }
@@ -441,8 +521,114 @@ mod sampler {
         }
     }
 
+    /// Source of the active streamed-memory budget (hooked to
+    /// `crate::pager::effective_stream_budget` once available post-merge).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub(super) enum StreamBudgetSource {
+        Auto,
+        Set,
+        Title,
+    }
+
+    fn format_stream_budget(bytes: u64, source: StreamBudgetSource) -> String {
+        let tag = match source {
+            StreamBudgetSource::Auto => "auto",
+            StreamBudgetSource::Set => "set",
+            StreamBudgetSource::Title => "title",
+        };
+        format!("{} ({tag})", size(bytes))
+    }
+
+    fn pressure_stage_tag(level: u32) -> Option<&'static str> {
+        match level {
+            0 => None,
+            1 => Some("[2K]"),
+            2 => Some("[1K]"),
+            3 => Some("[1K-1]"),
+            _ => Some("[512-2]"),
+        }
+    }
+
+    fn append_stream_row(
+        rows: &mut Vec<Row>,
+        budget: Option<(u64, StreamBudgetSource)>,
+        pressure_level: u32,
+    ) {
+        let tag = pressure_stage_tag(pressure_level);
+        match (budget, tag) {
+            (Some((bytes, source)), None) => {
+                rows.push(line("Stream", format_stream_budget(bytes, source), Tone::Value));
+            }
+            (Some((bytes, source)), Some(tag)) => {
+                let base = format_stream_budget(bytes, source);
+                let text = if base.len() + 1 + tag.len() < usize::from(COLUMNS) - "Stream".len() {
+                    format!("{base} {tag}")
+                } else {
+                    format!("{base}{tag}")
+                };
+                rows.push(line("Stream", text, Tone::Fixed));
+            }
+            (None, None) => {}
+            (None, Some(tag)) => {
+                rows.push(line("Stream", tag, Tone::Fixed));
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct BottleneckInput {
+        vram_used: u64,
+        vram_target: u64,
+        vram_budget: u64,
+        shared_used: u64,
+        pressure_level: u32,
+        pipelines_making: u64,
+        fps: Option<f32>,
+        cap_fps: Option<f32>,
+        gpu_busy: f32,
+    }
+
+    /// Classifies the primary frame-time limiter in priority order (clearest cause first).
+    fn classify_bottleneck(input: BottleneckInput) -> (&'static str, Tone) {
+        const TWO_GIB: u64 = 2 << 30;
+        let vram_over_budget = input.vram_budget > 0 && input.vram_used > input.vram_budget;
+        let vram_high_stage =
+            input.vram_budget > 0 && input.vram_used > input.vram_target && input.pressure_level >= 3;
+        let vram_spilling =
+            input.vram_target > 0 && input.shared_used >= TWO_GIB && input.vram_used >= input.vram_target;
+        if vram_over_budget || vram_high_stage || vram_spilling {
+            return ("VRAM!", Tone::Rgb([255, 110, 96]));
+        }
+        if input.pipelines_making > 0 {
+            return ("Shaders", Tone::Fixed);
+        }
+        if let (Some(fps), Some(cap)) = (input.fps, input.cap_fps)
+            && fps.is_finite()
+            && cap.is_finite()
+            && cap > 0.0
+            && fps >= (cap - 2.0).max(0.5)
+        {
+            return ("FPS cap", Tone::Dim);
+        }
+        if !input.gpu_busy.is_finite() {
+            return ("--", Tone::Dim);
+        }
+        if input.gpu_busy >= 90.0 {
+            ("GPU", Tone::Now)
+        } else if input.gpu_busy < 85.0 {
+            ("CPU", Tone::Value)
+        } else {
+            ("GPU/CPU", Tone::Text)
+        }
+    }
+
+    fn format_cpu_value(cpu_percent: Option<f32>) -> Option<String> {
+        cpu_percent.filter(|p| p.is_finite()).map(|cpu| format!("{cpu:.0}%"))
+    }
+
     impl Sampler {
-        fn panel(&self) -> Panel {
+        fn panel(&mut self, now: Instant) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -515,9 +701,30 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
+            // Active limiter classification, process CPU load, and card load.
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let vram = crate::host::host().and_then(|h| h.video_memory_groups());
+            let target = vram.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
+            let pressure = crate::cardmem::pressure_level();
+            let fps = (n > 0 && sum > 0.0).then(|| n as f32 * 1000.0 / sum);
+            let (limit_label, limit_tone) = classify_bottleneck(BottleneckInput {
+                vram_used: vram.map_or(0, |g| g[0][1]),
+                vram_target: target.unwrap_or(0),
+                vram_budget: vram.map_or(0, |g| g[0][0]),
+                shared_used: vram.map_or(0, |g| g[1][1]),
+                pressure_level: pressure,
+                pipelines_making: making.max(waiting),
+                fps,
+                // Hook: pass `crate::framecap::active_cap_fps()` once exposed post-merge.
+                cap_fps: None,
+                gpu_busy: busy,
+            });
+            rows.push(line("Limit", limit_label, limit_tone));
+            if let Some(cpu_text) = format_cpu_value(self.cpu.sample(now)) {
+                rows.push(line("CPU", cpu_text, Tone::Value));
+            }
             if !copied.is_nan() {
                 let busy = if busy.is_nan() {
                     "-".to_owned()
@@ -540,9 +747,8 @@ mod sampler {
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            if let (Some(g), Some(target)) = (vram, target) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
@@ -553,10 +759,11 @@ mod sampler {
                     ));
                 }
             }
+            // Hook: pass `crate::pager::effective_stream_budget()` once Agent 2 merges.
+            append_stream_row(&mut rows, None, pressure);
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
@@ -567,6 +774,101 @@ mod sampler {
                 ));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn classify_bottleneck_prioritizes_vram_shaders_cap_and_compute_balance() {
+            const GB: u64 = 1 << 30;
+            let base = BottleneckInput {
+                vram_used: 6 * GB,
+                vram_target: 7 * GB,
+                vram_budget: 8 * GB,
+                shared_used: 0,
+                pressure_level: 0,
+                pipelines_making: 0,
+                fps: Some(45.0),
+                cap_fps: Some(60.0),
+                gpu_busy: 95.0,
+            };
+
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { vram_used: 8 * GB + 1, pipelines_making: 3, fps: Some(60.0), ..base }).0,
+                "VRAM!"
+            );
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { vram_used: 7 * GB + 1, pressure_level: 3, pipelines_making: 2, ..base }).0,
+                "VRAM!"
+            );
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { vram_used: 7 * GB + 1, pressure_level: 2, ..base }).0,
+                "GPU"
+            );
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { vram_used: 7 * GB, shared_used: 2 * GB, pipelines_making: 1, ..base }).0,
+                "VRAM!"
+            );
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { vram_used: 7 * GB - 1, shared_used: 2 * GB, ..base }).0,
+                "GPU"
+            );
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { pipelines_making: 4, fps: Some(60.0), gpu_busy: 50.0, ..base }),
+                ("Shaders", Tone::Fixed)
+            );
+            assert_eq!(
+                classify_bottleneck(BottleneckInput { fps: Some(58.5), cap_fps: Some(60.0), gpu_busy: 40.0, ..base }),
+                ("FPS cap", Tone::Dim)
+            );
+            assert_eq!(classify_bottleneck(BottleneckInput { gpu_busy: 90.0, ..base }), ("GPU", Tone::Now));
+            assert_eq!(classify_bottleneck(BottleneckInput { gpu_busy: 84.9, ..base }), ("CPU", Tone::Value));
+            assert_eq!(classify_bottleneck(BottleneckInput { gpu_busy: 85.0, ..base }), ("GPU/CPU", Tone::Text));
+            assert_eq!(classify_bottleneck(BottleneckInput { gpu_busy: 89.9, ..base }), ("GPU/CPU", Tone::Text));
+            assert_eq!(classify_bottleneck(BottleneckInput { gpu_busy: f32::NAN, ..base }), ("--", Tone::Dim));
+
+            for label in ["VRAM!", "Shaders", "FPS cap", "GPU", "CPU", "GPU/CPU", "--"] {
+                let row = line("Limit", label, Tone::Dim);
+                assert!(row.spans[1].column > row.spans[0].text.len() as u16);
+                assert_eq!(row.spans[1].column as usize + row.spans[1].text.len(), COLUMNS as usize);
+            }
+        }
+
+        #[test]
+        fn cpu_percent_and_stream_rows_fit_panel_columns() {
+            assert_eq!(cpu_percent(40_000_000, Duration::from_secs(1), 8), Some(50.0));
+            assert_eq!(cpu_percent(100_000_000, Duration::from_secs(1), 4), Some(100.0));
+            assert_eq!(cpu_percent(10_000_000, Duration::ZERO, 8), None);
+            assert_eq!(cpu_percent(10_000_000, Duration::from_secs(1), 0), None);
+            assert_eq!(format_cpu_value(Some(42.4)), Some("42%".to_owned()));
+            assert_eq!(format_cpu_value(Some(f32::NAN)), None);
+            assert_eq!(format_cpu_value(None), None);
+
+            let mut rows = Vec::new();
+            append_stream_row(&mut rows, None, 0);
+            assert!(rows.is_empty());
+
+            for (sample, stage, expected) in [
+                (Some((1536 << 20, StreamBudgetSource::Auto)), 0, "1.5 GB (auto)"),
+                (Some((800 << 20, StreamBudgetSource::Title)), 0, "800 MB (title)"),
+                (Some((1536 << 20, StreamBudgetSource::Auto)), 1, "1.5 GB (auto) [2K]"),
+                (Some((2500 << 20, StreamBudgetSource::Set)), 2, "2.4 GB (set) [1K]"),
+                (Some((5 << 30, StreamBudgetSource::Title)), 3, "5.0 GB (title) [1K-1]"),
+                (Some((12 << 30, StreamBudgetSource::Title)), 4, "12.0 GB (title) [512-2]"),
+                (None, 1, "[2K]"),
+                (None, 4, "[512-2]"),
+            ] {
+                rows.clear();
+                append_stream_row(&mut rows, sample, stage);
+                assert_eq!(rows.len(), 1);
+                let spans = &rows[0].spans;
+                assert_eq!(spans[1].text, expected);
+                assert!(spans[1].column > spans[0].text.len() as u16);
+                assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
+            }
         }
     }
 }

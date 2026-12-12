@@ -32,6 +32,8 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod weather;
 mod ziplogs;
@@ -162,21 +164,47 @@ enum Command {
         title_args: Vec<String>,
     },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
-    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
+    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`, and the pipeline folder) and check them.
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
-    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
-    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
+    },
+    /// Inspect or configure NVIDIA's driver profile for larp: shader heap
+    /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
+    /// disk-cache size cap (`0x00AC8497`).
     #[cfg(windows)]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
+        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into `<cache_dir>/nv-dxcache` (requires Administrator).
+        #[arg(long, conflicts_with = "dxcache_dir")]
+        isolate_dxcache: bool,
+        /// Isolate NVIDIA's DXCache (`0x00199FFF`) into a specific local directory (requires Administrator).
+        #[arg(long, value_name = "DIR", conflicts_with = "isolate_dxcache")]
+        dxcache_dir: Option<PathBuf>,
+        /// Set per-profile NVIDIA shader disk-cache cap (`0x00AC8497`): 4096..=1048576 MiB or `unlimited` (requires Administrator).
+        #[arg(long, value_name = "MB|unlimited", value_parser = nvprofile::parse_dxcache_mb)]
+        dxcache_mb: Option<u32>,
+        /// Also apply settings to an existing non-LARP NVIDIA profile if an executable already belongs to one.
+        #[arg(long)]
+        allow_existing_profile: bool,
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        #[arg(long, conflicts_with_all = ["mb", "isolate_dxcache", "dxcache_dir", "dxcache_mb", "allow_existing_profile", "exes"])]
         remove: bool,
-        /// Extra executable names to include alongside `larp.exe`.
+        /// Extra executables to check by name or full path; write options install by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -292,14 +320,44 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
-            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
+        #[cfg(windows)]
+        Command::NvProfile {
+            mb,
+            isolate_dxcache,
+            dxcache_dir,
+            dxcache_mb,
+            allow_existing_profile,
+            remove,
+            exes,
+        } => {
             if remove {
                 nvprofile::remove()
-            } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+            } else if mb.is_some()
+                || isolate_dxcache
+                || dxcache_dir.is_some()
+                || dxcache_mb.is_some()
+                || allow_existing_profile
+            {
+                let dxcache_dir = if isolate_dxcache {
+                    Some(nvprofile::prepare_dxcache_dir(
+                        &nvprofile::default_dxcache_dir()?,
+                    )?)
+                } else if let Some(dir) = dxcache_dir {
+                    Some(nvprofile::prepare_dxcache_dir(&dir)?)
+                } else {
+                    None
+                };
+                let opts = nvprofile::InstallOptions {
+                    heap_mb: mb,
+                    dxcache_dir,
+                    dxcache_mb,
+                    allow_existing_profile,
+                };
+                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+                nvprofile::install(&opts, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }
@@ -341,9 +399,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn tdr_command_parses_delay_reset_and_rejects_conflict() {
+        assert!(Cli::try_parse_from(["larp", "tdr"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "tdr", "--delay", "10"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "tdr", "--reset"]).is_ok());
+        let conflict = Cli::try_parse_from(["larp", "tdr", "--delay", "10", "--reset"]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn nv_profile_remove_rejects_install_and_executable_arguments() {
-        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
-            let parsed = Cli::try_parse_from(["larp", "nv-profile", "--remove", args[0], args[1]]);
+        for extra in [
+            vec!["--mb", "1024"],
+            vec!["--isolate-dxcache"],
+            vec!["--dxcache-dir", r"C:\cache\nv"],
+            vec!["--dxcache-mb", "unlimited"],
+            vec!["--allow-existing-profile"],
+            vec!["--exe", "other.exe"],
+        ] {
+            let mut argv = vec!["larp", "nv-profile", "--remove"];
+            argv.extend(extra);
+            let parsed = Cli::try_parse_from(argv);
             assert_eq!(
                 parsed.err().unwrap().kind(),
                 clap::error::ErrorKind::ArgumentConflict
@@ -353,6 +433,113 @@ mod tests {
         assert!(
             Cli::try_parse_from(["larp", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
                 .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_dxcache_flags_validate_combinations_and_caps() {
+        let conflict = Cli::try_parse_from([
+            "larp",
+            "nv-profile",
+            "--isolate-dxcache",
+            "--dxcache-dir",
+            r"C:\cache\nv",
+        ]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        for bad_cap in ["0", "1024", "4095", "1048577"] {
+            let parsed = Cli::try_parse_from(["larp", "nv-profile", "--dxcache-mb", bad_cap]);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "cap {bad_cap} should be rejected"
+            );
+        }
+
+        for ok_argv in [
+            vec!["larp", "nv-profile", "--isolate-dxcache"],
+            vec!["larp", "nv-profile", "--dxcache-dir", r"C:\cache\nv"],
+            vec!["larp", "nv-profile", "--dxcache-mb", "unlimited"],
+            vec!["larp", "nv-profile", "--dxcache-mb", "16384"],
+            vec![
+                "larp",
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--isolate-dxcache",
+                "--dxcache-mb",
+                "unlimited",
+            ],
+            vec![
+                "larp",
+                "nv-profile",
+                "--isolate-dxcache",
+                "--allow-existing-profile",
+            ],
+            vec![
+                "larp",
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--allow-existing-profile",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(ok_argv.clone()).is_ok(), "{ok_argv:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_allow_existing_profile_flag_defaults_false_and_parses_opt_in() {
+        let default_cli = Cli::try_parse_from(["larp", "nv-profile", "--isolate-dxcache"]).unwrap();
+        match default_cli.command {
+            super::Command::NvProfile {
+                isolate_dxcache,
+                allow_existing_profile,
+                ..
+            } => {
+                assert!(isolate_dxcache);
+                assert!(!allow_existing_profile);
+            }
+            _ => panic!("expected NvProfile command"),
+        }
+
+        let opted_in = Cli::try_parse_from([
+            "larp",
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--isolate-dxcache",
+            "--allow-existing-profile",
+        ])
+        .unwrap();
+        match opted_in.command {
+            super::Command::NvProfile {
+                mb,
+                isolate_dxcache,
+                allow_existing_profile,
+                ..
+            } => {
+                assert_eq!(mb, Some(2048));
+                assert!(isolate_dxcache);
+                assert!(allow_existing_profile);
+            }
+            _ => panic!("expected NvProfile command"),
+        }
+
+        let conflict = Cli::try_parse_from([
+            "larp",
+            "nv-profile",
+            "--remove",
+            "--allow-existing-profile",
+        ]);
+        assert_eq!(
+            conflict.err().unwrap().kind(),
+            clap::error::ErrorKind::ArgumentConflict
         );
     }
 
@@ -382,12 +569,69 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+    // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
+    // shown without making it. Its settings file is the title's, named by
+    // the game folder's manifest.
+    let settings = cfg.game_dir.as_deref().and_then(|game| {
+        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+        let title = larp_hle::runtime::Title::from_manifest(&manifest);
+        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+    });
+    let setting = settings.as_deref().and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
+    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    println!("pipelines   : {}  ({from})", pipelines.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())
+}
+
+/// The pipeline folder `larp run` uses and what chose it
+/// (`larp_core::config::pipelines_override`: the environment's, then the
+/// title's settings file `settings`, else the cache's `pipelines`).
+fn pipelines_shown(
+    cache_dir: &std::path::Path,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&std::path::Path>,
+) -> (std::path::PathBuf, String) {
+    use larp_core::config::{PipelinesFrom, pipelines_override};
+    match pipelines_override(env, setting) {
+        Some((dir, PipelinesFrom::Env)) => (dir, "from LARP_PIPELINE_CACHE_DIR".to_owned()),
+        Some((dir, PipelinesFrom::Settings)) => (
+            dir,
+            format!(
+                "from pipeline_cache_dir in {}",
+                settings.map_or("settings.ini".into(), |s| s.display().to_string())
+            ),
+        ),
+        None => (
+            cache_dir.join("pipelines"),
+            "the cache's pipelines folder, the default".to_owned(),
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn config_shows_the_pipeline_folder_run_uses() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    let cache = Path::new(r"D:\cache");
+    let ini = Path::new(r"D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
+    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
+    assert_eq!(dir, Path::new(r"F:\pc"));
+    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
+    assert_eq!(
+        (dir, from.as_str()),
+        (cache.join("pipelines"), "the cache's pipelines folder, the default")
+    );
 }
 
 #[cfg(test)]
