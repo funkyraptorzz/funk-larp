@@ -3904,6 +3904,11 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
+    /// or `rt::heap_structures`) or acceleration-structure/positions writes
+    /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`].
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -6035,6 +6040,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools.
+    rt_read: bool,
+    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -6053,6 +6062,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -6177,6 +6188,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
+    // Order cross-queue ray-tracing structure/positions writes against any RT
+    // read or write on the other queue (non-RT compute still overlaps freely).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+        s.order = true;
+    }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
 }
@@ -6272,6 +6288,21 @@ fn across(
 /// `other`'s.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
     other.iter().any(|&(from, to)| touches(ranges, from, to))
+}
+
+/// Whether no host copy in `dirty` (pointers) is a source or destination of
+/// the copies `copy_pairs`: then [`Host::card_before`] records the copies in
+/// the send-up's list.
+fn shadow_sets_disjoint(dirty: &[usize], copy_pairs: &[(usize, usize)]) -> bool {
+    if dirty.is_empty() || copy_pairs.is_empty() {
+        return true;
+    }
+    if dirty.len() <= 16 {
+        copy_pairs.iter().all(|&(src, dst)| !dirty.contains(&src) && !dirty.contains(&dst))
+    } else {
+        let set: FastSet<usize> = dirty.iter().copied().collect();
+        copy_pairs.iter().all(|&(src, dst)| !set.contains(&src) && !set.contains(&dst))
+    }
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -7514,7 +7545,10 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Until the device is published no caller can have submitted flights.
+    // A CPU fence wait must not start (or block on) device initialization
+    // (Vodka 88d765f).
+    let Some(host) = HOST.get().and_then(Option::as_ref) else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -8411,6 +8445,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
+                rt_read: std::sync::atomic::AtomicBool::new(false),
+                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -9597,12 +9633,11 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -9957,6 +9992,18 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
+        // When both the send-up and the copies between host copies are due
+        // and touch disjoint buffers, the copies go in the send-up's list
+        // (one Reset/Close and one ExecuteCommandLists fewer, Vodka). When
+        // any buffer is in both, they keep a list of their own, so that
+        // implicit decay takes every buffer back to the common state
+        // between them.
+        let merge_copies = !dirty.is_empty() && !copies.is_empty() && {
+            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+            let copy_keys: Vec<(usize, usize)> =
+                copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)).collect();
+            shadow_sets_disjoint(&dirty_keys, &copy_keys)
+        };
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -9972,7 +10019,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let record_uploads = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -9985,7 +10032,7 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        copies(shadow, staging, ranges);
+                        record_uploads(shadow, staging, ranges);
                         if before.is_some() && !ranges.is_empty() {
                             barriers.push(transition(
                                 &shadow.buffer,
@@ -9997,6 +10044,9 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
+                    // The hash pass's root signature, pipeline and flag
+                    // buffer are bound once for the list.
+                    let mut hash_bound = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -10004,28 +10054,46 @@ impl Host {
                         let Some(before) = before else {
                             continue;
                         };
+                        let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                        if !is_whole && ranges.is_empty() {
+                            continue;
+                        }
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in one run): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                        if !hash_bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                            hash_bound = true;
+                        }
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
+                        let mut pieces = 0u64;
+                        let mut passes = 0u64;
+                        let mut pass = |run: crate::shadow::CardSpan| {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.Dispatch(run.pieces, 1, 1);
+                            pieces += u64::from(run.pieces);
+                            passes += 1;
+                        };
+                        if is_whole {
+                            pass(shadow.card_run(0, usize::MAX));
+                        } else {
+                            for &(a, b) in ranges {
+                                pass(shadow.card_run(a, b));
+                            }
+                        }
+                        CARD_PASSES[0].fetch_add(passes, Ordering::Relaxed);
+                        CARD_PASSES[1].fetch_add(pieces, Ordering::Relaxed);
+                    }
+                    if merge_copies {
+                        for c in &copies {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                         }
                     }
                     crate::cardzones::layer_close(list);
@@ -10043,13 +10111,13 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
-        // behind the flights' shader writes (the graphics queue's by its
-        // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
-        if !copies.is_empty() {
+        // Behind the send-up, in a list of their own when not merged above
+        // (every buffer starts it in the common state and is in one state
+        // there: a copy's source, or its destination): the copies between
+        // host copies, behind the flights' shader writes (the graphics
+        // queue's by its order, the compute queue's by the wait above),
+        // ahead of the submission's lists.
+        if !copies.is_empty() && !merge_copies {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -11606,6 +11674,11 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
+        // Behind every copy the copy queue was sent so far, as every other
+        // submission is: never skipped for the present's own list (a list
+        // that ran ahead of the copy queue's DMA let allocators and
+        // buffers be reset mid-copy, 0x887A0006, Vodka a446760).
+        self.behind_copies(crate::queues::GRAPHICS);
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
@@ -12304,10 +12377,27 @@ impl Host {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             // With `LARP_CARD_WAIT=1` a removed device ends the
                             // wait, and the removal check below ends the run.
-                            if cardwait::mode() == 0 {
-                                WaitForSingleObject(self.event, INFINITE);
-                            } else {
+                            // Otherwise 1 s slices past the first 5 s with a
+                            // removed-device check: never `INFINITE`.
+                            if cardwait::mode() != 0 {
                                 let _ = cardwait::wait(self.event, "a synchronous submission");
+                            } else {
+                                match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
+                                    WaitSlice::Signaled => {}
+                                    WaitSlice::TimedOut => {
+                                        tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
+                                        wait_long(self.event, "a host submission");
+                                        tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                                    }
+                                    WaitSlice::Failed(code) => {
+                                        if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
+                                            fail(format_args!("host GPU device removed while a host submission waited for the card"));
+                                        }
+                                        fail(format_args!(
+                                            "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
+                                        ));
+                                    }
+                                }
                             }
                         }
                         stood(started);
@@ -12918,6 +13008,8 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -12933,6 +13025,20 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+    }
+
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -13058,13 +13164,24 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
-        let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
-            }
-        }
-        Some(layout)
+        self.layout_of_now(copy, 0)
+    }
+
+    /// The host layout of flattened subresource `subresource` of `copy` at
+    /// this point of the list's recording: the submitted layout with this
+    /// list's own barrier entries covering `subresource` applied in order.
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -15028,54 +15145,157 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
+/// A wait on the card that already took long, or any wait for the card, in
+/// 1 s slices (larpcity): a removed host device ends the run here. With
+/// vkd3d-proton's fault report or breadcrumbs on (`VKD3D_CONFIG=fault`,
+/// `breadcrumbs`) a removed device's fences stay where they were (its
+/// `command.c`, `d3d12_device_removed_unblocks_fences`), so a wait on
+/// `INFINITE` would never end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitSlice {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+impl WaitSlice {
+    fn from_win32(status: windows::Win32::Foundation::WAIT_EVENT) -> Self {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        if status == WAIT_OBJECT_0 {
+            Self::Signaled
+        } else if status == WAIT_TIMEOUT {
+            Self::TimedOut
+        } else {
+            Self::Failed(status.0)
         }
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+#[derive(Debug, PartialEq, Eq)]
+enum CardWaitOutcome {
+    Signaled,
+    DeviceRemoved,
+    /// The slice budget elapsed while the device is still present. `wait_card`
+    /// keeps waiting and says so periodically instead of killing a healthy run.
+    LongWait,
+    /// `WaitForSingleObject` returned a non-success, non-timeout status
+    /// (e.g. `WAIT_FAILED`) that must never be mistaken for `Signaled`.
+    WaitFailed(u32),
+}
+
+/// Polls `wait_slice` in bounded 1-second slices (up to `max_slices`), checking
+/// `is_device_removed` after each timed-out slice so a removed or hung GPU
+/// never deadlocks a release build in `WaitForSingleObject(..., INFINITE)`.
+fn wait_card_bounded(
+    max_slices: u32,
+    mut wait_slice: impl FnMut(u32) -> WaitSlice,
+    mut is_device_removed: impl FnMut() -> bool,
+) -> CardWaitOutcome {
+    for slice in 0..max_slices {
+        match wait_slice(slice) {
+            WaitSlice::Signaled => return CardWaitOutcome::Signaled,
+            WaitSlice::Failed(code) => {
+                if is_device_removed() {
+                    return CardWaitOutcome::DeviceRemoved;
+                }
+                return CardWaitOutcome::WaitFailed(code);
+            }
+            WaitSlice::TimedOut => {
+                if is_device_removed() {
+                    return CardWaitOutcome::DeviceRemoved;
+                }
+            }
+        }
+    }
+    CardWaitOutcome::LongWait
+}
+
+fn wait_long(event: HANDLE, what: &str) {
+    loop {
+        match wait_card_bounded(
+            60,
+            |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
+            || host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
+        ) {
+            CardWaitOutcome::Signaled => return,
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                tracing::warn!(what, "card wait: still not ended after another 60 s");
+            }
+        }
+    }
+}
+
+/// Waits for `event`, which the card sets at a fence value. Polls in 1-second
+/// slices so both release and diagnostics builds detect GPU device removal
+/// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
+/// is logged once when reached, then repeated every 60 s while the device is
+/// still present (and again when it eventually completes); only a removed
+/// device or wait failure ends the run.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
-    }
+    // `LARP_CARD_WAIT=report|1` keeps its own timed report and bound.
     #[cfg(not(feature = "diagnostics"))]
-    {
-        if cardwait::mode() == 0 {
-            // SAFETY: an event of ours.
-            unsafe { WaitForSingleObject(event, INFINITE) };
-        } else if cardwait::wait(event, what) == cardwait::Ended::Removed {
+    if cardwait::mode() != 0 {
+        if cardwait::wait(event, what) == cardwait::Ended::Removed {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    loop {
+        let outcome = wait_card_bounded(
+            60,
+            |slice| {
+                // SAFETY: an event of ours.
+                let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                if res == WaitSlice::TimedOut && slice == 9 && !warned {
+                    warned = true;
+                    tracing::warn!(what, "card wait: not ended after 10 s");
+                    #[cfg(feature = "diagnostics")]
+                    unfinished_flights();
+                }
+                res
+            },
+            || {
+                // SAFETY: a plain query.
+                host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
+            },
+        );
+        match outcome {
+            CardWaitOutcome::Signaled => {
+                if warned {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return;
+            }
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
+            }
         }
     }
 }
@@ -19721,6 +19941,27 @@ impl Borderless {
     }
 }
 
+/// Borderless window style: strips the overlapped frame, and under Wine/Proton
+/// also sets `WS_POPUP` so Wayland/KWin/Hyprland compositors treat it as a true
+/// borderless fullscreen surface without altering native Windows DWM
+/// Direct/Composed Flip style bits.
+fn borderless_style(style: isize, wine: bool) -> isize {
+    let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+    let stripped = style & !frame;
+    if wine {
+        stripped | (WS_POPUP.0 as isize)
+    } else {
+        stripped
+    }
+}
+
+/// Restored windowed style: takes the saved style but preserves the window's
+/// live `WS_VISIBLE` state so exiting borderless never hides a visible window.
+fn restored_style(saved: isize, current: isize) -> isize {
+    let visible = WS_VISIBLE.0 as isize;
+    (saved & !visible) | (current & visible)
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -19730,7 +19971,8 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
@@ -19762,9 +20004,8 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -20136,6 +20377,40 @@ mod borderless_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn shadow_sets_disjoint_detects_overlap_on_src_or_dst() {
+        assert!(shadow_sets_disjoint(&[], &[(1, 2)]));
+        assert!(shadow_sets_disjoint(&[1, 2], &[]));
+        assert!(shadow_sets_disjoint(&[1, 2, 3], &[(4, 5), (6, 7)]));
+        assert!(!shadow_sets_disjoint(&[1, 2, 3], &[(4, 2)]));
+        assert!(!shadow_sets_disjoint(&[1, 2, 3], &[(3, 9)]));
+        let large_dirty: Vec<usize> = (1..=32).collect();
+        assert!(shadow_sets_disjoint(&large_dirty, &[(100, 200), (300, 400)]));
+        assert!(!shadow_sets_disjoint(&large_dirty, &[(100, 200), (17, 400)]));
+    }
+
+    #[test]
+    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
+        let none = Touch::default();
+        let read = Touch { rt_read: true, ..Touch::default() };
+        let write = Touch { rt_write: true, ..Touch::default() };
+        let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+
+        // RT write meets RT read or RT write in either direction.
+        assert!(meet(&write, &read).order);
+        assert!(meet(&read, &write).order);
+        assert!(meet(&write, &write).order);
+        assert!(meet(&both, &read).order);
+        assert!(meet(&read, &both).order);
+
+        // Concurrent RT reads and non-RT compute still overlap freely.
+        assert!(!meet(&read, &read).order);
+        assert!(!meet(&write, &none).order);
+        assert!(!meet(&none, &write).order);
+        assert!(!meet(&read, &none).order);
+        assert!(!meet(&none, &none).order);
+    }
 
     #[test]
     fn sparse_tile_mappings_wait_only_before_unmaps() {
@@ -20725,6 +21000,8 @@ pub(crate) mod pix_test_support {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -20879,5 +21156,222 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn borderless_style_drops_frame_sets_popup_only_on_wine_and_is_idempotent() {
+        let initial = (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize;
+        let wine = borderless_style(initial, true);
+        assert_eq!(wine & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+        assert_ne!(wine & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(wine, true), wine);
+
+        let native = borderless_style(initial, false);
+        assert_eq!(native & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_eq!(native & (WS_POPUP.0 as isize), 0);
+        assert_ne!(native & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(native, false), native);
+    }
+
+    #[test]
+    fn restored_style_preserves_live_visibility() {
+        let saved_hidden = WS_OVERLAPPEDWINDOW.0 as isize;
+        let current_visible = (WS_POPUP | WS_VISIBLE).0 as isize;
+        let restored = restored_style(saved_hidden, current_visible);
+        assert_ne!(restored & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(restored & (WS_OVERLAPPEDWINDOW.0 as isize), saved_hidden);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Win32 desktop or Wine compositor"]
+    fn live_wine_borderless_hwnd_enters_fullscreen_and_restores_visible_window() {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowRect, IsWindowVisible, MSG,
+            PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+            WNDCLASSW,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            // SAFETY: delegates directly to DefWindowProcW.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class_name = w!("LarpBorderlessSmokeTestClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: valid WNDCLASSW and HWND lifecycle on this thread.
+        unsafe {
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!("larp borderless smoke"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                1280,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW");
+
+            let pump = || {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            };
+
+            // 1. Show window first, then switch to borderless (Alt+Enter on a visible window).
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            pump();
+            switch_borderless(hwnd);
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            pump();
+
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            assert!(GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool());
+            let mut rc = RECT::default();
+            GetWindowRect(hwnd, &mut rc).expect("GetWindowRect borderless");
+            let bl_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            println!(
+                "borderless: style={bl_style:#x} visible={} rect=({}, {}, {}, {}) monitor=({}, {}, {}, {}) wine={}",
+                IsWindowVisible(hwnd).as_bool(),
+                rc.left,
+                rc.top,
+                rc.right,
+                rc.bottom,
+                monitor.rcMonitor.left,
+                monitor.rcMonitor.top,
+                monitor.rcMonitor.right,
+                monitor.rcMonitor.bottom,
+                on_wine(),
+            );
+            assert!(IsWindowVisible(hwnd).as_bool(), "borderless window must be visible");
+            assert_eq!(bl_style & (WS_OVERLAPPEDWINDOW.0 as isize), 0, "overlapped frame must be stripped");
+            if on_wine() {
+                assert_ne!(bl_style & (WS_POPUP.0 as isize), 0, "Wine borderless must set WS_POPUP");
+            }
+            let filled = (rc.right - rc.left, rc.bottom - rc.top)
+                == (monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top);
+            println!("borderless fills monitor: {filled}");
+            assert!(filled, "borderless window must fill the monitor");
+
+            // 2. Restore windowed (Alt+Enter): must preserve live WS_VISIBLE.
+            //    Also verify the hidden-capture edge case: clear WS_VISIBLE in saved `WINDOWED`
+            //    (as occurs when borderless was requested before ShowWindow) and assert restore
+            //    still keeps the live window visible.
+            if let Some(w) = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                w.style &= !(WS_VISIBLE.0 as isize);
+            }
+            switch_borderless(hwnd);
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            pump();
+
+            let mut restored_rc = RECT::default();
+            GetWindowRect(hwnd, &mut restored_rc).expect("GetWindowRect restored");
+            let rest_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            println!(
+                "restored:   style={rest_style:#x} visible={} rect=({}, {}, {}, {})",
+                IsWindowVisible(hwnd).as_bool(),
+                restored_rc.left,
+                restored_rc.top,
+                restored_rc.right,
+                restored_rc.bottom,
+            );
+            assert!(IsWindowVisible(hwnd).as_bool(), "restored window must stay visible (WS_VISIBLE preserved)");
+            assert_eq!(
+                rest_style & (WS_OVERLAPPEDWINDOW.0 as isize),
+                WS_OVERLAPPEDWINDOW.0 as isize,
+                "restored window must regain WS_OVERLAPPEDWINDOW"
+            );
+            assert_eq!(rest_style & (WS_POPUP.0 as isize), 0, "restored window must clear WS_POPUP");
+
+            let _ = DestroyWindow(hwnd);
+            pump();
+        }
+    }
+}
+
+#[cfg(test)]
+mod card_wait_tests {
+    use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+
+    #[test]
+    fn signals_without_checking_device_removal() {
+        let mut removed_checks = 0;
+        let out = wait_card_bounded(
+            60,
+            |_| WaitSlice::Signaled,
+            || {
+                removed_checks += 1;
+                false
+            },
+        );
+        assert_eq!(out, CardWaitOutcome::Signaled);
+        assert_eq!(removed_checks, 0);
+    }
+
+    #[test]
+    fn stops_promptly_when_device_is_removed() {
+        let slices = std::cell::Cell::new(0u32);
+        let out = wait_card_bounded(
+            60,
+            |_| {
+                slices.set(slices.get() + 1);
+                WaitSlice::TimedOut
+            },
+            || slices.get() >= 3,
+        );
+        assert_eq!(out, CardWaitOutcome::DeviceRemoved);
+        assert_eq!(slices.get(), 3);
+    }
+
+    #[test]
+    fn reports_long_wait_on_live_device_without_killing_the_run() {
+        let mut slices = 0;
+        let out = wait_card_bounded(
+            5,
+            |_| {
+                slices += 1;
+                WaitSlice::TimedOut
+            },
+            || false,
+        );
+        assert_eq!(out, CardWaitOutcome::LongWait);
+        assert_eq!(slices, 5);
+    }
+
+    #[test]
+    fn wait_failed_is_never_reported_as_signaled() {
+        use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        assert_eq!(WaitSlice::from_win32(WAIT_OBJECT_0), WaitSlice::Signaled);
+        assert_eq!(WaitSlice::from_win32(WAIT_TIMEOUT), WaitSlice::TimedOut);
+        assert_eq!(WaitSlice::from_win32(WAIT_FAILED), WaitSlice::Failed(WAIT_FAILED.0));
+
+        let out = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || false);
+        assert_eq!(out, CardWaitOutcome::WaitFailed(WAIT_FAILED.0));
+
+        let out_removed = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || true);
+        assert_eq!(out_removed, CardWaitOutcome::DeviceRemoved);
     }
 }

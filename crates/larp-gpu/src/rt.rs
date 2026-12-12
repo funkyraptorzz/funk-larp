@@ -240,7 +240,7 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -1276,6 +1276,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -1922,6 +1923,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2079,8 +2081,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2398,18 +2400,31 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let from_updatable = from.updatable;
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: the destination's own range again where it holds them, else a
-        // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
+        // Non-updatable source ranges are immutable after build, so sharing
+        // `from_range` avoids allocating and running the COPY shader; both the
+        // non-shared reuse path below and `record_jobs` guard with
+        // `Arc::strong_count == 1` before reusing a range in place.
+        let share_range = !from_updatable && m.get(&dest).is_none_or(|s| s.range.is_none());
+        let range = if share_range {
+            from_range.clone()
+        } else {
+            // The copy's positions: the destination's own range again where it holds them
+            // exclusively, else a new one.
+            let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
+            from_range.as_ref().and_then(|f| {
+                let own = m
+                    .get(&dest)
+                    .filter(|s| s.top == top && fits(s))
+                    .and_then(|s| s.range.as_ref().filter(|r| Arc::strong_count(r) == 1).cloned());
+                own.or_else(|| allocate(f.len, f.triangles, f.array))
+            })
+        };
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
@@ -2420,13 +2435,24 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
+        let copy_positions = !share_range && from_range.is_some() && range.is_some();
+        let (pre_targets, pre_len) = pre_copy_uav_targets(
+            &from_resource,
+            &resource,
+            copy_positions.then_some(&ready.copies._pool),
+        );
+        let pre_barriers = pre_targets.map(uav_barrier_for);
+        l.note_rt_write();
         l.noted_barrier();
-        // SAFETY: an open list; both structures live while the list holds them.
+        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+        // live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        if let (Some(f), Some(r)) = (&from_range, &range) {
+        if copy_positions
+            && let (Some(f), Some(r)) = (&from_range, &range)
+        {
             let copies = &ready.copies;
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
@@ -2442,10 +2468,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+        } else if let Some(r) = &range {
+            l.hold(Box::new(r.clone()));
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
-            if from_range.is_some() && range.is_some() {
+            if copy_positions {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
             } else {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
@@ -2562,8 +2590,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, ib_bytes)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -2931,7 +2959,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -3005,12 +3033,16 @@ fn geometry(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
+            let ib_bytes = u32::try_from(len)
+                .ok()
+                .filter(|&n| n <= u32::MAX - 16)
+                .ok_or(Refusal::Unreadable)?;
             let gpu = copy_of(ib, len)?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3252,11 +3284,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -3535,8 +3568,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                    .and_then(|s| s.range.as_ref().filter(|r| Arc::strong_count(r) == 1 && r.len >= len).cloned());
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
@@ -3693,6 +3725,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4193,6 +4226,26 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Deduplicated resources that need a UAV barrier ahead of
+/// `CopyRaytracingAccelerationStructure` and its accompanying positions-pool
+/// copy dispatch in [`copied`] (larp `#5484`): always `from`, `dest` when
+/// distinct from `from`, and `pool` when the positions copy dispatch runs.
+fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
+    let mut out = [from; 3];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
+}
+
 // ---- our passes ----
 
 /// A compute pass of ours.
@@ -4218,7 +4271,8 @@ struct RootShape {
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
@@ -4293,7 +4347,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -4301,17 +4355,26 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint id = tri >> 21;
+    if (id >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * id);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint max_c = max(c0, max(c1, c2));
+    uint max_off = 2u * (base + max_c);
+    uint stream_bytes = ib_bytes - at;
+    if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
+        return uint3(0u, 0u, 0u);
+    }
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -4320,8 +4383,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint3 a = corners(2u * p, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -4366,7 +4434,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    uint3 m = u & 0x7FFFFFFFu;
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -4458,6 +4532,7 @@ float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0)
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
+    if (vertices == 0u) return float3(0.0, 0.0, 0.0);
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
     if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
@@ -5812,6 +5887,53 @@ mod live_parts_tests {
         assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x08), 0x08);
         assert_eq!(adjust_build_flags(FastBuildMode::Dynamic, false, 0x09), 0x09);
         assert_eq!(adjust_build_flags(FastBuildMode::All, false, 0x06), 0x0A);
+    }
+
+    #[test]
+    fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
+        use super::pre_copy_uav_targets;
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
+        assert_eq!(&targets[..len], &[1, 2]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
+        assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
+    fn decode_positions_and_triangles_shaders_compile() {
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, TRIANGLES, s};
+
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("TRIANGLES", TRIANGLES)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: static source string and entry/target literals live for the call.
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(res.is_ok(), "{name} shader failed to compile: {res:?}");
+            let blob = code.expect("compiled DXBC blob");
+            // SAFETY: valid COM blob returned by D3DCompile.
+            assert!(unsafe { blob.GetBufferSize() } > 0);
+        }
     }
 }
 

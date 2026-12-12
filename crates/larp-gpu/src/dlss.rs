@@ -325,10 +325,21 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let taken = taken();
+    scaled_size(width, height, f32::from_bits(taken as u32), upscaler_of(taken))
+}
+
+/// [`render_size`] for a `scale` and `backend`. Scaled render targets keep
+/// the whole number of 16x16 tiles ([`GRID`]) for every backend, DLSS too:
+/// a DLSS size off the grid (3440x1440 Balanced at 1995x835) leaves partial
+/// tiles that show as lines in reflections (Vodka v0.6.3, #807). Only native
+/// DLSS (DLAA, scale 1.0) renders at the output rectangle itself, 1080-line
+/// modes included.
+fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
+    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        let lines = (f64::from(output) * f64::from(scale) / f64::from(unit) + 0.5).floor() as i32;
+        lines.min(output / unit).max(1) * unit
     };
     (side(width), side(height))
 }
@@ -1824,7 +1835,39 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{DLSS, FSR, History, parse_negate_jitter, parse_preset, perf_quality, scaled_size};
+
+    #[test]
+    fn scaled_render_sizes_have_no_partial_tiles() {
+        assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (2000, 832));
+        assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
+        assert_eq!(scaled_size(3440, 1440, 0.6003, DLSS), (2064, 864));
+        for (scale, expected, mode) in [
+            (1.0, (1920, 1080), 5),
+            (0.77, (1472, 832), 2),
+            (2.0 / 3.0, (1280, 720), 2),
+            (0.58, (1120, 624), 1),
+            (0.5, (960, 544), 0),
+            (1.0 / 3.0, (640, 368), 3),
+        ] {
+            let (w, h) = scaled_size(1920, 1080, scale, DLSS);
+            assert_eq!((w, h), expected);
+            assert_eq!(perf_quality(w as f32 / 1920.0), mode);
+        }
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                for backend in [DLSS, FSR] {
+                    let (w, h) = scaled_size(width, height, scale, backend);
+                    assert_eq!((w % 16, h % 16), (0, 0));
+                    assert!(w <= width && h <= height);
+                }
+            }
+            // Native DLSS (DLAA) is the output rectangle itself.
+            assert_eq!(scaled_size(width, height, 1.0, DLSS), (width, height));
+        }
+        // Other backends at native keep the grid (1080 lines: 67 whole tiles).
+        assert_eq!(scaled_size(1920, 1080, 1.0, FSR), (1920, 1072));
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

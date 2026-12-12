@@ -62,10 +62,17 @@ unsafe extern "C" {
     fn larp_d3d12ma_tight_alignment(heaps: *mut c_void) -> i32;
 }
 
-/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
-/// up to this are cut from such heaps (the allocator's own default size for
-/// its heaps).
+/// The size of a heap of the pools' on a card of 10 GiB or more without
+/// streaming headroom: textures of up to this are cut from such heaps (the
+/// allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// Larger streaming block (`128 MiB`, Vodka `88d765f`) for `>= 10 GiB` cards
+/// with at least `6 GiB` DXGI budget and `4 GiB` headroom below target,
+/// amortizing driver heap creation across texture streaming bursts.
+pub(crate) const BLOCK_STREAMING: u64 = 128 << 20;
+/// Minimum DXGI budget and headroom below target required for [`BLOCK_STREAMING`].
+const STREAMING_MIN_BUDGET: u64 = 6 << 30;
+const STREAMING_MIN_HEADROOM: u64 = 4 << 30;
 /// The size of a heap on a smaller card. A heap goes back only when it is
 /// empty, and the title's streamed textures come and go in pieces of a few
 /// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
@@ -88,13 +95,43 @@ const PIXELS_4K: u64 = 4_000_000;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown, the default) driving `pixels` output pixels (0: unknown).
-/// Cards of 10 GiB or more keep [`BLOCK`] at any resolution.
+/// Cards of 10 GiB or more keep [`BLOCK`] at any resolution when live figures
+/// are unavailable.
+#[cfg(test)]
 pub(crate) fn block_for(dedicated: u64, pixels: u64) -> u64 {
+    select_block_size(None, dedicated, pixels, None)
+}
+
+/// Selects the pool heap block size from an optional `LARP_TEX_BLOCK_MB`
+/// override (`8..=256`), dedicated VRAM, output pixel count, and live card
+/// memory figures. Preserves the `< 9 GiB` 4K (`8 MiB`) and `< 10 GiB`
+/// (`32 MiB`) tiers while promoting roomy `>= 10 GiB` cards (`budget >= 6 GiB`
+/// and `target - used >= 4 GiB`) to [`BLOCK_STREAMING`] (`128 MiB`).
+fn select_block_size(
+    override_mb: Option<&str>,
+    dedicated: u64,
+    pixels: u64,
+    figures: Option<crate::cardmem::Figures>,
+) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
     match dedicated {
-        0 => BLOCK,
-        d if d < SMALL_CARD_4K && pixels > PIXELS_4K => SMALL_CARD_4K_BLOCK,
-        d if d < SMALL_CARD => SMALL_CARD_BLOCK,
-        _ => BLOCK,
+        d if d != 0 && d < SMALL_CARD_4K && pixels > PIXELS_4K => SMALL_CARD_4K_BLOCK,
+        d if d != 0 && d < SMALL_CARD => SMALL_CARD_BLOCK,
+        _ => match figures {
+            Some(f)
+                if f.budget >= STREAMING_MIN_BUDGET
+                    && f.target().saturating_sub(f.used) >= STREAMING_MIN_HEADROOM =>
+            {
+                BLOCK_STREAMING
+            }
+            Some(f) if f.budget < STREAMING_MIN_BUDGET => SMALL_CARD_BLOCK,
+            _ => BLOCK,
+        },
     }
 }
 
@@ -123,6 +160,13 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    if let Some(existing) = ALLOCATOR.get() {
+        return existing.as_ref();
+    }
+    // Query budget before entering `OnceLock::get_or_init` to avoid re-entrancy
+    // through `cardmem::refresh_look() -> texheap::bytes()`.
+    let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
+    let figures = crate::cardmem::figures();
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -132,7 +176,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
-                    let block = block_for(dedicated, output_pixels());
+                    let block = select_block_size(override_mb.as_deref(), dedicated, output_pixels(), figures);
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
@@ -267,8 +311,35 @@ mod tests {
             assert_eq!(block_for(16 << 30, pixels), BLOCK);
             assert_eq!(block_for(0, pixels), BLOCK);
         }
-        for block in [SMALL_CARD_BLOCK, SMALL_CARD_4K_BLOCK] {
+        for block in [BLOCK_STREAMING, SMALL_CARD_BLOCK, SMALL_CARD_4K_BLOCK] {
             assert_eq!(block & 0xFFFF, 0);
         }
+    }
+
+    #[test]
+    fn streaming_blocks_require_headroom_and_preserve_small_card_tiers() {
+        const UHD: u64 = 3840 * 2160;
+        const FHD: u64 = 1920 * 1080;
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: budget });
+        let roomy = card(14 << 30, 1 << 30);
+        let tight_headroom = card(7 << 30, 4 << 30);
+        let capped_small = card(5 << 30, 0);
+
+        // Roomy >= 10 GiB cards (and unknown dedicated) upgrade to 128 MiB streaming blocks.
+        assert_eq!(select_block_size(None, 16 << 30, UHD, roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, 12 << 30, FHD, card(10 << 30, 2 << 30)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, 0, FHD, roomy), BLOCK_STREAMING);
+        // Insufficient headroom stays at 64 MiB; low --card-budget (< 6 GiB) drops to 32 MiB.
+        assert_eq!(select_block_size(None, 16 << 30, FHD, tight_headroom), BLOCK);
+        assert_eq!(select_block_size(None, 16 << 30, FHD, capped_small), SMALL_CARD_BLOCK);
+        // Existing < 9 GiB 4K (8 MiB) and < 10 GiB (32 MiB) tiers are preserved even with headroom.
+        assert_eq!(select_block_size(None, 8 << 30, UHD, card(7 << 30, 1 << 30)), SMALL_CARD_4K_BLOCK);
+        assert_eq!(select_block_size(None, 8 << 30, FHD, card(7 << 30, 1 << 30)), SMALL_CARD_BLOCK);
+        assert_eq!(select_block_size(None, 9 << 30, UHD, card(8 << 30, 1 << 30)), SMALL_CARD_BLOCK);
+        // Explicit LARP_TEX_BLOCK_MB override is bounded to 8..=256 MiB.
+        assert_eq!(select_block_size(Some(" 8 "), 16 << 30, FHD, roomy), 8 << 20);
+        assert_eq!(select_block_size(Some("256"), 8 << 30, FHD, capped_small), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), 8 << 30, FHD, roomy), SMALL_CARD_BLOCK);
+        assert_eq!(select_block_size(Some("257"), 16 << 30, FHD, roomy), BLOCK_STREAMING);
     }
 }

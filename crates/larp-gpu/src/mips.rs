@@ -1275,6 +1275,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -2003,10 +2006,101 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory once per title frame
+/// (`Host::mips_send`, larpcity `#3035` / Vodka `88d765f`): avoids acquiring
+/// the global `MIPS` mutex on repeated split submissions within the same frame.
 pub(crate) fn submission() {
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
     with_mips(|m| m.store.trim());
+}
+
+/// Textures that wait to be made early, or made early wait for their drain,
+/// at most: bounds what making early puts on the card ahead of `Host::mips_send`
+/// (MiniXS `#527`).
+const EARLY_MOST: u64 = 256;
+
+/// Creates `hosted`'s host texture on a dedicated single worker thread
+/// (`larp-mips-textures`) ahead of the render-thread drain (`Host::mips_send`),
+/// avoiding both submit-thread stalls and multi-thread D3D12MA lock contention.
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: std::sync::OnceLock<Option<Ahead<Arc<Hosted>>>> = std::sync::OnceLock::new();
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        hosted.not_given_early();
+    }
+}
+
+fn make_early(hosted: Arc<Hosted>) {
+    if Arc::strong_count(&hosted) <= 1 {
+        hosted.early_dealt_with();
+        return;
+    }
+    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        hosted.not_given_early();
+        return;
+    }
+    let _ = hosted.make_early();
+    hosted.early_dealt_with();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    Queued,
+    Full,
+    Stopped,
+}
+
+struct Ahead<T> {
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once)");
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

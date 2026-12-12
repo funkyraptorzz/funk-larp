@@ -540,6 +540,15 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            for f in &framed {
+                // Null the slot before it can be handed out again: a list
+                // that still names the slot through a stale table sees a null
+                // view (zeros / dropped writes), never the next set's view or
+                // a released resource. Per-frame views describe placed memory
+                // inline, so their title object is never needed.
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+            }
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }

@@ -289,6 +289,62 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// Common console bytes per pair of members across shared physical pages.
+fn common_bytes_matrix<'a>(by_page: impl Iterator<Item = &'a Vec<(usize, usize, usize)>>, n: usize) -> Vec<Vec<u64>> {
+    let mut common = vec![vec![0u64; n]; n];
+    for there in by_page {
+        for &(i, from_i, to_i) in there {
+            for &(j, from_j, to_j) in there {
+                if i != j && from_i < to_j && from_j < to_i {
+                    common[i][j] += (to_i.min(to_j) - from_i.max(from_j)) as u64;
+                }
+            }
+        }
+    }
+    common
+}
+
+/// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
+/// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// The shoreline pass writes an RGBA32F UAV and later samples it, while a
+/// packed-float render target aliases part of it on the console. On D3D12
+/// those textures have opaque native layouts: even matching the guest byte
+/// overlap left a blue fringe along shorelines (PR #443 / issues #295, #322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
+fn allowances_from_common(common: &[Vec<u64>], sizes: &[(u64, u64)]) -> Vec<Vec<u64>> {
+    let n = sizes.len();
+    let scaled = |bytes: u64, k: usize| (u128::from(bytes) * u128::from(sizes[k].0) / u128::from(sizes[k].1.max(1))) as u64;
+    (0..n).map(|i| (0..n).map(|j| scaled(common[i][j], i).min(scaled(common[i][j], j))).collect()).collect()
+}
+
 /// How far the host copies of two members may overlap, in bytes (`[i][j]`):
 /// the bytes the two have in common on the console (where their byte
 /// ranges of one physical page meet, summed over the pages; `by_page` lists
@@ -300,20 +356,10 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// as before, gave coloured outlines along edges on cards that share the
 /// pool (larpcity/larp#1816; the limit is hasmangreg's, from that issue).
 /// Two with no bytes in common may not overlap at all.
+#[cfg(test)]
 fn allowances<'a>(by_page: impl Iterator<Item = &'a Vec<(usize, usize, usize)>>, sizes: &[(u64, u64)]) -> Vec<Vec<u64>> {
-    let n = sizes.len();
-    let mut common = vec![vec![0u64; n]; n];
-    for there in by_page {
-        for &(i, from_i, to_i) in there {
-            for &(j, from_j, to_j) in there {
-                if i != j && from_i < to_j && from_j < to_i {
-                    common[i][j] += (to_i.min(to_j) - from_i.max(from_j)) as u64;
-                }
-            }
-        }
-    }
-    let scaled = |bytes: u64, k: usize| (u128::from(bytes) * u128::from(sizes[k].0) / u128::from(sizes[k].1.max(1))) as u64;
-    (0..n).map(|i| (0..n).map(|j| scaled(common[i][j], i).min(scaled(common[i][j], j))).collect()).collect()
+    let common = common_bytes_matrix(by_page, sizes.len());
+    allowances_from_common(&common, sizes)
 }
 
 /// Whether one placed at `[at, end)` may lie with one at `[from, to)` that
@@ -395,7 +441,20 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         });
     }
     let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.title)).collect();
-    let allow = allowances(by_page.values(), &sizes);
+    let common = common_bytes_matrix(by_page.values(), ones.len());
+    let mut allow = allowances_from_common(&common, &sizes);
+    // PR #443: keep partially-overlapping shoreline RGBA32F UAV and
+    // R11G11B10_FLOAT RT+UAV textures disjoint on D3D12.
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if allow[i][j] > 0
+                && incompatible_float_alias((&ones[i].desc, ones[i].title), (&ones[j].desc, ones[j].title), common[i][j])
+            {
+                allow[i][j] = 0;
+                allow[j][i] = 0;
+            }
+        }
+    }
     // Each at an offset where it overlaps everything placed by no more than
     // the two may ([`allowances`]): the smallest of a few orders
     // ([`pack_alias_heaps`]).
@@ -656,7 +715,7 @@ fn pack_alias_heaps(items: &[PackItem], allow: &[Vec<u64>], heaps_n: usize) -> (
 
 #[cfg(test)]
 mod tests {
-    use super::{PAGE, PackItem, allowances, heap_extent, may_overlap, pack_alias_heaps, pack_one_order};
+    use super::{PAGE, PackItem, allowances, heap_extent, incompatible_float_alias, may_overlap, pack_alias_heaps, pack_one_order};
 
     fn items(sizes: &[(u64, usize)]) -> Vec<PackItem> {
         sizes
@@ -775,5 +834,31 @@ mod tests {
         assert!(may_overlap(0, 0x2000, 0x1000, 0x3000, 0x1000));
         assert!(!may_overlap(0, 0x2000, 0x1000, 0x3000, 0xfff));
         assert!(!may_overlap(0, 0x4000, 0x1000, 0x2000, 0));
+    }
+
+    #[test]
+    fn shoreline_float_views_cannot_share_a_partial_allocation() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
     }
 }
