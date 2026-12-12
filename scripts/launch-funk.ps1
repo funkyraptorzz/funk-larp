@@ -235,6 +235,24 @@ try {
     }
 } catch {}
 
+# HDR and V-Sync come from options.ini only; settings.ini (F10) has no hdr or vsync key.
+$hdrNote = if ($opt['hdr'] -eq 'on') { 'on (needs Windows HDR turned on for this display)' } else { 'off (SDR)' }
+# Streamline's proxies present at sync interval 0, so V-Sync cannot apply while they are loaded.
+$vsyncIgnored = ($opt['vsync'] -eq 'on') -and ($env:LARP_FG_BACKEND -eq 'streamline')
+$vsyncNote = if ($vsyncIgnored) { 'on requested but IGNORED by Streamline (tearing possible)' }
+    elseif ($opt['vsync'] -eq 'on') { 'on (no tearing, slightly more latency)' }
+    else { 'off (tearing possible without G-SYNC / FreeSync; lowest latency)' }
+$misplaced = @()
+$settingsIni = Join-Path $env:LARP_DATA_DIR '7952987A\settings.ini'
+if (Test-Path -LiteralPath $settingsIni) {
+    try {
+        foreach ($line in Get-Content -LiteralPath $settingsIni -ErrorAction Stop) {
+            if ($line -match '^\s*(hdr|hdr_paper_white|vsync)\s*=') { $misplaced += $Matches[1].ToLowerInvariant() }
+        }
+    } catch {}
+}
+$misplaced = @($misplaced | Select-Object -Unique)
+
 Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
 Write-Host "  game:       $title ($(if ($SeriesS) { 'Series S' } else { 'Series X' }))"
 Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']), vsync=$($opt['vsync']))"
@@ -242,6 +260,16 @@ Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
 Write-Host "  log:        $log"
+Write-Host "  hdr:        $hdrNote"
+Write-Host "  vsync:      $vsyncNote"
+if ($vsyncIgnored) {
+    Write-Host '  NOTE: for V-Sync, set fg_backend = ngx in options.ini (built-in Frame Gen still works),' -ForegroundColor Yellow
+    Write-Host '        or keep Streamline and use G-SYNC / FreeSync or a frame_rate cap.' -ForegroundColor Yellow
+}
+if ($misplaced.Count -gt 0) {
+    Write-Host "  NOTE: $settingsIni sets $($misplaced -join ', '), which it does not read." -ForegroundColor Yellow
+    Write-Host "        Set it in $ini instead (e.g. hdr = on / vsync = on)." -ForegroundColor Yellow
+}
 if ($nvHeapDefault) {
     Write-Host ''
     Write-Host '  WARNING: NVIDIA shader heap is still at the default 512 MiB!' -ForegroundColor Yellow

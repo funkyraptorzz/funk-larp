@@ -1799,10 +1799,25 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
+                let mode = super::playstation::mode();
+                if mode == super::playstation::Mode::Off {
                     self.ps_cache.clear();
                 } else {
+                    // Keep the HID backend reading (adaptive triggers, light
+                    // bar) even when its pads do not take a slot.
                     super::playstation::pads_into(&mut self.ps_cache);
+                    let xinput_present = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
+                    if !super::playstation::use_native_hid(mode, xinput_present) {
+                        // A remapper's virtual pad is this same controller:
+                        // do not read it twice. Its HID reader keeps sending
+                        // the last motor speeds until told to stop.
+                        self.ps_cache.clear();
+                        for id in PS_SLOT_IDS.iter().map(|id| id.load(Ordering::Relaxed)) {
+                            if id != u64::MAX {
+                                super::playstation::rumble(id, 0, 0);
+                            }
+                        }
+                    }
                 }
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {

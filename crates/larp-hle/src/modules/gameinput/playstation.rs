@@ -1077,6 +1077,18 @@ fn parse_dualsense_mode(raw: Option<&str>) -> Mode {
     Mode::Auto
 }
 
+/// Whether native HID PlayStation pads take host slots this poll: never when
+/// off, beside XInput's pads when both, and in automatic mode only while
+/// XInput lists no pad. A remapper's virtual Xbox pad (DS4Windows, Steam
+/// Input, DSX) is the same physical pad, so reading both doubled every press.
+pub(super) fn use_native_hid(mode: Mode, xinput_present: bool) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Auto => !xinput_present,
+        Mode::Both => true,
+    }
+}
+
 /// `LARP_DUALSENSE`, named before the DualShock 4 was read and kept for
 /// both: 0 reads no PlayStation pad, 1 reads them beside XInput's pads, and
 /// anything else only while XInput lists none.
@@ -1134,7 +1146,7 @@ pub(super) fn slots(
     assigned: &mut [Option<u64>; super::PADS],
     hid: impl FnOnce() -> Vec<(u64, PadState)>,
 ) -> [Option<PadState>; super::PADS] {
-    if mode == Mode::Off || mode == Mode::Auto && xinput.iter().any(Option::is_some) {
+    if !use_native_hid(mode, xinput.iter().any(Option::is_some)) {
         assigned.fill(None);
         return xinput;
     }
@@ -2118,6 +2130,16 @@ mod tests {
             slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
             Some(physical)
         );
+    }
+
+    #[test]
+    fn automatic_mode_never_doubles_a_remapped_pad_with_its_hid_device() {
+        assert!(use_native_hid(Mode::Auto, false));
+        assert!(!use_native_hid(Mode::Auto, true));
+        assert!(!use_native_hid(Mode::Off, false));
+        assert!(!use_native_hid(Mode::Off, true));
+        assert!(use_native_hid(Mode::Both, false));
+        assert!(use_native_hid(Mode::Both, true));
     }
 
     #[test]
