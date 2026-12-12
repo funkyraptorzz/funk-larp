@@ -10157,8 +10157,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         // Measured: the entry is a view of the host's with a size.
+        // Use a dedicated non-uniform handle so AMD's `amdxc64` never merges
+        // `getDimensions` with a uniform load handle (null read at 0x8, +0x861b9f).
         self.note_slot(&src);
-        let h = self.size_view_handle(site, first, &src, props, image.is_none())?;
+        let h = self.size_view_handle(site, &src, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -10830,24 +10832,23 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
-    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62 / Darner amd.rs):
-    /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819`) during shader
-    /// compilation when a buffer's `getDimensions` size query shares a uniform heap handle with
-    /// the buffer's loads. Giving the size query its own non-uniform handle prevents merging.
+    /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (LarpCity `#1723` / VODKA `6afd6b4`):
+    /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819` at `+0x861b9f`)
+    /// during shader compilation when `getDimensions` on a loaded descriptor view (buffer or
+    /// texture) shares a uniform heap handle with loads. Giving `getDimensions` its own
+    /// non-uniform handle prevents merging.
     fn size_view_handle(
         &mut self,
         site: Site,
-        first: u8,
         src: &Source,
         props: (u32, u32),
-        buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
-            return self.handle(site, src, false, props);
+        if let Source::Loaded { load, first } = src {
+            let index = self.heap_index(*load, *first, false)?;
+            let index = self.listed(src, index, false, props);
+            return Ok(self.s.heap_handle(self.cur, index, false, true, props));
         }
-        let index = self.heap_index(site, first, false)?;
-        let index = self.listed(src, index, false, props);
-        Ok(self.s.heap_handle(self.cur, index, false, true, props))
+        self.handle(site, src, false, props)
     }
 
     /// A handle for the descriptor `src` read at `site`.
