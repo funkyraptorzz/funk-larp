@@ -62,9 +62,45 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse motion pending one poll: dx in the low half, dy in the high
+/// half, one word so a packet's axes are added and taken together -- a
+/// poll between the two updates cannot split one diagonal packet across
+/// two samples (#5954).
+static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+
+/// Packs one packet's axes: dx low, dy high (two's complement each).
+fn pack_motion(dx: i32, dy: i32) -> u64 {
+    (u64::from(dy as u32) << 32) | u64::from(dx as u32)
+}
+
+fn unpack_motion(v: u64) -> (i32, i32) {
+    (v as u32 as i32, (v >> 32) as u32 as i32)
+}
+
+/// Adds one raw packet's axes to the pending motion. The CAS loop
+/// recomputes both lanes per retry, so a carry out of the low half can
+/// never leak into dy, as a plain packed `fetch_add` could.
+fn add_raw_motion(dx: i32, dy: i32) {
+    let _ = RAW_MOTION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let (x, y) = unpack_motion(cur);
+        Some(pack_motion(x.wrapping_add(dx), y.wrapping_add(dy)))
+    });
+}
+
+/// Takes the pending motion, both axes in one swap.
+fn take_raw_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+}
+
+/// The pending motion, without taking it.
+#[cfg(test)]
+fn pending_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
+}
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+/// The wheel as a rifle scope's zoom while one is up (`super::scopezoom`).
+static SCOPE_ZOOM: Mutex<super::scopezoom::ScopeZoom> =
+    Mutex::new(super::scopezoom::ScopeZoom::new());
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
@@ -189,6 +225,10 @@ const WM_APP_SYNC_CURSOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_
 /// the controller so the OS cursor hides cleanly and stray mouse movement never
 /// turns the camera.
 pub(super) fn note_pad_activity() {
+    // The world map's pointer goes back to the pad (`crate::mapmouse`, #4276).
+    if controls_mode() != ControlsMode::Mnk {
+        crate::mapmouse::on_pad_activity();
+    }
     let was = PAD_ACTIVE.swap(true, Ordering::Relaxed);
     if !was || CAPTURED.load(Ordering::Relaxed) || MAP_RELEASED.load(Ordering::Relaxed) {
         PAD_SYNC_NEEDED.store(true, Ordering::Release);
@@ -250,6 +290,19 @@ pub(crate) struct ControlMeta {
     pub(crate) label: &'static str,
     pub(crate) about: &'static str,
     pub(crate) default_text: &'static str,
+}
+
+impl ControlMeta {
+    /// The control's names in the order the runtime reads them
+    /// ([`build_bindings`]): legacy spellings first, except `menu`, `view`
+    /// and the flight keys, whose own name comes first (#5945). The F10
+    /// menu and its export read the same way, so they show what is in effect.
+    fn binding_names(&self) -> impl Iterator<Item = &'static str> {
+        let canonical_first = matches!(self.key, "menu" | "view") || self.key.starts_with("flight_");
+        let first = canonical_first.then_some(self.key);
+        let last = (!canonical_first).then_some(self.key);
+        first.into_iter().chain(self.aliases.iter().copied()).chain(last)
+    }
 }
 
 /// Ordered list of controls editable live in `F10 -> Controls`.
@@ -763,6 +816,115 @@ fn vk_name(vk: u8) -> String {
         0xDE => "Quote".to_owned(),
         other => format!("0x{other:02X}"),
     }
+}
+
+/// The character a US layout prints on each punctuation key [`vk_name`]
+/// names: its names describe these characters.
+const US_KEY_CHARS: &[(u8, char)] = &[
+    (0xBA, ';'),
+    (0xBB, '='),
+    (0xBC, ','),
+    (0xBD, '-'),
+    (0xBE, '.'),
+    (0xBF, '/'),
+    (0xC0, '`'),
+    (0xDB, '['),
+    (0xDC, '\\'),
+    (0xDD, ']'),
+    (0xDE, '\''),
+];
+
+/// The extra key beside left Shift on ISO keyboards (`<` on a German one).
+const VK_OEM_102: u8 = 0xE2;
+
+/// A key's name as the F10 menu shows it (#6054): [`vk_name`], except for a
+/// punctuation key whose character on the active layout (`layout_char`) is
+/// not the one the name describes (`ö` for `Grave` on a German layout).
+/// The files keep [`vk_name`]'s name, whatever the layout.
+fn key_label(vk: u8, layout_char: Option<char>) -> String {
+    let us_char = US_KEY_CHARS.iter().find(|&&(k, _)| k == vk).map(|&(_, c)| c);
+    match layout_char {
+        Some(c)
+            if (us_char.is_some() || vk == VK_OEM_102)
+                && Some(c) != us_char
+                && !c.is_whitespace()
+                && !c.is_control() =>
+        {
+            // As key caps print letters (`Ö`); `ß` has no one-letter capital.
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u.to_string(),
+                _ => c.to_string(),
+            }
+        }
+        _ => vk_name(vk),
+    }
+}
+
+/// The character the foreground window's keyboard layout puts on a
+/// punctuation key, if it has one. Layouts are per thread, and the one the
+/// player switches is the game window's, not this thread's.
+#[cfg(windows)]
+fn layout_char(vk: u8) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if vk != VK_OEM_102 && !US_KEY_CHARS.iter().any(|&(k, _)| k == vk) {
+        return None;
+    }
+    // SAFETY: plain queries. No foreground window gives thread 0, which
+    // GetKeyboardLayout reads as this thread. The top bit of the result
+    // marks a dead key (`´`, `^`); the character is in the low word.
+    let mapped = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(thread))
+    };
+    char::from_u32(mapped & 0xFFFF).filter(|&c| c != '\0')
+}
+
+#[cfg(not(windows))]
+fn layout_char(_vk: u8) -> Option<char> {
+    None
+}
+
+/// [`key_label`] on this machine's layout.
+fn shown_name(vk: u8) -> String {
+    key_label(vk, layout_char(vk))
+}
+
+/// A key name from `controls.ini` (`Grave`) as the F10 menu shows it on
+/// this machine's layout (`Ö`).
+pub(crate) fn shown_key(name: &str) -> String {
+    parse_vk(name).map_or_else(|| name.to_owned(), shown_name)
+}
+
+/// `Some([])` is explicitly unbound; `None` when no name has a usable value
+/// (the built-in binding). The first name with one wins, as in
+/// [`build_bindings`].
+fn configured_keys<'a>(
+    custom: &HashMap<String, String>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<u8>> {
+    for name in names {
+        let Some(raw) = custom.get(name) else { continue };
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+            return Some(Vec::new());
+        }
+        let mut parsed = Vec::new();
+        for vk in trimmed.split(',').filter_map(|p| parse_vk(p.trim())) {
+            if !parsed.contains(&vk) {
+                parsed.push(vk);
+            }
+        }
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn normalize_rebind_vk(vk: u8) -> u8 {
@@ -1446,33 +1608,24 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// A control's keys as the F10 Controls tab shows them, on this machine's
+/// keyboard layout.
 pub(crate) fn format_binding(control_key: &str) -> String {
+    binding_names(control_key, shown_name)
+}
+
+/// A control's keys named by `name`, joined by `, `, read in the runtime's
+/// order ([`ControlMeta::binding_names`]).
+fn binding_names(control_key: &str, name: fn(u8) -> String) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
-    let lookup = std::iter::once(meta.key)
-        .chain(meta.aliases.iter().copied())
-        .find_map(|k| guard.entries.get(k));
-    match lookup {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
-                "(unbound)".to_owned()
-            } else {
-                let names: Vec<String> = trimmed
-                    .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
-                    .collect();
-                if names.is_empty() {
-                    meta.default_text.to_owned()
-                } else {
-                    names.join(", ")
-                }
-            }
-        }
+    match configured_keys(&guard.entries, meta.binding_names()) {
+        Some(keys) if keys.is_empty() => "(unbound)".to_owned(),
+        Some(keys) => keys.into_iter().map(name).collect::<Vec<_>>().join(", "),
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
@@ -1516,7 +1669,8 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    // The file's names, not the layout's: an export is read on other machines.
+    let shown = binding_names(control_key, vk_name);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
@@ -2071,8 +2225,7 @@ pub fn mouse_captured() -> bool {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
@@ -2775,7 +2928,7 @@ pub fn handle_window_message(
                 if matches!(message, wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN) {
                     MAP_MOUSE_USED.store(true, Ordering::Relaxed);
                 }
-                crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
                 return false;
             }
         }
@@ -2831,7 +2984,7 @@ pub fn handle_window_message(
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
@@ -3065,8 +3218,7 @@ pub fn handle_window_message(
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                add_raw_motion(dx, dy);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
@@ -3517,11 +3669,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
+    let wheel_bit = match wheel.signum() {
+        1 => LEFT,
+        -1 => RIGHT,
+        _ => 0,
+    };
+    buttons |= wheel_bit;
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
@@ -3590,8 +3743,34 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    // Through a rifle's scope the wheel zooms (`scopezoom`, #587): D-pad Up /
+    // Down in place of the Left / Right it sends otherwise. The weapon is read
+    // only while the aim trigger is held on foot.
+    let scoped = captured
+        && !driving
+        && !flying
+        && !map_open
+        && !wheel_open
+        && left_trigger > 0.5
+        && crate::vehicle::seat() == crate::vehicle::Seat::None
+        && crate::vehicle::equipped_weapon_hash().is_some_and(crate::vehicle::is_scoped_rifle);
+    {
+        let mut zoom = SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner());
+        if scoped {
+            buttons &= !wheel_bit;
+            match zoom.poll(wheel, super::now()) {
+                1 => buttons |= UP,
+                -1 => buttons |= DOWN,
+                _ => {}
+            }
+        } else {
+            zoom.reset();
+        }
+    }
+
+    let (pending_dx, pending_dy) = take_raw_motion();
+    let dx = pending_dx as f32;
+    let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
@@ -3651,11 +3830,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Serializes tests across modules that share these input statics
+/// (`crate::mapmouse` among them).
+#[cfg(test)]
+pub(crate) static INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use super::INPUT_TEST_LOCK as MOUSE_TEST_LOCK;
 
     #[test]
     #[cfg(windows)]
@@ -3969,6 +4153,49 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_packet_is_taken_together_not_split() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // #5954: with two statics, a poll between the X and the Y update
+        // delivered (18, 0) then (0, -11). One packed word: both or neither.
+        let saved = RAW_MOTION.swap(0, Ordering::Relaxed);
+        assert_eq!(take_raw_motion(), (0, 0));
+        add_raw_motion(18, -11);
+        assert_eq!(take_raw_motion(), (18, -11));
+        add_raw_motion(1, 2);
+        add_raw_motion(3, 4);
+        assert_eq!(take_raw_motion(), (4, 6));
+        // A negative dx never borrows from dy.
+        add_raw_motion(-1, 0);
+        assert_eq!(take_raw_motion(), (-1, 0));
+        // Concurrent producers drained while they run: each packet lands once.
+        const PRODUCERS: i32 = 4;
+        const PACKETS: i32 = 250;
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..PACKETS {
+                        add_raw_motion(1, -1);
+                    }
+                })
+            })
+            .collect();
+        let mut taken = (0i32, 0i32);
+        while producers.iter().any(|p| !p.is_finished()) {
+            let (x, y) = take_raw_motion();
+            taken = (taken.0 + x, taken.1 + y);
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        let (x, y) = take_raw_motion();
+        taken = (taken.0 + x, taken.1 + y);
+        assert_eq!(taken, (PRODUCERS * PACKETS, -PRODUCERS * PACKETS));
+        RAW_MOTION.store(saved, Ordering::Relaxed);
+    }
+
+    #[test]
     fn ads_sensitivity_scales_only_while_aiming_armed() {
         assert!((effective_look_sensitivity(0.8, 0.5, false) - 0.8).abs() < 1e-6);
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
@@ -4139,6 +4366,72 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn a_punctuation_key_shows_the_character_its_layout_prints() {
+        // German layout (MapVirtualKeyW's characters on Windows 11, 0x0407).
+        for (vk, layout, shown) in [
+            (0xC0, 'ö', "Ö"),
+            (0xBA, 'ü', "Ü"),
+            (0xDE, 'ä', "Ä"),
+            (0xDB, 'ß', "ß"),
+            (0xBF, '#', "#"),
+            (0xBB, '+', "+"),
+            (0xDC, '^', "^"),
+            (0xDD, '´', "´"),
+            (0xE2, '<', "<"),
+        ] {
+            assert_eq!(key_label(vk, Some(layout)), shown, "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn a_key_keeps_its_name_where_the_layout_agrees_or_says_nothing() {
+        assert_eq!(key_label(0xC0, Some('`')), "Grave");
+        assert_eq!(key_label(0xBA, Some(';')), "Semicolon");
+        assert_eq!(key_label(0xBC, Some(',')), "Comma");
+        assert_eq!(key_label(0xC0, None), "Grave");
+        assert_eq!(key_label(0xE2, None), vk_name(0xE2));
+        // Letters, F keys and the mouse keep their names.
+        assert_eq!(key_label(b'Z', Some('Y')), "Z");
+        assert_eq!(key_label(0x70, Some('x')), vk_name(0x70));
+        assert_eq!(key_label(0x05, Some('x')), "Mouse4");
+        // A blank or control character is no label.
+        assert_eq!(key_label(0xC0, Some(' ')), "Grave");
+        assert_eq!(key_label(0xC0, Some('\u{8}')), "Grave");
+    }
+
+    #[test]
+    fn a_shown_key_name_falls_back_to_the_text_it_was_given() {
+        assert_eq!(shown_key("not a key"), "not a key");
+        assert_eq!(shown_key("Z"), "Z");
+    }
+
+    /// #5945: F10 and its export read a control's names in the runtime's
+    /// order, so a legacy spelling that wins at runtime is what they show.
+    #[test]
+    fn binding_names_follow_the_runtime_precedence() {
+        let meta = |key: &str| *CONTROLS.iter().find(|m| m.key == key).unwrap();
+        assert_eq!(meta("move_up").binding_names().collect::<Vec<_>>(), ["moveup", "move_up"]);
+        assert_eq!(meta("sprint").binding_names().collect::<Vec<_>>(), ["a", "sprint"]);
+        assert_eq!(meta("menu").binding_names().collect::<Vec<_>>(), ["menu", "start"]);
+        assert_eq!(meta("view").binding_names().collect::<Vec<_>>(), ["view", "back", "select"]);
+        assert_eq!(
+            meta("flight_throttle_up").binding_names().collect::<Vec<_>>(),
+            ["flight_throttle_up", "flightthrottleup"]
+        );
+
+        let ini = parse_ini_text("move_up = W\nmoveup = Up, Mouse4\nmenu = NotAKey\nstart = F7, F7\nview = none\nback = F9\n");
+        assert_eq!(configured_keys(&ini, meta("move_up").binding_names()), Some(vec![0x26, 0x05]));
+        // An unusable canonical value falls through to the alias, deduplicated.
+        assert_eq!(configured_keys(&ini, meta("menu").binding_names()), Some(vec![0x76]));
+        // An explicit `none` is unbound, and wins over a later alias.
+        assert_eq!(configured_keys(&ini, meta("view").binding_names()), Some(vec![]));
+        assert_eq!(configured_keys(&ini, meta("jump").binding_names()), None);
+        // Agrees with what the runtime binds.
+        let b = build_bindings(&ini);
+        assert_eq!(b.move_up, vec![0x26, 0x05]);
     }
 
     #[test]
@@ -4689,8 +4982,7 @@ mod tests {
         menu_capture: u8,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: u64,
         wheel_accum: i32,
     }
 
@@ -4721,8 +5013,7 @@ mod tests {
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
-                raw_dx: RAW_DX.load(Ordering::Relaxed),
-                raw_dy: RAW_DY.load(Ordering::Relaxed),
+                raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
@@ -4740,8 +5031,7 @@ mod tests {
             MAP_MOUSE_USED.store(false, Ordering::Relaxed);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             saved
         }
@@ -4768,8 +5058,7 @@ mod tests {
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
-            RAW_DX.store(self.raw_dx, Ordering::Relaxed);
-            RAW_DY.store(self.raw_dy, Ordering::Relaxed);
+            RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
         }
     }
@@ -5515,8 +5804,7 @@ mod tests {
 
         // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
         MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_MOTION.store(0, Ordering::Relaxed);
 
         assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
         assert!(!handle_window_message(
@@ -5525,13 +5813,11 @@ mod tests {
             0,
             0xCAFE,
         ));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+        assert_eq!(pending_motion(), (0, 0));
 
         // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
         assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+        assert_eq!(pending_motion(), (18, -11));
 
         // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
         assert!(!set_capture(hwnd_a, false));

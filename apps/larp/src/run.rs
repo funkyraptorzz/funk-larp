@@ -181,6 +181,18 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
+        // The one script-event hook, before any module registers a receiver:
+        // the pause menu's entry and any future script-event handlers share it.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        if let Err(why) = install_pause_after_dispatcher(events, || {
+            // SAFETY: the recognized title image is mapped and has not started yet.
+            unsafe { larp_hle::settings::pause::install(&image) }
+        }) {
+            tracing::warn!(why, "pause menu: installation skipped");
+        }
+    }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
@@ -270,6 +282,10 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -1277,4 +1293,21 @@ fn apply_zen2_patches(image: &larp_loader::LoadedImage) {
         }
     }
     larp_hle::modules::d3d12x::on_every_report(report_console_insn);
+}
+
+fn install_pause_after_dispatcher(
+    dispatcher: Result<(), &'static str>,
+    install_pause: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    dispatcher.and_then(|()| install_pause())
+}
+
+#[cfg(test)]
+#[test]
+fn pause_hooks_are_not_installed_without_the_dispatcher() {
+    assert_eq!(
+        install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+        Err("slot write failed"),
+    );
+    assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
 }

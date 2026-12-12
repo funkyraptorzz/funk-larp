@@ -196,9 +196,11 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// The processors under the largest L3 cache(s), restricted to the fastest core class.
 ///
 /// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+/// unioned and disable `fast` placement. Pick the best allowed domain when it
+/// can provide all console processors (or unconditionally when `force_single`
+/// is set for `LARP_CORES=ccd0`), tie-breaking to lowest logical index (CCD0);
+/// otherwise preserve the union.
+fn largest_cache_mask_for(caches: &[(u64, u64)], fast: u64, allowed: u64, force_single: bool) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -215,23 +217,37 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
-        && let Some(mask) = masks
+    if masks.len() > 1 {
+        let best = masks
             .iter()
             .copied()
-            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
-    {
-        return mask;
+            .filter(|&m| (m & allowed) != 0)
+            .max_by(|&a, &b| {
+                let ca = (a & allowed).count_ones();
+                let cb = (b & allowed).count_ones();
+                ca.cmp(&cb)
+                    .then_with(|| (b & allowed).trailing_zeros().cmp(&(a & allowed).trailing_zeros()))
+            });
+        if let Some(mask) = best
+            && (force_single || (mask & allowed).count_ones() >= CONSOLE_PROCESSORS as u32)
+        {
+            return mask;
+        }
     }
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+#[cfg(test)]
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    largest_cache_mask_for(caches, fast, u64::MAX, false)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// sizes differ, or one sufficiently large domain (or CCD0 under `Mode::Ccd0`)
+/// when equal-sized L3 caches span multiple CCDs; otherwise all of that class.
+/// `None` where the host does not describe its cores or has several processor groups.
+fn better(mode: Mode, allowed: u64) -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -246,14 +262,28 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
+    let under = largest_cache_mask_for(&caches, fast, allowed, mode == Mode::Ccd0);
     Some(if under & fast != 0 { under & fast } else { fast })
+}
+
+/// Minimum overflow logical processors required before offloading heavy
+/// background runtime workers away from the title's fast cores in [`Plan::BindFast`].
+const MIN_BACKGROUND_THREADS: u32 = 4;
+
+/// Whether heavy background runtime workers offload onto overflow cores
+/// (secondary Ryzen CCD or E-cores on >=14-thread fast sets) in [`Plan::BindFast`]
+/// (`LARP_CORES_BG`, default on unless `0`/`off`/`false`/`no`).
+fn offload_background_wanted() -> bool {
+    std::env::var("LARP_CORES_BG").map_or(true, |v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
 }
 
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast,
+    Ccd0,
     FastStrict,
     Hybrid,
     Title,
@@ -265,9 +295,15 @@ enum Mode {
 enum Plan {
     /// Nothing is bound or hinted (`LARP_CORES=free`, `title`, or uniform CPU).
     Free,
-    /// Bind title threads and layer frame threads to `fast` (e.g. X3D CCD or
-    /// CPUs with >= 14 logical processors in their fastest class).
-    BindFast { fast: usize },
+    /// Bind title threads and layer frame threads to `fast` (e.g. X3D CCD,
+    /// symmetric dual-CCD `ccd0`, or CPUs with >= 14 logical processors in
+    /// their fastest class), optionally offloading heavy background workers
+    /// onto overflow cores (`allowed & !fast`) when at least
+    /// [`MIN_BACKGROUND_THREADS`] remain and `LARP_CORES_BG` is not disabled.
+    BindFast {
+        fast: usize,
+        background: Option<usize>,
+    },
     /// Hybrid topology with fewer fastest-class threads than the console's 14
     /// processors: title and frame threads stay unbound across `allowed` (with
     /// soft P-core ideal-processor hints on layer frame threads), while
@@ -280,7 +316,7 @@ enum Plan {
 }
 
 /// Pure topology planner, separated for unit testing.
-fn select_plan(mode: Mode, better: Option<u64>, allowed: usize) -> Plan {
+fn select_plan_with(mode: Mode, better: Option<u64>, allowed: usize, offload_bg: bool) -> Plan {
     if matches!(mode, Mode::Free | Mode::Title) {
         return Plan::Free;
     }
@@ -295,18 +331,24 @@ fn select_plan(mode: Mode, better: Option<u64>, allowed: usize) -> Plan {
     let e_mask = allowed_u64 & !p_mask;
     let p_cores = p_mask as usize;
     let e_cores = e_mask as usize;
+    let background = (offload_bg && e_mask.count_ones() >= MIN_BACKGROUND_THREADS).then_some(e_cores);
     match mode {
-        Mode::FastStrict => Plan::BindFast { fast: p_cores },
+        Mode::FastStrict | Mode::Ccd0 => Plan::BindFast { fast: p_cores, background },
         Mode::Hybrid => Plan::Hybrid { p_cores, e_cores, allowed },
         Mode::Fast => {
             if (p_mask.count_ones() as usize) < CONSOLE_PROCESSORS && e_mask != 0 {
                 Plan::Hybrid { p_cores, e_cores, allowed }
             } else {
-                Plan::BindFast { fast: p_cores }
+                Plan::BindFast { fast: p_cores, background }
             }
         }
         Mode::Title | Mode::Free => Plan::Free,
     }
+}
+
+#[cfg(test)]
+fn select_plan(mode: Mode, better: Option<u64>, allowed: usize) -> Plan {
+    select_plan_with(mode, better, allowed, true)
 }
 
 /// Returns the 0-based bit index of the `n`-th (mod popcount) set bit in `mask`.
@@ -340,14 +382,15 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `hybrid`, `fast-strict`, `title` or `free`), as
+/// `LARP_CORES` (`fast`, `ccd0`, `hybrid`, `fast-strict`, `title` or `free`), as
 /// [`larp_core::switch::word`] reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     match larp_core::switch::word_in(
         "LARP_CORES",
         value,
-        &["fast", "hybrid", "fast-strict", "title", "free"],
+        &["fast", "ccd0", "hybrid", "fast-strict", "title", "free"],
     ) {
+        Some("ccd0") => Mode::Ccd0,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         Some("hybrid") => Mode::Hybrid,
@@ -365,8 +408,11 @@ pub fn start() {
                 larp_gpu::on_frame_thread(frame_thread);
             }
         }
-        Plan::BindFast { .. } => {
+        Plan::BindFast { background, .. } => {
             larp_gpu::on_frame_thread(frame_thread);
+            if background.is_some() {
+                larp_gpu::on_background_thread(background_thread);
+            }
             #[cfg(feature = "diagnostics")]
             larp_gpu::on_report(report);
         }
@@ -399,12 +445,12 @@ fn choose_plan() -> Plan {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Plan::Free;
     }
-    let better = better();
+    let better = better(m, allowed as u64);
     if better.is_none() {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Plan::Free;
     }
-    let resolved = select_plan(m, better, allowed);
+    let resolved = select_plan_with(m, better, allowed, offload_background_wanted());
     match resolved {
         Plan::Free => {
             tracing::info!(
@@ -412,7 +458,17 @@ fn choose_plan() -> Plan {
                 "thread placement: the host's cores are all alike to the process; nothing is bound"
             );
         }
-        Plan::BindFast { fast } => {
+        Plan::BindFast { fast, background: Some(bg) } => {
+            tracing::info!(
+                bound = listed(fast as u64),
+                background = listed(bg as u64),
+                free = listed(allowed as u64),
+                "thread placement: title & GPU frame threads bound to fast/single-CCD cores; \
+                 background workers (in-play pipeline compiles, blob writers, DirectStorage decompression, \
+                 reaper/watchdog) offloaded to overflow cores (LARP_CORES_BG=0 disables offload)"
+            );
+        }
+        Plan::BindFast { fast, background: None } => {
             tracing::info!(
                 bound = listed(fast as u64),
                 free = listed(allowed as u64),
@@ -458,7 +514,7 @@ static IDEAL_NEXT: AtomicU64 = AtomicU64::new(0);
 /// The hard-bound fast-core mask when [`Plan::BindFast`] is active.
 fn bound_to() -> Option<usize> {
     match plan() {
-        Plan::BindFast { fast } => Some(fast),
+        Plan::BindFast { fast, .. } => Some(fast),
         Plan::Hybrid { .. } | Plan::Free => None,
     }
 }
@@ -616,7 +672,7 @@ fn frame_thread() {
         }
     }
     match plan() {
-        Plan::BindFast { fast } => {
+        Plan::BindFast { fast, .. } => {
             let _ = bind_mask(current_thread(), Side::Layer, fast);
         }
         Plan::Hybrid { p_cores, .. } => hint_ideal(current_thread(), p_cores, Side::Layer),
@@ -625,20 +681,28 @@ fn frame_thread() {
 }
 
 /// Places a non-frame background worker thread (DirectStorage, COM reaper,
-/// blob writer, stall/watchdog, XMA decoder) onto E-cores in hybrid mode so
-/// background I/O and cleanup never preempt P-cores.
+/// blob writer, stall/watchdog, XMA decoder) onto E-cores in hybrid mode or
+/// onto overflow cores (secondary CCD / E-cores) in [`Plan::BindFast`] so
+/// background I/O and cleanup never preempt fast cores.
 pub fn background_thread() {
-    if let Plan::Hybrid { e_cores, .. } = plan() {
-        let _ = bind_mask(current_thread(), Side::Background, e_cores);
+    match plan() {
+        Plan::Hybrid { e_cores, .. } => {
+            let _ = bind_mask(current_thread(), Side::Background, e_cores);
+        }
+        Plan::BindFast { background: Some(bg), .. } => {
+            let _ = bind_mask(current_thread(), Side::Background, bg);
+        }
+        Plan::BindFast { background: None, .. } | Plan::Free => {}
     }
 }
 
-/// Number of efficiency-core logical processors reserved for background workers
-/// when hybrid mode is active (`None` otherwise).
+/// Number of overflow/efficiency-core logical processors reserved for
+/// background workers when active (`None` otherwise).
 pub fn background_core_count() -> Option<usize> {
     match plan() {
         Plan::Hybrid { e_cores, .. } => Some(e_cores.count_ones() as usize),
-        Plan::BindFast { .. } | Plan::Free => None,
+        Plan::BindFast { background: Some(bg), .. } => Some(bg.count_ones() as usize),
+        Plan::BindFast { background: None, .. } | Plan::Free => None,
     }
 }
 
@@ -744,7 +808,7 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
         recordside::title_affinity(thread);
     }
     match plan() {
-        Plan::BindFast { fast: effective } | Plan::Hybrid { allowed: effective, .. } => {
+        Plan::BindFast { fast: effective, .. } | Plan::Hybrid { allowed: effective, .. } => {
             SAID.call_once(|| {
                 tracing::debug!(
                     asked = listed(mask as u64),
@@ -1177,6 +1241,8 @@ mod topology_tests {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
         assert_eq!(parse_mode(None), Mode::Fast, "unset");
         assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("ccd0"), Mode::Ccd0);
+        assert_eq!(mode("CCD0"), Mode::Ccd0);
         assert_eq!(mode("hybrid"), Mode::Hybrid);
         assert_eq!(mode("fast-strict"), Mode::FastStrict);
         assert_eq!(mode("title"), Mode::Title);
@@ -1219,7 +1285,10 @@ mod topology_tests {
         );
         assert_eq!(
             select_plan(Mode::FastStrict, Some(p_mask), allowed),
-            Plan::BindFast { fast: p_mask as usize }
+            Plan::BindFast {
+                fast: p_mask as usize,
+                background: Some(allowed & !(p_mask as usize)),
+            }
         );
         assert_eq!(select_plan(Mode::Free, Some(p_mask), allowed), Plan::Free);
     }
@@ -1231,11 +1300,51 @@ mod topology_tests {
         let allowed: usize = 0xFFFF_FFFF;
         assert_eq!(
             select_plan(Mode::Fast, Some(p_mask), allowed),
-            Plan::BindFast { fast: 0xFFFF }
+            Plan::BindFast {
+                fast: 0xFFFF,
+                background: Some(0xFFFF_0000),
+            }
+        );
+        // LARP_CORES_BG=0 disables overflow offload while preserving fast-core pinning.
+        assert_eq!(
+            select_plan_with(Mode::Fast, Some(p_mask), allowed, false),
+            Plan::BindFast {
+                fast: 0xFFFF,
+                background: None,
+            }
         );
         assert_eq!(
             select_plan(Mode::Hybrid, Some(p_mask), allowed),
             Plan::Hybrid { p_cores: 0xFFFF, e_cores: 0xFFFF_0000, allowed }
+        );
+    }
+
+    #[test]
+    fn bind_fast_offload_requires_min_overflow_threads_and_ccd0_pins_12c_dual_ccd() {
+        // Fewer than MIN_BACKGROUND_THREADS (4) overflow threads -> no bg offload.
+        let p_mask: u64 = 0xFFFF;
+        let allowed: usize = 0x3_FFFF; // 16 fast + 2 overflow
+        assert_eq!(
+            select_plan_with(Mode::Fast, Some(p_mask), allowed, true),
+            Plan::BindFast {
+                fast: 0xFFFF,
+                background: None,
+            }
+        );
+        // Symmetric dual-CCD 12c/24t (5900X / 7900X / 9900X): CCD0 has 12t < 14,
+        // so `fast` keeps the union, while `ccd0` pins CCD0 and offloads to CCD1.
+        let first = 0x0FFF;
+        let second = 0x0FFF_0000;
+        let all = first | second;
+        assert_eq!(largest_cache_mask_for(&[(32, first), (32, second)], all, all, false), all);
+        let ccd0 = largest_cache_mask_for(&[(32, first), (32, second)], all, all, true);
+        assert_eq!(ccd0, first);
+        assert_eq!(
+            select_plan_with(Mode::Ccd0, Some(ccd0), all as usize, true),
+            Plan::BindFast {
+                fast: first as usize,
+                background: Some(second as usize),
+            }
         );
     }
 
