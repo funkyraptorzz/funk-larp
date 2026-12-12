@@ -301,6 +301,21 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    // Intel's swap chain generates in this run (`crate::xefg`, chosen at
+    // startup with `LARP_XESS_FG`): the menu's entries count in a run without it.
+    if crate::xefg::presents() {
+        let cap = crate::xefg::capped().map_or(String::new(), |(asked, active)| {
+            format!(" {asked}x asked; Intel's runtime offers {active}x on this card.")
+        });
+        return match crate::xefg::status() {
+            Some((version, shown)) => format!(
+                "Intel XeSS {version} frame generation {shown}x (LARP_XESS_FG, chosen at startup).{cap} These entries count in a run without it."
+            ),
+            None => format!(
+                "Intel XeSS frame generation is on (LARP_XESS_FG, chosen at startup), waiting for the upscaler's frames.{cap} These entries count in a run without it."
+            ),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -1233,8 +1248,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's (`crate::slfg`) and Intel's XeSS (`crate::xefg`) frame
+    // generation tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::presents() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -3114,6 +3130,46 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], f32::INFINITY, [1280, 720], true).is_none());
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title
+/// presents next: our copies of its depth and motion vectors (in
+/// [`XEFG_INPUT_STATE`]), what the dispatch said of them, and the camera as
+/// world-to-view and view-to-clip matrices (rows, translation in the fourth).
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the last frame submitted, taken (each frame's once), for
+/// XeSS frame generation. Ported from MiniXS (`take_for_xefg`).
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i.camera.as_ref().and_then(|c| View::of(c, &i)).map(|v| (single(&v.from_world), single(&v.to_clip)));
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
