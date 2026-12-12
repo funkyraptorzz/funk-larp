@@ -150,6 +150,10 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When it last became wholly free (`host::now_ms`); `None` while a
+    /// piece of it is taken. A card spare idle this long is released under
+    /// pressure ([`trim_idle_card_spare`]).
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -162,19 +166,53 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Whether a heap of this kind may be made now ([`Growth`]).
+    growth: Growth,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// Whether a pool may make a heap. A creation the system refuses for want of
+/// memory (`E_OUTOFMEMORY`, as a 10 GB card at its budget answers for a
+/// moment) holds growth back for [`GROWTH_RETRY_MS`] only, its buffers
+/// committed meanwhile; any other refusal is for the session. Before
+/// (`refused` for good after the first failure), one transient refusal a few
+/// minutes into a drive left every buffer of the kind committed for the rest
+/// of the run: a kernel allocation each, zeroed, and the card's memory
+/// fragmented by them (VODKA v0.6.0 Wave 1 `#5692`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Growth {
+    #[default]
+    Ready,
+    /// Refused for memory: may be tried again from this time (`host::now_ms`).
+    RetryAfter(u64),
+    /// Refused otherwise: buffers of this kind are committed from now on.
+    Unsupported,
+}
+
+/// How long a pool refused for memory waits before it makes a heap again.
+const GROWTH_RETRY_MS: u64 = 1_000;
+
+impl Growth {
+    fn allowed(self, now: u64) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::RetryAfter(deadline) => now >= deadline,
+            Self::Unsupported => false,
+        }
+    }
+
+    fn failed(self, error: Option<HRESULT>, now: u64) -> Self {
+        if self != Self::Unsupported && error == Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+            Self::RetryAfter(now.saturating_add(GROWTH_RETRY_MS))
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
+static POOLS: Mutex<[Pool; KINDS]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -223,6 +261,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             let got = (h.heap.clone(), i, at);
             // `LARP_HEAP_AHEAD=1`: room under the kind's line and fewer
             // empty heaps than its spares: the next heap is made ahead, on
@@ -237,7 +276,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             }
             return Some(got);
         }
-        if pool.refused {
+        if !pool.growth.allowed(crate::host::now_ms()) {
             return None;
         }
     }
@@ -267,12 +306,26 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         ahead_made_on_demand(kind, began.elapsed().as_nanos() as u64);
         make_span(kind, frame);
     }
+    let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let previous = pool.growth;
+        pool.growth = previous.failed(error, crate::host::now_ms());
+        let state = pool.growth;
+        drop(pools);
+        if state == Growth::Unsupported && previous != Growth::Unsupported {
+            tracing::warn!(kind = kind as usize, ?error, "no heap for placed buffers: buffers of this kind are committed from now on");
+        } else if previous == Growth::Ready {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    kind = kind as usize,
+                    ?error,
+                    "no heap for placed buffers for now (out of memory): committed buffers for {GROWTH_RETRY_MS} ms, \
+                     then heaps again (said once)"
+                );
+            });
         }
         return None;
     };
@@ -288,9 +341,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if size > len {
         free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if matches!(pool.growth, Growth::RetryAfter(_)) {
+        pool.growth = Growth::Ready;
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -354,6 +410,9 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        if h.empty() && h.empty_since.is_none() {
+            h.empty_since = Some(crate::host::now_ms());
+        }
         // Spares kept: one, or (`LARP_HEAP_AHEAD=1`) two for a kind that grew
         // twice in a minute ([`spares`]).
         let keep = if ahead_mode() == 2 { spares(kind) } else { 1 };
@@ -378,11 +437,57 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         }
     };
     // Dropped outside the lock: the host's release of the heap.
+    release(kind, released);
+}
+
+/// A heap taken out of its pool goes back to the system (outside the pools'
+/// lock: the release may enter the driver), counted.
+fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// How long a card heap stands wholly free before [`trim_idle_card_spare`]
+/// may release it.
+const SPARE_IDLE_MS: u64 = 5_000;
+
+/// Whether a heap wholly free since `empty_since` is idle at `now`.
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Whether the card's use asks for idle spares to go: at or past the
+/// layer's target (`crate::cardmem::Figures::target`).
+fn card_over_target(used: u64, target: u64) -> bool {
+    target > 0 && used >= target
+}
+
+/// Once a frame (`crate::cardmem::pressure_tick`): with the card at or past
+/// its target, one card heap of placed buffers that has stood wholly free
+/// for [`SPARE_IDLE_MS`] goes back to the system. `put_back` releases empty
+/// heaps under pressure only on cards with a budget under 9 GiB, and a
+/// 10 GB card's budget (commonly just over 9 GiB) is not: its spares (one, two with
+/// `LARP_HEAP_AHEAD`, of 128 MiB each) were held for the whole run while
+/// WDDM paged the frame's own resources out (VODKA v0.6.1). The pools' lock
+/// covers the age check and the removal, so a take racing it either cut
+/// from the heap first (and cleared its age) or finds another.
+pub(crate) fn trim_idle_card_spare() {
+    if !crate::cardmem::figures().is_some_and(|f| card_over_target(f.used, f.target())) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        pools[Kind::Card as usize]
+            .heaps
+            .iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    release(Kind::Card, released);
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -983,7 +1088,7 @@ fn ahead_make(kind: Kind) -> bool {
     {
         let pools = pools();
         let pool = &pools[kind as usize];
-        if pool.refused {
+        if !pool.growth.allowed(crate::host::now_ms()) {
             return false;
         }
         // The last heap made ahead gone again soon after: released while
@@ -1049,7 +1154,7 @@ fn ahead_make(kind: Kind) -> bool {
     let mut free = BTreeMap::new();
     free.insert(0, size);
     LAST_AHEAD.lock().unwrap_or_else(|e| e.into_inner())[kind as usize] = (heap.as_raw() as usize, now, 0);
-    let made = Heap { heap, size, free, free_bytes: size };
+    let made = Heap { heap, size, free, free_bytes: size, empty_since: Some(crate::host::now_ms()) };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     match pool.heaps.iter().position(Option::is_none) {
@@ -1095,7 +1200,7 @@ fn upload_prestock() {
         crate::host::name(&heap, || "a heap of placed buffers (upload, stocked at start)".into());
         let mut free = BTreeMap::new();
         free.insert(0, HEAP);
-        let made = Heap { heap, size: HEAP, free, free_bytes: HEAP };
+        let made = Heap { heap, size: HEAP, free, free_bytes: HEAP, empty_since: Some(crate::host::now_ms()) };
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
         match pool.heaps.iter().position(Option::is_none) {
@@ -1186,6 +1291,43 @@ fn ahead_line(exit: bool) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A heap refused for memory (a card at its budget for a moment) holds
+    /// growth back for a second, not for the session; any other refusal is
+    /// for good, and stays so.
+    #[test]
+    fn transient_memory_pressure_does_not_disable_a_pool_for_the_session() {
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let other = Some(HRESULT(0x8007_0057_u32 as i32)); // E_INVALIDARG
+        let retry = Growth::Ready.failed(oom, 100);
+        assert_eq!(retry, Growth::RetryAfter(100 + GROWTH_RETRY_MS));
+        assert!(!retry.allowed(100 + GROWTH_RETRY_MS - 1));
+        assert!(retry.allowed(100 + GROWTH_RETRY_MS));
+        // Failing again while waiting moves the deadline on.
+        assert_eq!(retry.failed(oom, 2_000), Growth::RetryAfter(2_000 + GROWTH_RETRY_MS));
+        // Never overflows.
+        assert_eq!(Growth::Ready.failed(oom, u64::MAX), Growth::RetryAfter(u64::MAX));
+        // Anything else, or no code: committed from then on.
+        assert_eq!(Growth::Ready.failed(other, 0), Growth::Unsupported);
+        assert_eq!(Growth::Ready.failed(None, 0), Growth::Unsupported);
+        assert_eq!(Growth::Unsupported.failed(oom, 0), Growth::Unsupported);
+        assert!(!Growth::Unsupported.allowed(u64::MAX));
+        assert!(Growth::Ready.allowed(0));
+    }
+
+    /// Only a spare free for the whole idle time, with the card at its
+    /// target, is released.
+    #[test]
+    fn trim_requires_a_continuously_empty_spare_and_a_card_at_its_target() {
+        assert!(!spare_idle(None, 10_000));
+        assert!(!spare_idle(Some(6_000), 10_000));
+        assert!(spare_idle(Some(5_000), 10_000));
+        // A clock read before the age was set never underflows.
+        assert!(!spare_idle(Some(10_000), 5_000));
+        assert!(card_over_target(9 << 30, 9 << 30));
+        assert!(!card_over_target((9 << 30) - 1, 9 << 30));
+        assert!(!card_over_target(1, 0));
+    }
 
     #[test]
     fn heap_ahead_mode_by_setting_and_vram() {
