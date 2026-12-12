@@ -520,18 +520,28 @@ pub(super) fn export_path(s: &State) -> PathBuf {
     s.path.with_file_name(FILE_NAME)
 }
 
-/// Writes the export and shows it in Explorer; the note says where.
+/// Writes the export, copies it to the clipboard (to paste in a chat or an
+/// issue, and to import on another machine in one click) and shows it in
+/// Explorer; the note says where.
 pub(super) fn export(s: &State) -> String {
     let entries = snapshot(s);
     let path = export_path(s);
-    match save(&path, &render(&entries)) {
+    let text = render(&entries);
+    match save(&path, &text) {
         Ok(()) => {
             let full = absolute_clean(&path);
             println!("settings       export: {} values written to {}", entries.len(), full.display());
+            let key = match clipboard::put(&text) {
+                Ok(()) => "share.exported_copied",
+                Err(e) => {
+                    println!("settings       export: not copied to the clipboard ({e})");
+                    "share.exported"
+                }
+            };
             show_in_explorer(&full);
             // One line of the classic panel (74 columns): the path's end if it does not fit.
-            let room = NOTE_COLUMNS.saturating_sub(larp_core::i18n::display_width(&larp_core::i18n::format("share.exported", &[&entries.len(), &""])));
-            larp_core::i18n::format("share.exported", &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
+            let room = NOTE_COLUMNS.saturating_sub(larp_core::i18n::display_width(&larp_core::i18n::format(key, &[&entries.len(), &""])));
+            larp_core::i18n::format(key, &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
         }
         Err(e) => {
             println!("settings       export: {} not written ({e})", path.display());
@@ -712,6 +722,117 @@ pub(super) fn finish_pick(s: &mut State, result: Result<Option<PathBuf>, String>
     }
 }
 
+/// Whether `text` is an export of ours (its `[larp-settings]` header), not
+/// whatever else the clipboard holds.
+fn is_export(text: &str) -> bool {
+    text.len() as u64 <= MAX_BYTES
+        && text.lines().any(|l| l.trim().eq_ignore_ascii_case(&format!("[{HEADER}]")))
+}
+
+/// The import in one click: an export on the clipboard (copied by another
+/// player's Export, or from a chat) is applied at once; otherwise the file
+/// dialog opens as before. The note says what happened.
+pub(super) fn import_now(s: &mut State) -> String {
+    match clipboard::take() {
+        Some(text) if is_export(&text) => match parse(&text) {
+            Ok(lines) => {
+                let outcome = apply(s, plan(&lines));
+                println!(
+                    "settings       import: clipboard: {} applied, {} skipped, {} ignored{}",
+                    outcome.applied,
+                    outcome.skipped.len(),
+                    outcome.ignored,
+                    if outcome.restart { ", some at the next start" } else { "" }
+                );
+                larp_core::i18n::format("share.pasted", &[&outcome.note()])
+            }
+            Err(e) => {
+                println!("settings       import: clipboard not imported ({e})");
+                larp_core::i18n::format("share.import_failed", &[&e])
+            }
+        },
+        _ => start_import(s),
+    }
+}
+
+/// The Windows clipboard, as Unicode text.
+mod clipboard {
+    /// Puts `text` on the clipboard.
+    #[cfg(windows)]
+    pub(super) fn put(text: &str) -> Result<(), String> {
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+        use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+        const CF_UNICODETEXT: u32 = 13;
+        // Windows text on the clipboard ends its lines with CR LF.
+        let wide: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain(Some(0)).collect();
+        // SAFETY: an owned block of the text's size, written while locked;
+        // once SetClipboardData takes it, the system owns it, else it is freed.
+        unsafe {
+            let block = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+            if block.is_null() {
+                return Err("out of memory".to_owned());
+            }
+            let at = GlobalLock(block).cast::<u16>();
+            if at.is_null() {
+                windows_sys::Win32::Foundation::GlobalFree(block);
+                return Err("the clipboard memory could not be locked".to_owned());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), at, wide.len());
+            GlobalUnlock(block);
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                windows_sys::Win32::Foundation::GlobalFree(block);
+                return Err("the clipboard is in use".to_owned());
+            }
+            EmptyClipboard();
+            let taken = !SetClipboardData(CF_UNICODETEXT, block).is_null();
+            CloseClipboard();
+            if !taken {
+                windows_sys::Win32::Foundation::GlobalFree(block);
+                return Err("the clipboard refused the text".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// The clipboard's text, if it has some.
+    #[cfg(windows)]
+    pub(super) fn take() -> Option<String> {
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        const CF_UNICODETEXT: u32 = 13;
+        // SAFETY: the handle is the clipboard's, read only while it is open
+        // and locked, and never past its size.
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let mut text = None;
+            if !handle.is_null() {
+                let at = GlobalLock(handle).cast::<u16>();
+                if !at.is_null() {
+                    let units = std::slice::from_raw_parts(at, GlobalSize(handle) / 2);
+                    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    text = Some(String::from_utf16_lossy(&units[..end]));
+                    GlobalUnlock(handle);
+                }
+            }
+            CloseClipboard();
+            text
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn put(_text: &str) -> Result<(), String> {
+        Err("no clipboard on this host".to_owned())
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn take() -> Option<String> {
+        None
+    }
+}
+
 /// Starts the import's dialog; the note says what to do or why not.
 pub(super) fn start_import(s: &State) -> String {
     // The dialog's start folder must be absolute (`SHCreateItemFromParsingName`);
@@ -745,6 +866,23 @@ mod tests {
             entry(CONTROLS_SECTION, "enter_vehicle", "F, E"),
             entry(CONTROLS_SECTION, "jump", "none"),
         ]
+    }
+
+    /// Only an export of ours on the clipboard is imported in one click;
+    /// any other text leaves the file dialog to open as before.
+    #[test]
+    fn only_an_export_on_the_clipboard_is_taken_as_one() {
+        let text = render(&entries());
+        assert!(is_export(&text));
+        assert!(is_export(&text.replace('\n', "\r\n")), "as Windows pastes it");
+        assert!(is_export("  [LARP-SETTINGS]  \nformat = larp-settings\n"));
+        assert!(!is_export(""));
+        assert!(!is_export("gamma = default\n[settings]\n"));
+        assert!(!is_export("see https://example.invalid/[larp-settings]"));
+        assert!(!is_export(&format!("[{HEADER}]\n{}", "x".repeat(MAX_BYTES as usize))));
+        // What the clipboard gives back parses as the file does.
+        let pasted = text.replace('\n', "\r\n");
+        assert_eq!(parse(&pasted).unwrap(), parse(&text).unwrap());
     }
 
     #[test]

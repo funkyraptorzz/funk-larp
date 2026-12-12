@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -58,6 +59,13 @@ fn next_upscale(choices: &[larp_game::settings::Choice], scale: f64) -> Option<u
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+
+static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Schedules an open on the input poll so the activating press is consumed.
+pub(super) fn request_open() {
+    OPEN_REQUESTED.store(true, Ordering::Release);
+}
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -477,8 +485,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             path.display()
                         );
                         s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
+                            "Bound {} -> {} (saved to {}).",
                             meta.label,
+                            mouse::shown_key(&name),
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
@@ -539,14 +548,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             }
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
+    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
+    if open_requested || pressed & TOGGLE != 0 {
+        if !s.menu.open {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
+        } else if !open_requested {
+            close(s);
         }
         return true;
     }
@@ -639,7 +649,7 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if o == IMPORT_ROW && act & CONFIRM != 0 {
-        s.menu.note = Some(share::start_import(s));
+        s.menu.note = Some(share::import_now(s));
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {

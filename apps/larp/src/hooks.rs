@@ -2651,6 +2651,30 @@ extern "C" fn first_person_select() {
     )
 }
 
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+/// removes the title's limit on the camera's turn between two frames, which
+/// made the motion vectors of fast turns far too short (`LARP_TURN_LIMIT=1`
+/// leaves the clamp in place). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::debug!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if larp_core::switch::on("LARP_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call

@@ -254,21 +254,47 @@ fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
+/// With keyboard and mouse bound, a right-stick prompt whose axes have no key
+/// (the mouse is the right stick) shows the mouse (`M↑`, `Mouse`) in place
+/// of the pad's stick picture.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
-    controls
+    let Some(bound) = bound else {
+        return controls.iter().map(|&control| key_label(fallback_key(control))).collect();
+    };
+    let direct: Option<Vec<&'static str>> = controls
         .iter()
-        .map(|&control| match bound {
-            Some(bound) => bound
+        .map(|&control| {
+            bound
                 .iter()
                 .filter(|(bound_to, _)| *bound_to == control)
                 .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+                .find_map(|&key| key_label(key))
         })
-        .collect()
+        .collect();
+    direct.or_else(|| right_stick_mouse_labels(controls))
+}
+
+/// Mouse key-cap labels for right-stick prompts with no key, with keyboard
+/// and mouse: one direction its arrow, several the mouse itself.
+fn right_stick_mouse_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
+    use PadControl::{RightStickDown, RightStickLeft, RightStickRight, RightStickUp};
+    if controls.is_empty()
+        || !controls
+            .iter()
+            .all(|c| matches!(c, RightStickUp | RightStickDown | RightStickLeft | RightStickRight))
+    {
+        return None;
+    }
+    Some(match controls {
+        [RightStickUp] => vec!["M\u{2191}"],
+        [RightStickDown] => vec!["M\u{2193}"],
+        [RightStickLeft] => vec!["M\u{2190}"],
+        [RightStickRight] => vec!["M\u{2192}"],
+        _ => vec!["Mouse"],
+    })
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -1062,8 +1088,19 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        // Not bound (the right stick is the mouse): the mouse's cap.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), Some(vec!["M\u{2191}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickLeft]), Some(vec!["M\u{2190}"]));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::RightStickLeft, PadControl::RightStickRight]),
+            Some(vec!["Mouse"])
+        );
+        // A bound right-stick key keeps its own label.
+        let keyed = vec![(PadControl::RightStickUp, vec![b'I'])];
+        assert_eq!(labels_for(Some(&keyed), &[PadControl::RightStickUp]), Some(vec!["I"]));
+        // Anything else without a key keeps the gamepad picture.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::B]), None);
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp, PadControl::B]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }

@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+mod scopezoom;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -353,6 +354,8 @@ impl Packets {
         ACTIVITY.observe(slot, pad, now());
         if pad.pressed() {
             mouse::note_pad_activity();
+            // Windows counts no pad input as activity (`display`).
+            crate::modules::display::pad_activity();
             if !HOST_PAD_USED.load(Ordering::Relaxed) {
                 HOST_PAD_USED.store(true, Ordering::Relaxed);
                 tracing::debug!(slot, "input: first activity on a host pad");

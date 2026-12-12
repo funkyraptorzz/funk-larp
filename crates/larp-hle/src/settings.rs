@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub mod pause;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -290,7 +291,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::ColorContrast => text.trim().parse::<f64>().ok().filter(|v| (0.5..=1.5).contains(v)),
         Target::ColorSaturation => text.trim().parse::<f64>().ok().filter(|v| (0.0..=2.0).contains(v)),
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -372,6 +375,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         // Read at the first present; the variables there win.
         Target::FrameCap => larp_gpu::framecap::ask_cap(match value {
             Some(1.0) => Some("auto".to_owned()),
@@ -439,6 +443,7 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language
         | Target::FirstPerson
+        | Target::Fov(_)
         | Target::FrameCap
         | Target::FramePacing
         | Target::Field { .. }
@@ -1020,6 +1025,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Fov(_)
             | Target::FrameCap
             | Target::FramePacing
             | Target::Language => None,
@@ -1073,6 +1079,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Fov(_)
             | Target::FrameCap
             | Target::FramePacing
             | Target::Language => {}

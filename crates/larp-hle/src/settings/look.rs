@@ -370,7 +370,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(Item::Import) => {
                 if act & CONFIRM != 0 {
-                    s.menu.note = Some(super::share::start_import(s));
+                    s.menu.note = Some(super::share::import_now(s));
                 }
             }
             Some(Item::Restart) => {

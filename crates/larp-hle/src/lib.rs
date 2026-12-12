@@ -28,7 +28,9 @@ macro_rules! assert_layout {
     }};
 }
 
+mod achievements;
 pub mod firstperson;
+pub mod fov;
 mod host;
 /// Panic catch around our part of a hook (cnf-extras; used by `recguard`).
 pub mod hookguard;
@@ -41,6 +43,7 @@ pub mod rainrange;
 pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;
+pub mod scriptevents;
 pub mod settings;
 pub mod spatial_fallback;
 /// `LARP_FEED_ON_STALL=report|1` (cnf-extras): the title's watchdog fed while a wait of ours is open.
