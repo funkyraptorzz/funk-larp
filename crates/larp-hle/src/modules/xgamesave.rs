@@ -22,17 +22,22 @@
 //! there is no cloud copy, so nothing ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use super::xasync::{self, AsyncBlock, E_INVALIDARG};
+use super::xasync::{self, AsyncBlock, E_INVALIDARG, ProviderData};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
 };
 use super::{storage, xuser};
 use crate::runtime;
+
+mod order;
+#[cfg(test)]
+mod async_tests;
 
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
@@ -75,10 +80,55 @@ const BLOB_COUNT: &str = "blobs";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+static SAVES: LazyLock<Arc<order::Order>> = LazyLock::new(Arc::default);
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+fn saves_lock() -> order::Turn<'static> {
+    SAVES.enter()
+}
+
+fn flush_on_console_event() {
+    if !SAVES.flush(std::time::Duration::from_secs(3)) {
+        tracing::warn!("game save: console close timed out waiting for pending updates");
+    }
+}
+
+/// Allow accepted commits a shared grace period across orderly exit paths.
+/// A stalled writer can leave a .new directory. The previous committed
+/// version stays readable until the atomic rename publishes its replacement.
+pub fn shutdown() {
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+    if !SAVES.shutdown(GRACE) {
+        tracing::warn!(
+            operation = "shutdown",
+            category = "commit_timeout",
+            "game save: shutdown grace expired, pending updates may be lost"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            flush_on_console_event();
+        }
+        0
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -434,6 +484,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -518,9 +569,14 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    #[cfg(test)]
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        self.apply(saves_lock())
+    }
+
+    /// Applies the update as one new version of the container. Returning releases
+    /// the FIFO turn before publishing async status, which may run title code.
+    fn apply(&self, _turn: order::Turn<'_>) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1015,28 +1071,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut Arc<Update>,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(Arc::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut Arc<Update>) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut Arc<Update>,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -1057,24 +1113,95 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    Arc::make_mut(update).changes.push((name, Some(data)));
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+struct PendingSubmit {
+    gate: Mutex<Option<usize>>,
+}
+
+thread_local! {
+    static COMPLETING_PTR: Cell<usize> = const { Cell::new(0) };
+}
+
+fn complete_pending(pending: &Arc<PendingSubmit>, hr: HRESULT) {
+    struct ClearCompleting(usize);
+    impl Drop for ClearCompleting {
+        fn drop(&mut self) {
+            COMPLETING_PTR.set(self.0);
+        }
+    }
+
+    let mut guard = pending.gate.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(addr) = guard.take() else {
+        return;
+    };
+    let prev = COMPLETING_PTR.replace(Arc::as_ptr(pending) as usize);
+    let _clear = ClearCompleting(prev);
+    xasync::XAsyncComplete(addr as *mut AsyncBlock, hr, 0);
+}
+
+fn pending_submit(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+) -> Result<impl FnOnce(HRESULT) -> Option<order::Task> + Send + 'static, HRESULT> {
+    const OP_CLEANUP: u32 = 4;
+    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+        if op == OP_CLEANUP {
+            // SAFETY: owned `Arc` reference passed to `XAsyncBegin` below.
+            let ptr = unsafe { (*data).context }.cast::<PendingSubmit>();
+            let pending = unsafe { Arc::from_raw(ptr) };
+            if COMPLETING_PTR.get() != ptr as usize {
+                *pending.gate.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        S_OK
+    }
+
+    let pending = Arc::new(PendingSubmit {
+        gate: Mutex::new(Some(block as usize)),
+    });
+    let raw = Arc::into_raw(pending.clone());
+    let hr = xasync::XAsyncBegin(block, raw.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
+    if hr < 0 {
+        // SAFETY: `XAsyncBegin` failed before registering `OP_CLEANUP`, so `raw` is still ours.
+        drop(unsafe { Arc::from_raw(raw) });
+        return Err(hr);
+    }
+    Ok(move |hr| -> Option<order::Task> {
+        Some(Box::new(move || complete_pending(&pending, hr)))
+    })
+}
+
+extern "system" fn submit_async(
+    _: This,
+    update: *const Arc<Update>,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    #[cfg(windows)]
+    install_console_ctrl_handler();
+    let identity = (&raw const SUBMIT).cast();
+    let Some(snapshot) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    // Cancellation ends the wait, not the accepted commit. A callback
+    // entering the FIFO must already be behind this snapshot.
+    SAVES.schedule(
+        || pending_submit(block, identity),
+        move |turn| snapshot.apply(turn),
+    )
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

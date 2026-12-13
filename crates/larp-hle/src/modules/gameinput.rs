@@ -381,10 +381,20 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PadKind {
+    #[default]
+    Xbox,
+    PlayStation,
+}
+
 /// The host's input.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    fn pad_kind(&self, _slot: usize) -> PadKind {
+        PadKind::Xbox
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -828,6 +838,115 @@ struct State {
     running: Vec<(u64, ThreadId)>,
 }
 
+#[derive(Default)]
+struct InputPromptTracker {
+    current: Option<larp_game::prompts::Style>,
+    pad_buttons: [u32; PADS],
+    pad_dirs: [[i8; 6]; PADS],
+    prev_keys: [u64; 4],
+    motion: Option<(Instant, i32, i32)>,
+}
+
+impl InputPromptTracker {
+    fn observe(
+        &mut self,
+        now: Instant,
+        mode: mouse::ControlsMode,
+        pads: &[Option<PadState>; PADS],
+        kinds: &[PadKind; PADS],
+        keys: &[KeyState],
+        (clicked, dx, dy): (bool, i32, i32),
+    ) -> Option<larp_game::prompts::Style> {
+        use larp_game::prompts::Style;
+        let mut active_pad = None;
+        for s in 0..PADS {
+            let Some(pad) = pads[s] else {
+                (self.pad_buttons[s], self.pad_dirs[s]) = (0, [0; 6]);
+                continue;
+            };
+            let mut edge = pad.buttons & !self.pad_buttons[s] != 0;
+            self.pad_buttons[s] = pad.buttons;
+            for (dir, v) in self.pad_dirs[s].iter_mut().zip([
+                pad.left_trigger,
+                pad.right_trigger,
+                pad.left_x,
+                pad.left_y,
+                pad.right_x,
+                pad.right_y,
+            ]) {
+                let next = if v >= 0.40 {
+                    1
+                } else if v <= -0.40 {
+                    -1
+                } else if v * f32::from(*dir) <= 0.20 {
+                    0
+                } else {
+                    *dir
+                };
+                edge |= next != 0 && next != *dir;
+                *dir = next;
+            }
+            if edge && active_pad.is_none() {
+                active_pad = Some(if kinds[s] == PadKind::PlayStation {
+                    Style::PlayStation
+                } else {
+                    Style::Xbox
+                });
+            }
+        }
+        let mut cur_keys = [0u64; 4];
+        for k in keys {
+            cur_keys[(k.virtual_key >> 6) as usize] |= 1u64 << (k.virtual_key & 63);
+        }
+        let key_edge = (0..4).any(|i| cur_keys[i] & !self.prev_keys[i] != 0);
+        self.prev_keys = cur_keys;
+        if self
+            .motion
+            .is_some_and(|(t, _, _)| now.saturating_duration_since(t) >= Duration::from_millis(180))
+        {
+            self.motion = None;
+        }
+        let mouse_edge = if clicked {
+            self.motion = None;
+            true
+        } else if dx != 0 || dy != 0 {
+            let (t, x, y) = self.motion.unwrap_or((now, 0, 0));
+            let (x, y) = (x.saturating_add(dx), y.saturating_add(dy));
+            if x.unsigned_abs().max(y.unsigned_abs()) >= 12 {
+                self.motion = None;
+                true
+            } else {
+                self.motion = Some((t, x, y));
+                false
+            }
+        } else {
+            false
+        };
+        let next = match (self.current, active_pad, key_edge || mouse_edge) {
+            (_, Some(s), false) => {
+                self.motion = None;
+                s
+            }
+            (_, _, true) => Style::KeyCaps,
+            (None, _, _) if mode == mouse::ControlsMode::Mnk => Style::KeyCaps,
+            (None, _, _)
+                if (0..PADS).any(|s| pads[s].is_some() && kinds[s] == PadKind::PlayStation) =>
+            {
+                Style::PlayStation
+            }
+            (None, _, _) if pads.iter().any(Option::is_some) || mode == mouse::ControlsMode::Pad => {
+                Style::Xbox
+            }
+            (None, _, _) => Style::KeyCaps,
+            (Some(prev), None, false) => prev,
+        };
+        (self.current != Some(next)).then(|| {
+            self.current = Some(next);
+            next
+        })
+    }
+}
+
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
@@ -840,6 +959,7 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -872,6 +992,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            prompts: Mutex::new(InputPromptTracker::default()),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -935,11 +1056,12 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, kinds, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -951,11 +1073,24 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, kinds, keys)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        if let Some(style) = lock(&self.prompts).observe(
+            Instant::now(),
+            mouse::controls_mode(),
+            &pads,
+            &kinds,
+            &keys,
+            mouse::take_activity(),
+        ) {
+            if style != larp_game::prompts::Style::KeyCaps {
+                mouse::reset_activity();
+            }
+            larp_game::prompts::set_active_style(style);
+        }
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1851,6 +1986,14 @@ mod host {
             None
         }
 
+        fn pad_kind(&self, slot: usize) -> PadKind {
+            if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != u64::MAX {
+                PadKind::PlayStation
+            } else {
+                PadKind::Xbox
+            }
+        }
+
         fn keys(&mut self) -> Vec<KeyState> {
             keys()
         }
@@ -2012,5 +2155,179 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod prompt_tracker_tests {
+    use super::*;
+    use larp_game::prompts::Style;
+
+    fn key(vk: u8) -> KeyState {
+        KeyState {
+            virtual_key: vk,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn switches_between_kbm_playstation_and_xbox_with_drift_and_bump_filtering() {
+        let mut tracker = InputPromptTracker::default();
+        let t0 = Instant::now();
+        let ps_kinds = [PadKind::PlayStation, PadKind::Xbox, PadKind::Xbox, PadKind::Xbox];
+        let ps_idle = [Some(PadState::default()), None, None, None];
+
+        // Initial pick: connected PlayStation pad starts in PlayStation style.
+        assert_eq!(
+            tracker.observe(t0, mouse::ControlsMode::Auto, &ps_idle, &ps_kinds, &[], (false, 0, 0)),
+            Some(Style::PlayStation)
+        );
+
+        // Small mouse bump (< 12 counts) does not switch to KeyCaps.
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(16),
+                mouse::ControlsMode::Auto,
+                &ps_idle,
+                &ps_kinds,
+                &[],
+                (false, 5, -6),
+            ),
+            None
+        );
+
+        // After >= 180 ms, previous bump expires, so another 6 counts still does not switch.
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(200),
+                mouse::ControlsMode::Auto,
+                &ps_idle,
+                &ps_kinds,
+                &[],
+                (false, 6, 0),
+            ),
+            None
+        );
+
+        // Accumulating >= 12 counts within 180 ms switches to KeyCaps.
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(220),
+                mouse::ControlsMode::Auto,
+                &ps_idle,
+                &ps_kinds,
+                &[],
+                (false, 6, 0),
+            ),
+            Some(Style::KeyCaps)
+        );
+
+        // Stick drift below 0.40 does not switch back to PlayStation.
+        let drift = [
+            Some(PadState {
+                left_x: 0.35,
+                right_y: -0.39,
+                left_trigger: 0.30,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(240),
+                mouse::ControlsMode::Auto,
+                &drift,
+                &ps_kinds,
+                &[],
+                (false, 0, 0),
+            ),
+            None
+        );
+
+        // Deliberate stick deflection >= 0.40 switches back to PlayStation.
+        let deflect = [
+            Some(PadState {
+                left_x: 0.50,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(260),
+                mouse::ControlsMode::Auto,
+                &deflect,
+                &ps_kinds,
+                &[],
+                (false, 0, 0),
+            ),
+            Some(Style::PlayStation)
+        );
+
+        // Mouse click switches immediately to KeyCaps.
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(280),
+                mouse::ControlsMode::Auto,
+                &deflect,
+                &ps_kinds,
+                &[],
+                (true, 0, 0),
+            ),
+            Some(Style::KeyCaps)
+        );
+
+        // Pressing A on an Xbox pad in slot 1 switches to Xbox.
+        let xb_press = [
+            Some(PadState {
+                left_x: 0.50,
+                ..Default::default()
+            }),
+            Some(PadState {
+                buttons: A,
+                ..Default::default()
+            }),
+            None,
+            None,
+        ];
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(300),
+                mouse::ControlsMode::Auto,
+                &xb_press,
+                &ps_kinds,
+                &[],
+                (false, 0, 0),
+            ),
+            Some(Style::Xbox)
+        );
+
+        // Pressing a keyboard key switches back to KeyCaps; holding it does not re-emit.
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(320),
+                mouse::ControlsMode::Auto,
+                &xb_press,
+                &ps_kinds,
+                &[key(b'W')],
+                (false, 0, 0),
+            ),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            tracker.observe(
+                t0 + Duration::from_millis(340),
+                mouse::ControlsMode::Auto,
+                &xb_press,
+                &ps_kinds,
+                &[key(b'W')],
+                (false, 0, 0),
+            ),
+            None
+        );
     }
 }

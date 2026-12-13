@@ -67,6 +67,11 @@ pub fn mnk_enabled() -> bool {
 /// poll between the two updates cannot split one diagonal packet across
 /// two samples (#5954).
 static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+static MOUSE_CLICKED: AtomicBool = AtomicBool::new(false);
+static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+static LAST_CURSOR_POS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_CURSOR_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Packs one packet's axes: dx low, dy high (two's complement each).
 fn pack_motion(dx: i32, dy: i32) -> u64 {
@@ -2683,6 +2688,54 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+fn note_mouse_delta(dx: i32, dy: i32) {
+    MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+    MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+}
+
+pub(super) fn take_activity() -> (bool, i32, i32) {
+    (
+        MOUSE_CLICKED.swap(false, Ordering::AcqRel),
+        MOUSE_DX.swap(0, Ordering::Relaxed),
+        MOUSE_DY.swap(0, Ordering::Relaxed),
+    )
+}
+
+pub(super) fn reset_activity() {
+    MOUSE_CLICKED.store(false, Ordering::Release);
+    MOUSE_DX.store(0, Ordering::Relaxed);
+    MOUSE_DY.store(0, Ordering::Relaxed);
+    LAST_CURSOR_POS.store(u64::MAX, Ordering::Relaxed);
+    LAST_CURSOR_HWND.store(0, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn observe_window_mouse_activity(target: usize, message: u32, wparam: usize, lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN => {
+            MOUSE_CLICKED.store(true, Ordering::Release);
+        }
+        wm::WM_MOUSEWHEEL if ((wparam >> 16) as u16) as i16 != 0 => {
+            MOUSE_CLICKED.store(true, Ordering::Release);
+        }
+        wm::WM_MOUSEMOVE if !CAPTURED.load(Ordering::Relaxed) => {
+            let (x, y) = ((lparam as i16) as i32, ((lparam >> 16) as i16) as i32);
+            let prev = LAST_CURSOR_POS.swap(
+                ((x as u32 as u64) << 32) | (y as u32 as u64),
+                Ordering::Relaxed,
+            );
+            if LAST_CURSOR_HWND.swap(target, Ordering::Relaxed) == target && prev != u64::MAX {
+                note_mouse_delta(
+                    x.saturating_sub((prev >> 32) as u32 as i32),
+                    y.saturating_sub(prev as u32 as i32),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Acquires, transfers, or releases relative mouse capture for `hwnd`.
 ///
 /// Returns `true` when `capture` is `true` and `hwnd` holds active mouse capture
@@ -2753,6 +2806,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             }
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            LAST_CURSOR_POS.store(u64::MAX, Ordering::Relaxed);
+            LAST_CURSOR_HWND.store(0, Ordering::Relaxed);
             discard_motion();
             tracing::debug!("mouse: released");
         } else if hidden_here != 0 {
@@ -2893,6 +2948,7 @@ pub fn handle_window_message(
     {
         let _ = register_raw_mouse_if_unset(target);
     }
+    observe_window_mouse_activity(target, message, wparam, lparam);
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
     // when the 8 ms poll recently confirmed the map is closed.
@@ -3026,6 +3082,7 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                reset_activity();
                 set_capture(hwnd, false);
             }
             false
@@ -3036,6 +3093,7 @@ pub fn handle_window_message(
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
+                    reset_activity();
                     set_capture(hwnd, false);
                 }
             } else {
@@ -3059,6 +3117,7 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                reset_activity();
                 set_capture(hwnd, false);
             }
             false
@@ -3220,6 +3279,7 @@ pub fn handle_window_message(
                 // Relative motion
                 add_raw_motion(dx, dy);
                 if dx != 0 || dy != 0 {
+                    note_mouse_delta(dx, dy);
                     crate::vehicle::note_mouse_motion();
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
@@ -4984,6 +5044,11 @@ mod tests {
         right_stick_mouse_active: bool,
         raw_motion: u64,
         wheel_accum: i32,
+        mouse_clicked: bool,
+        mouse_dx: i32,
+        mouse_dy: i32,
+        last_cursor_pos: u64,
+        last_cursor_hwnd: usize,
     }
 
     #[cfg(windows)]
@@ -5015,6 +5080,11 @@ mod tests {
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                mouse_clicked: MOUSE_CLICKED.load(Ordering::Relaxed),
+                mouse_dx: MOUSE_DX.load(Ordering::Relaxed),
+                mouse_dy: MOUSE_DY.load(Ordering::Relaxed),
+                last_cursor_pos: LAST_CURSOR_POS.load(Ordering::Relaxed),
+                last_cursor_hwnd: LAST_CURSOR_HWND.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -5033,6 +5103,7 @@ mod tests {
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            reset_activity();
             saved
         }
     }
@@ -5060,6 +5131,11 @@ mod tests {
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            MOUSE_CLICKED.store(self.mouse_clicked, Ordering::Relaxed);
+            MOUSE_DX.store(self.mouse_dx, Ordering::Relaxed);
+            MOUSE_DY.store(self.mouse_dy, Ordering::Relaxed);
+            LAST_CURSOR_POS.store(self.last_cursor_pos, Ordering::Relaxed);
+            LAST_CURSOR_HWND.store(self.last_cursor_hwnd, Ordering::Relaxed);
         }
     }
 
