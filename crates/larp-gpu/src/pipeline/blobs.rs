@@ -684,6 +684,9 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// The bytes of the entries in the writer's queue now (disk-backed
+    /// pending blobs), for bulk-worker backpressure ([`queued_bytes`]).
+    queue_bytes: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -708,6 +711,7 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_bytes: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -889,8 +893,10 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let bytes = blob.len() as u64;
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    COUNTS.queue_bytes.fetch_add(bytes, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
@@ -900,12 +906,20 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        COUNTS.queue_bytes.fetch_sub(bytes, Relaxed);
     }
 }
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
+}
+
+/// The bytes of the disk-backed blobs given to the writer and not written
+/// yet: what bulk workers watch before taking another pipeline
+/// ([`super::make::wait_for_writer_backlog`]).
+pub(crate) fn queued_bytes() -> u64 {
+    COUNTS.queue_bytes.load(Relaxed)
 }
 
 /// The most entries given to the writer and not written yet at once, since
@@ -921,6 +935,7 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
         pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    COUNTS.queue_bytes.fetch_sub(blob.len() as u64, Relaxed);
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
@@ -1001,9 +1016,10 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 }
 
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// every 20 s, when the title created pipelines the list lacks,
+/// entries were written since the last time, or the warm manifest has
+/// unsaved entries, the writer appends to the list, saves the manifest
+/// and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1012,7 +1028,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::dirty() {
         return;
     }
     LAST.store(now, Relaxed);
@@ -1020,12 +1036,27 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// Enqueues an immediate catalog and warm-manifest save (a checkpoint), used
+/// when the startup queue drains and when the render phases finish, so a
+/// crash soon after does not lose the manifest entries made during startup.
+pub(crate) fn checkpoint() {
+    send(Job::Created);
+}
+
+/// At the end (`end_title`): waits up to 10 s for the writer's queue to be
+/// written, says what is left, then says the counts.
 pub(crate) fn end() {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    let remaining = COUNTS.queue.load(Relaxed);
+    if remaining > 0 {
+        tracing::warn!(
+            remaining,
+            remaining_mb = COUNTS.queue_bytes.load(Relaxed) >> 20,
+            "pipeline blobs: some entries were not written before the end, they will be compiled again by the next run"
+        );
     }
     say("the end");
 }
@@ -1050,7 +1081,7 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
+    tracing::info!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
@@ -1062,6 +1093,7 @@ fn say(at: &str) {
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
+        queue_mb = format_args!("{:.1}", COUNTS.queue_bytes.load(Relaxed) as f64 / 1e6),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),

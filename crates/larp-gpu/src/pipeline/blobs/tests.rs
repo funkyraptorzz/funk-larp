@@ -538,3 +538,20 @@ fn only_a_measured_cold_cache_counts_not_an_unknown_one() {
     assert!(!driver_cache_state_is_cold(DRIVER_WARM));
     assert!(!driver_cache_state_is_cold(DRIVER_UNKNOWN));
 }
+
+/// The disk-backed writer's pending bytes are counted so bulk workers can
+/// pause before the single writer falls too far behind. (Reads the global
+/// `COUNTS.queue_bytes`, so the suite runs it serially with `--test-threads=1`
+/// like the other global-counter tests.)
+#[test]
+fn the_disk_writer_backlog_is_counted_in_bytes() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let blob: Arc<[u8]> = Arc::from(&b"0123456789"[..]); // 10 bytes, header excluded
+    let before = queued_bytes();
+    keep(&store, PSO, blob.clone(), false);
+    assert_eq!(queued_bytes(), before + blob.len() as u64, "an entry's bytes join the backlog");
+    await_persistence(&store, &blob);
+    assert_eq!(queued_bytes(), before, "the writer forgets the entry and its bytes");
+    drop(store);
+}
