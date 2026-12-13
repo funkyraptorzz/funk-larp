@@ -694,6 +694,23 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
+/// Asks for every live card heap at [`crate::residency::Priority::Critical`]
+/// again (`crate::cardmem`, after the use went over the budget and came back),
+/// so what the system moved to the PC's memory may come back.
+pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
+    // Collected first: the residency call stays outside the pools' lock.
+    let heaps: Vec<ID3D12Heap> = {
+        let pools = pools();
+        [Kind::Card, Kind::CardTilesFixed]
+            .into_iter()
+            .flat_map(|k| pools[k as usize].heaps.iter().flatten().map(|h| h.heap.clone()))
+            .collect()
+    };
+    for heap in &heaps {
+        crate::residency::set_heap(device, heap, crate::residency::Priority::Critical);
+    }
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {

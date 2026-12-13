@@ -22,8 +22,8 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
-//! unmapped: a structure freed and another built in its place a frame later costs no queue
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`]
+//! (less on a small or nearly full card, [`idle_us_for`]) is unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
@@ -78,6 +78,28 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// The same on a card of 6 GiB or less ([`TINY_CARD`]).
+const IDLE_TINY_CARD_US: u64 = 1_000_000;
+/// The same on any card whose use is within [`TIGHT_MARGIN`] of its target or
+/// past it: an empty chunk's memory is what the card lacks then, and a quarter
+/// of a second still spares what is freed and built again a frame later.
+const IDLE_TIGHT_US: u64 = 250_000;
+const TIGHT_MARGIN: u64 = 128 << 20;
+/// Dedicated memory under which a card counts as 6 GiB or less.
+const TINY_CARD: u64 = 7 << 30;
+
+/// How long a chunk with no user stands mapped, with `room` under the card's
+/// target (`crate::cardmem::room`; `u64::MAX` unknown) and `dedicated` bytes
+/// of memory on the card (0 unknown).
+fn idle_us_for(room: u64, dedicated: u64) -> u64 {
+    if room < TIGHT_MARGIN {
+        IDLE_TIGHT_US
+    } else if dedicated != 0 && dedicated < TINY_CARD {
+        IDLE_TINY_CARD_US
+    } else {
+        IDLE_US
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -509,6 +531,8 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    // No look at the system here (the submission lock is held): the frame's.
+    let idle_for = idle_us_for(crate::cardmem::room(), host.adapter_memory());
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment), or among
     // the idle ones unmapped from a buffer still alive: the copy queue goes on writing that
@@ -539,7 +563,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_for > now {
                 break;
             }
             idle.pop_front();
@@ -687,6 +711,19 @@ mod span_tests {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_chunks_go_sooner_on_a_small_or_nearly_full_card() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(idle_us_for(u64::MAX, 8 * GIB), IDLE_US);
+    assert_eq!(idle_us_for(GIB, 16 * GIB), IDLE_US);
+    assert_eq!(idle_us_for(GIB, 0), IDLE_US);
+    assert_eq!(idle_us_for(GIB, 6 * GIB), IDLE_TINY_CARD_US);
+    assert_eq!(idle_us_for(TIGHT_MARGIN, 8 * GIB), IDLE_US);
+    assert_eq!(idle_us_for(TIGHT_MARGIN - 1, 8 * GIB), IDLE_TIGHT_US);
+    assert_eq!(idle_us_for(0, 6 * GIB), IDLE_TIGHT_US);
 }
 
 #[cfg(test)]
