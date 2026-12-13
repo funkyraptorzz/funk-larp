@@ -1,34 +1,204 @@
-//! Startup hardware & driver health advisor for `larp`.
+//! Startup pre-flight check and hardware advisor for `larp run --execute`,
+//! run before mods load and the title is mapped.
 //!
-//! Checks (read-only, sub-millisecond, no admin required):
-//! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
+//! Checks (read-only, no admin required, nothing is changed or aborted):
+//! 1. Which GPU DXGI would pick: name, vendor, dedicated video memory.
+//! 2. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
-//! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. Advice for GPUs with 8 GiB of dedicated video memory or less.
+//! 4. Required and optional runtime DLLs beside `larp.exe`.
+//! 5. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //!
-//! Set `LARP_NO_ADVISOR=1` to silence.
+//! `LARP_NO_ADVISOR=1` silences the advice; missing required DLLs are still said.
 
+use std::path::{Path, PathBuf};
+
+use larp_hle::mfg::AdapterInfo;
+
+const NVIDIA: u32 = 0x10DE;
+const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
+const GIB: u64 = 1 << 30;
+
+/// Where runtimes are looked for and what changes which of them are needed.
+struct RuntimeEnv<'a> {
+    /// The folder of `larp.exe`.
+    bin: &'a Path,
+    /// A folder override (`LARP_SDL_PATH` and the like), if set and not empty.
+    var: &'a dyn Fn(&str) -> Option<PathBuf>,
+    exists: &'a dyn Fn(&Path) -> bool,
+    /// The Agility SDK's `D3D12Core.dll` is used (not under Wine, not `LARP_AGILITY=0`).
+    agility: bool,
+    /// The GPU vendor, if DXGI could say.
+    vendor: Option<u32>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MissingRuntimes {
+    required: Vec<&'static str>,
+    optional: Vec<&'static str>,
+}
+
+fn missing_runtimes(env: &RuntimeEnv) -> MissingRuntimes {
+    let bin = env.bin;
+    let has = |dirs: &[Option<PathBuf>], file: &str| {
+        dirs.iter().flatten().any(|d| (env.exists)(&d.join(file)))
+    };
+    let mut missing = MissingRuntimes::default();
+
+    if env.agility && !(env.exists)(&bin.join("D3D12").join("D3D12Core.dll")) {
+        missing.required.push(r"D3D12\D3D12Core.dll");
+    }
+    // As the loader does: the override replaces the executable's folder.
+    let sdl = (env.var)("LARP_SDL_PATH").unwrap_or_else(|| bin.to_path_buf());
+    if !has(&[Some(sdl)], "SDL3.dll") {
+        missing.required.push("SDL3.dll");
+    }
+
+    // NVIDIA's runtimes mean nothing on an AMD or Intel card. `dxcompiler.dll`
+    // is optional: the translator runs without it, and `setup-runtime.cmd` does
+    // not provide it.
+    if !matches!(env.vendor, Some(AMD | INTEL)) {
+        if !has(&[(env.var)("LARP_DXC_DIR"), Some(bin.to_path_buf())], "dxcompiler.dll") {
+            missing.optional.push("dxcompiler.dll");
+        }
+        let dlss = [(env.var)("LARP_DLSS_PATH"), Some(bin.join("dlss")), Some(bin.to_path_buf())];
+        for file in ["nvngx_dlss.dll", "nvngx_dlssd.dll"] {
+            if !has(&dlss, file) {
+                missing.optional.push(file);
+            }
+        }
+        let streamline = [
+            (env.var)("LARP_STREAMLINE_DIR"),
+            Some(bin.join("streamline")),
+            Some(bin.join("dlss")),
+            (env.var)("LARP_DLSS_PATH"),
+        ];
+        if !has(&streamline, "sl.interposer.dll") {
+            missing.optional.push("sl.interposer.dll");
+        }
+    }
+    let fsr = [(env.var)("LARP_FSR_PATH"), Some(bin.join("fsr")), Some(bin.to_path_buf())];
+    if !has(&fsr, "amd_fidelityfx_loader_dx12.dll") {
+        missing.optional.push("amd_fidelityfx_loader_dx12.dll");
+    }
+    missing
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HeapAdvice {
+    /// Below 1024 MiB; `current_mb` is 512 when the profile sets nothing.
+    Low { current_mb: u32, recommended_mb: u32 },
+    /// An NVIDIA GPU whose heap could not be read.
+    Unknown,
+}
+
+/// `heap` is `nvprofile::query_heap_mb`'s answer: `None` unreadable,
+/// `Some(None)` the driver's default.
+fn heap_advice(adapter: Option<&AdapterInfo>, heap: Option<Option<u32>>, wine: bool) -> Option<HeapAdvice> {
+    if wine || adapter.is_some_and(|a| a.vendor_id != NVIDIA) {
+        return None;
+    }
+    let Some(read) = heap else {
+        // Without an adapter either, there is no reason to think it is NVIDIA's.
+        return adapter.map(|_| HeapAdvice::Unknown);
+    };
+    let current_mb = read.unwrap_or(512);
+    let small_card = adapter.is_some_and(|a| (1..11 * GIB).contains(&a.dedicated_vram_bytes));
+    (current_mb < 1024).then_some(HeapAdvice::Low {
+        current_mb,
+        recommended_mb: if small_card { 1024 } else { 2048 },
+    })
+}
+
+/// Whether the card reports 8 GiB of dedicated video memory or less (an unknown
+/// adapter or size does not count).
+fn low_vram(adapter: Option<&AdapterInfo>) -> bool {
+    adapter.is_some_and(|a| (1..=8 * GIB).contains(&a.dedicated_vram_bytes))
+}
+
+fn describe_adapter(adapter: Option<&AdapterInfo>) -> String {
+    let Some(a) = adapter else {
+        return "GPU: could not be identified; video memory advice skipped.".to_owned();
+    };
+    let vendor = match a.vendor_id {
+        NVIDIA => "NVIDIA",
+        AMD => "AMD",
+        INTEL => "Intel",
+        _ => "other vendor",
+    };
+    let vram = match a.dedicated_vram_bytes {
+        0 => "dedicated video memory unknown".to_owned(),
+        bytes => format!("{:.1} GiB dedicated", bytes as f64 / GIB as f64),
+    };
+    format!("GPU: {} ({vendor}, {vram})", a.name)
+}
+
+/// `exe` is the program's own path, taken before `LARP_HOST_NAME` masks it.
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+pub fn check(heap: Option<Option<u32>>, exe: Option<&Path>) {
+    let quiet = std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1");
+    let adapter = larp_hle::mfg::probe_adapter();
+    let adapter = adapter.as_ref();
+    let wine = larp_hle::mfg::under_wine();
+
+    let missing = exe.and_then(Path::parent).map(|bin| {
+        missing_runtimes(&RuntimeEnv {
+            bin,
+            var: &|name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from),
+            exists: &|path| path.is_file(),
+            agility: !wine
+                && !std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system")),
+            vendor: adapter.map(|a| a.vendor_id),
+        })
+    });
+    let missing = missing.unwrap_or_default();
+    if !missing.required.is_empty() {
+        eprintln!("[preflight] MISSING required runtime: {}", missing.required.join(", "));
+        eprintln!("[preflight] Fix: run setup-runtime.cmd in the game launcher's folder, then start again.");
+    }
+    if quiet {
         return;
     }
 
-    // 1. NVIDIA shader heap check
-    if let Some(heap_mb) = heap {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
-        }
+    eprintln!("[preflight] {}", describe_adapter(adapter));
+    if !missing.optional.is_empty() {
+        eprintln!(
+            "[preflight] Optional runtime not found (the features using it are off): {}",
+            missing.optional.join(", ")
+        );
     }
 
-    // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
+    // NVIDIA shader heap check
+    match heap_advice(adapter, heap, wine) {
+        Some(HeapAdvice::Low { current_mb, recommended_mb }) => {
+            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("[preflight] Shader heap now: {current_mb} MiB; recommended for this card: {recommended_mb} MiB.");
+            let name = exe.and_then(Path::file_name).map(|n| n.to_string_lossy());
+            if let Some(name) = name.filter(|n| !n.eq_ignore_ascii_case("larp.exe")) {
+                eprintln!("[preflight] This program is {name}: add `--exe {name}` to the nv-profile command.");
+            }
+        }
+        Some(HeapAdvice::Unknown) => {
+            eprintln!("[preflight] NVIDIA shader heap could not be read; check it with `larp.exe nv-profile`.");
+        }
+        None => {}
+    }
+
+    if low_vram(adapter) {
+        eprintln!("[preflight] 8 GiB of video memory or less: 1080p, upscaler Balanced and Frame Generation off");
+        eprintln!("[preflight] (or Series S) are recommended. Advice only: your settings are not changed.");
+    }
+
+    // SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _exe: Option<&Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -110,7 +280,116 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::*;
+
+    fn card(vendor_id: u32, dedicated_vram_bytes: u64) -> AdapterInfo {
+        AdapterInfo { name: "Test GPU".to_owned(), vendor_id, dedicated_vram_bytes }
+    }
+
+    fn missing(present: &[&str], vendor: Option<u32>, agility: bool) -> MissingRuntimes {
+        let bin = Path::new("bin");
+        let present: Vec<PathBuf> = present.iter().map(|p| p.split('/').fold(bin.to_path_buf(), |d, s| d.join(s))).collect();
+        missing_runtimes(&RuntimeEnv {
+            bin,
+            var: &|_| None,
+            exists: &|path| present.iter().any(|p| p == path),
+            agility,
+            vendor,
+        })
+    }
+
+    const ALL: [&str; 7] = [
+        "D3D12/D3D12Core.dll",
+        "SDL3.dll",
+        "dxcompiler.dll",
+        "dlss/nvngx_dlss.dll",
+        "dlss/nvngx_dlssd.dll",
+        "streamline/sl.interposer.dll",
+        "fsr/amd_fidelityfx_loader_dx12.dll",
+    ];
+
+    #[test]
+    fn advises_at_8_gib_or_less_only() {
+        assert!(low_vram(Some(&card(NVIDIA, 8 * GIB))));
+        assert!(low_vram(Some(&card(AMD, 6 * GIB))));
+        assert!(!low_vram(Some(&card(NVIDIA, 8 * GIB + 1))));
+        assert!(!low_vram(Some(&card(NVIDIA, 16 * GIB))));
+        assert!(!low_vram(Some(&card(NVIDIA, 0))));
+        assert!(!low_vram(None));
+    }
+
+    #[test]
+    fn warns_on_512_mib_heap_but_not_on_raised_ones() {
+        let big = card(NVIDIA, 16 * GIB);
+        let low = |current_mb, recommended_mb| Some(HeapAdvice::Low { current_mb, recommended_mb });
+        assert_eq!(heap_advice(Some(&big), Some(None), false), low(512, 2048));
+        assert_eq!(heap_advice(Some(&big), Some(Some(512)), false), low(512, 2048));
+        assert_eq!(heap_advice(Some(&card(NVIDIA, 8 * GIB)), Some(None), false), low(512, 1024));
+        assert_eq!(heap_advice(Some(&big), Some(Some(1024)), false), None);
+        assert_eq!(heap_advice(Some(&big), Some(Some(2048)), false), None);
+    }
+
+    #[test]
+    fn unknown_probes_are_not_reported_as_the_default_heap() {
+        let nvidia = card(NVIDIA, 12 * GIB);
+        assert_eq!(heap_advice(Some(&nvidia), None, false), Some(HeapAdvice::Unknown));
+        assert_eq!(heap_advice(None, None, false), None);
+        assert_eq!(
+            heap_advice(None, Some(None), false),
+            Some(HeapAdvice::Low { current_mb: 512, recommended_mb: 2048 })
+        );
+        // Another vendor's card, or Wine: the NVIDIA profile does not matter.
+        assert_eq!(heap_advice(Some(&card(AMD, 8 * GIB)), Some(None), false), None);
+        assert_eq!(heap_advice(Some(&nvidia), Some(None), true), None);
+        assert!(describe_adapter(None).contains("could not be identified"));
+        assert!(describe_adapter(Some(&card(INTEL, 0))).contains("video memory unknown"));
+    }
+
+    #[test]
+    fn separates_required_from_optional_runtimes() {
+        assert_eq!(missing(&ALL, Some(NVIDIA), true), MissingRuntimes::default());
+        let none = missing(&[], Some(NVIDIA), true);
+        assert_eq!(none.required, [r"D3D12\D3D12Core.dll", "SDL3.dll"]);
+        assert_eq!(
+            none.optional,
+            [
+                "dxcompiler.dll",
+                "nvngx_dlss.dll",
+                "nvngx_dlssd.dll",
+                "sl.interposer.dll",
+                "amd_fidelityfx_loader_dx12.dll",
+            ]
+        );
+        let required_only = missing(&ALL[..2], Some(NVIDIA), true);
+        assert!(required_only.required.is_empty());
+        assert_eq!(required_only.optional.len(), 5);
+    }
+
+    #[test]
+    fn skips_runtimes_the_host_does_not_use() {
+        let amd = missing(&[], Some(AMD), true);
+        assert_eq!(amd.optional, ["amd_fidelityfx_loader_dx12.dll"]);
+        // Wine or `LARP_AGILITY=0`: Windows' own D3D12 runtime.
+        assert_eq!(missing(&[], None, false).required, ["SDL3.dll"]);
+        assert_eq!(missing(&[], None, true).optional.len(), 5);
+    }
+
+    #[test]
+    fn sdl_override_replaces_the_executable_folder() {
+        let at = |dir: &str| {
+            let dll = Path::new(dir).join("SDL3.dll");
+            missing_runtimes(&RuntimeEnv {
+                bin: Path::new("bin"),
+                var: &|name| (name == "LARP_SDL_PATH").then(|| PathBuf::from("sdl")),
+                exists: &|path| path == dll,
+                agility: false,
+                vendor: Some(AMD),
+            })
+            .required
+        };
+        assert!(at("sdl").is_empty());
+        assert_eq!(at("bin"), ["SDL3.dll"]);
+    }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];

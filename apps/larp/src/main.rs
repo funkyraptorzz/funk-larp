@@ -292,7 +292,9 @@ fn main() -> Result<()> {
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
-            let own = nvprofile::own_name();
+            // The full path names the profile the driver applies at launch.
+            let own = nvprofile::own_path().unwrap_or_else(|_| nvprofile::own_name());
+            let own_exe = std::env::current_exe().ok();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
@@ -303,7 +305,7 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                advisor::check(heap, own_exe.as_deref());
                 mods::load_all(host);
             }
             run::run(

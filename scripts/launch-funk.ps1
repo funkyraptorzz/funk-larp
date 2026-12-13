@@ -20,6 +20,9 @@ if (-not (Test-Path -LiteralPath $d3d12Core)) {
     Write-Host "Expected: $d3d12Core"
     exit 1
 }
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'SDL3.dll'))) {
+    Write-Host 'SDL3.dll is missing (DualSense/DualShock support). Run setup-runtime.cmd to repair.' -ForegroundColor Yellow
+}
 
 # Prompt for game folder on first run if game-dir.txt does not exist.
 $gameFile = Join-Path $here 'game-dir.txt'
@@ -284,6 +287,10 @@ $p = Start-Process -FilePath $exe -ArgumentList $args_ -NoNewWindow -PassThru `
 $null = $p.Handle
 $p.WaitForExit()
 if (Test-Path -LiteralPath "$log.err") {
+    # larp.exe's output goes to the log; repeat its start-up advice here.
+    Get-Content -LiteralPath "$log.err" -Encoding UTF8 |
+        Where-Object { $_ -match '^\[(preflight|advisor)\]' } |
+        ForEach-Object { Write-Host $_ -ForegroundColor Yellow }
     Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log
     Remove-Item -LiteralPath "$log.err" -Force
 }
