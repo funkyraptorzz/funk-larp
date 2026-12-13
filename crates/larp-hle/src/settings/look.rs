@@ -88,6 +88,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "color_tint",
                     "color_contrast",
                     "color_saturation",
+                    "heat_haze",
                 ],
             ),
             ("look.section.language", &["language"]),
@@ -131,7 +132,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex", "frame_cap", "frame_pacing"]),
+            ("look.section.latency", &["reflex", "antilag2", "frame_cap", "frame_pacing"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -1773,6 +1774,19 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn layout_places_heat_haze_and_antilag2() {
+        let has = |tab_name: &str, section_name: &str, key: &str| {
+            LAYOUT
+                .iter()
+                .find(|(tab, _)| *tab == tab_name)
+                .and_then(|(_, sections)| sections.iter().find(|(sec, _)| *sec == section_name))
+                .is_some_and(|(_, items)| items.contains(&key))
+        };
+        assert!(has("look.tab.display", "look.section.image", "heat_haze"));
+        assert!(has("look.tab.frames", "look.section.latency", "antilag2"));
     }
 
     fn sample(ask_reset: bool) -> View {

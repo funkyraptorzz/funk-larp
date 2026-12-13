@@ -576,6 +576,19 @@ mod sampler {
         }
     }
 
+    // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
+    fn append_antilag_row(rows: &mut Vec<Row>, status: Option<(bool, u64)>) {
+        match status {
+            Some((true, paced)) => rows.push(line(
+                "ANTI-LAG 2",
+                format!("{} ({paced})", larp_core::i18n::text("menu.choice.on")),
+                Tone::Value,
+            )),
+            Some((false, _)) => rows.push(line("ANTI-LAG 2", "paused (frame gen)", Tone::Dim)),
+            None => rows.push(line("ANTI-LAG 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
+        }
+    }
+
     #[derive(Debug, Clone, Copy, Default)]
     struct BottleneckInput {
         vram_used: u64,
@@ -761,6 +774,8 @@ mod sampler {
             }
             // Hook: pass `crate::pager::effective_stream_budget()` once Agent 2 merges.
             append_stream_row(&mut rows, None, pressure);
+            #[cfg(windows)]
+            append_antilag_row(&mut rows, crate::antilag::status());
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
@@ -866,6 +881,26 @@ mod sampler {
                 assert_eq!(rows.len(), 1);
                 let spans = &rows[0].spans;
                 assert_eq!(spans[1].text, expected);
+                assert!(spans[1].column > spans[0].text.len() as u16);
+                assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
+            }
+        }
+
+        #[test]
+        fn antilag_status_rows_fit_panel_columns() {
+            let mut rows = Vec::new();
+            for (status, expected, expected_tone) in [
+                (Some((true, 42)), format!("{} (42)", larp_core::i18n::text("menu.choice.on")), Tone::Value),
+                (Some((false, 42)), "paused (frame gen)".to_owned(), Tone::Dim),
+                (None, larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
+            ] {
+                rows.clear();
+                append_antilag_row(&mut rows, status);
+                assert_eq!(rows.len(), 1);
+                let spans = &rows[0].spans;
+                assert_eq!(spans[0].text, "ANTI-LAG 2");
+                assert_eq!(spans[1].text, expected);
+                assert_eq!(spans[1].tone, expected_tone);
                 assert!(spans[1].column > spans[0].text.len() as u16);
                 assert_eq!(spans[1].column as usize + spans[1].text.len(), COLUMNS as usize);
             }

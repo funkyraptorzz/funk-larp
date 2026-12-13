@@ -416,6 +416,8 @@ struct Parts {
     /// The translation's settings ([`translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
+    /// The screen-effect strips active for this run (`crate::postfx::asked`).
+    postfx: crate::postfx::Strips,
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
@@ -443,6 +445,8 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
+        let postfx = self.postfx;
+        part(&[postfx.vignette, postfx.overlay, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
@@ -476,6 +480,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
         translation: translation_settings(),
+        postfx: crate::postfx::asked(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
@@ -612,6 +617,7 @@ mod tests {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
             exe: [1; 32],
             translation: [2; 32],
+            postfx: crate::postfx::Strips::default(),
             diagnostics: false,
             replacements: [3; 32],
             driver: Some(61664),
@@ -625,10 +631,15 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 20] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
+            ("depth of field left out", |p| p.postfx.dof = true),
+            ("vignette left out", |p| p.postfx.vignette = true),
+            ("overlay left out", |p| p.postfx.overlay = true),
+            ("dark edges left out", |p| p.postfx.gradient = true),
+            ("heat haze left out", |p| p.postfx.heat_haze = true),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),

@@ -338,7 +338,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameCap | Target::FramePacing => {
             Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value))
         }
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::HeatHaze => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -391,6 +391,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::HeatHaze => larp_gpu::postfx::ask_heat_haze(value.is_none_or(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         // Read at the first present; the variables there win.
@@ -459,7 +460,8 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language
+        Target::HeatHaze
+        | Target::Language
         | Target::FirstPerson
         | Target::Fov(_)
         | Target::FrameCap
@@ -1043,6 +1045,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::HeatHaze
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -1098,6 +1101,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::HeatHaze
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -1672,5 +1676,34 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn heat_haze_takes_its_two_values_and_env_forms() {
+        let s = SETTINGS.iter().find(|s| s.key == "heat_haze").expect("the heat_haze option");
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "bogus"), None);
+
+        const VAR: &str = "LARP_TEST_HEAT_HAZE";
+        let env_s = Setting { env: Some(VAR), ..*s };
+        let read_env = |value: &str| {
+            // SAFETY: only this test reads or writes this variable.
+            unsafe { std::env::set_var(VAR, value) };
+            let got = env(&env_s);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(VAR) };
+            got
+        };
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert_eq!(read_env(off).map(|(_, v)| v), Some(0.0), "{off}");
+        }
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert_eq!(read_env(on).map(|(_, v)| v), Some(1.0), "{on}");
+        }
+        assert_eq!(read_env("maybe"), None);
     }
 }

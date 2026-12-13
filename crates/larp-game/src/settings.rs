@@ -66,6 +66,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
+    /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::postfx`): 0 off, 1 on.
+    HeatHaze,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -111,6 +114,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::HeatHaze => Some("on"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
@@ -141,6 +145,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::HeatHaze
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -766,6 +771,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental. Off: skips heat shimmer distortion while keeping sky and atmosphere intact.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Start("the title's shaders are translated with it once, at start"),
+        env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
         key: "gamma",
         page: Page::Picture,
         label: "Gamma",
@@ -903,5 +918,18 @@ mod renamed_tests {
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
+    }
+
+    #[test]
+    fn heat_haze_keeps_the_titles_look_unless_asked() {
+        let s = super::SETTINGS.iter().find(|s| s.key == "heat_haze").expect("heat_haze setting");
+        assert_eq!(s.target, super::Target::HeatHaze);
+        assert_eq!(s.page, super::Page::Picture);
+        assert_eq!(s.choices, super::SWITCH);
+        assert_eq!(s.target.layer_default(), Some("on"));
+        assert!(!s.target.in_block());
+        assert!(matches!(s.when, super::When::Start(_)));
+        assert_eq!(s.env, Some("LARP_HEAT_HAZE"));
+        assert!(s.about.starts_with("Experimental"));
     }
 }
