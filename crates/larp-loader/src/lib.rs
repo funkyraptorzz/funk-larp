@@ -42,6 +42,7 @@ pub mod vehicle_notch;
 pub mod vi_patch;
 mod windows;
 pub mod zen2_patch;
+pub mod zeroloops;
 
 pub use console_insn::stats as console_insn_stats;
 
