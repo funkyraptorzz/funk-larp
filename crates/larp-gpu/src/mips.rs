@@ -1001,7 +1001,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Allocated and zeroed before the mips' lock is taken: megabytes of it
+    // held every other thread's mip call (a hitch of its own; Clancy da609f0).
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -1052,7 +1055,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -2547,13 +2549,13 @@ struct Loading {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads, written
+// once (the detiling) before it is noted here; a reader keeps the buffer.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2631,7 +2633,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2928,7 +2930,8 @@ pub(crate) fn sent(handles: &[u64]) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        /// Upload memory (kept mapped by its buffer) and where each piece lies there.
+        Upload(ID3D12Resource, usize, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2971,11 +2974,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     };
                     at.push((sub, f));
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                // Read with the lock let go: megabytes of rows held every
+                // other thread's mip call (a hitch of its own).
+                Some(Got::Upload(u.buffer.clone(), u.base as usize, at, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2985,7 +2986,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, at, plan) => {
+            // SAFETY: the upload memory's mapping holds each footprint, and
+            // `buffer` keeps it mapped through the read; the detiling wrote
+            // it before it was noted, and nothing writes it after.
+            let bytes = unsafe { tight(base as *const u8, &at, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();

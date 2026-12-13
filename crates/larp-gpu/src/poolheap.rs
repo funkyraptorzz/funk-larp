@@ -455,6 +455,31 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    // Clancy `ALIAS_OWN` / `ALIAS_SHARE_MIN`: the water's scene-colour copy
+    // (R11G11B10) with memory of its own, and on cards of 10 GiB or more
+    // pairs overlapping only where the title shares all of the smaller
+    // one's bytes ([`pair_may_share`]).
+    let min = share_min();
+    let mut kept_apart = 0u32;
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if allow[i][j] > 0
+                && !pair_may_share(
+                    common[i][j],
+                    (ones[i].title, own_format(ones[i].desc.Format.0)),
+                    (ones[j].title, own_format(ones[j].desc.Format.0)),
+                    min,
+                )
+            {
+                allow[i][j] = 0;
+                allow[j][i] = 0;
+                kept_apart += 1;
+            }
+        }
+    }
+    if kept_apart > 0 {
+        tracing::debug!(kept_apart, share_min = min, "alias pool: pairs kept apart (LARP_ALIAS_OWN / LARP_ALIAS_SHARE_MIN)");
+    }
     // Each at an offset where it overlaps everything placed by no more than
     // the two may ([`allowances`]): the smallest of a few orders
     // ([`pack_alias_heaps`]).
@@ -518,6 +543,70 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// Whether two members of the pool with `common` bytes in common on the
+/// console (and `(title bytes, own format)` each) may still overlap on the
+/// host as far as [`allowances`] lets them: neither is of a format with
+/// memory of its own ([`own_format`]), and the bytes in common are at least
+/// `min` of the smaller one's ([`share_min`]).
+fn pair_may_share(common: u64, (title_a, own_a): (u64, bool), (title_b, own_b): (u64, bool), min: f64) -> bool {
+    if own_a || own_b {
+        return false;
+    }
+    min <= 0.0 || common as f64 / title_a.min(title_b).max(1) as f64 >= min
+}
+
+/// Whether `format` is one of the formats whose members have memory of
+/// their own (`LARP_ALIAS_OWN`, DXGI numbers by commas or spaces, empty for
+/// none; else R11G11B10, 26, on every card; Clancy `ALIAS_OWN`).
+///
+/// That is the colour copy of the scene the water reads in the next frame.
+/// Shared with another member it took that one's texels at its edge:
+/// coloured dots along waterlines. Sharing only where the title shares all
+/// of the smaller one's pages kept it clean on an RX 7800 XT, not on an
+/// RX 9070 XT, whose dots went only with no sharing at all: even a whole
+/// overlap the title asks for is not safe there, the PC's texel layout not
+/// being the console's. Its own memory costs the copy's size (~20 MB at
+/// 1440p).
+fn own_format(format: i32) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    NAMED.get_or_init(|| formats_named(std::env::var("LARP_ALIAS_OWN").ok().as_deref(), &[26])).contains(&format)
+}
+
+/// DXGI format numbers by commas or spaces (empty, or no number: none);
+/// `default` when the variable is not set.
+fn formats_named(var: Option<&str>, default: &[i32]) -> Vec<i32> {
+    match var {
+        None => default.to_vec(),
+        Some(v) => v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|w| w.trim().parse::<i32>().ok()).collect(),
+    }
+}
+
+/// The part of the smaller one's bytes two members of the pool must share
+/// on the title's side to overlap on the host at all (`LARP_ALIAS_SHARE_MIN`,
+/// 0 to 1; Clancy `ALIAS_SHARE_MIN`). By default [`share_min_for_card`].
+fn share_min() -> f64 {
+    static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_ALIAS_SHARE_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or_else(
+                || share_min_for_card(crate::host::host().map_or(0, |h| h.adapter_memory())),
+                |v| v.clamp(0.0, 1.0),
+            )
+    })
+}
+
+/// [`share_min`]'s default for a card of `physical` bytes of its own: 1 at
+/// 10 GiB or more (a 10 GB card shares the pool, its budget being about
+/// 9 GB, `crate::cardmem::share_pool`), 0 under it (and with no figure):
+/// overlaps then stay limited to the bytes in common ([`allowances`]),
+/// keeping the memory 8 GB cards need.
+fn share_min_for_card(physical: u64) -> f64 {
+    if physical >= 10 << 30 { 1.0 } else { 0.0 }
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -715,7 +804,10 @@ fn pack_alias_heaps(items: &[PackItem], allow: &[Vec<u64>], heaps_n: usize) -> (
 
 #[cfg(test)]
 mod tests {
-    use super::{PAGE, PackItem, allowances, heap_extent, incompatible_float_alias, may_overlap, pack_alias_heaps, pack_one_order};
+    use super::{
+        PAGE, PackItem, allowances, formats_named, heap_extent, incompatible_float_alias, may_overlap, pack_alias_heaps,
+        pack_one_order, pair_may_share, share_min_for_card,
+    };
 
     fn items(sizes: &[(u64, usize)]) -> Vec<PackItem> {
         sizes
@@ -860,5 +952,36 @@ mod tests {
         assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
         let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
         assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
+
+    #[test]
+    fn the_water_copy_has_its_own_memory_by_default_and_the_variable_wins() {
+        assert_eq!(formats_named(None, &[26]), vec![26]);
+        assert_eq!(formats_named(None, &[]), Vec::<i32>::new());
+        assert_eq!(formats_named(Some(""), &[26]), Vec::<i32>::new());
+        assert_eq!(formats_named(Some("26, 10 24"), &[26]), vec![26, 10, 24]);
+        assert_eq!(formats_named(Some("none"), &[26]), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn share_min_is_whole_overlap_from_10_gib_and_byte_limited_under() {
+        assert_eq!(share_min_for_card(0), 0.0);
+        assert_eq!(share_min_for_card(8 << 30), 0.0);
+        assert_eq!(share_min_for_card((10 << 30) - 1), 0.0);
+        assert_eq!(share_min_for_card(10 << 30), 1.0);
+        assert_eq!(share_min_for_card(16 << 30), 1.0);
+    }
+
+    #[test]
+    fn pairs_share_only_without_an_own_format_and_past_the_minimum() {
+        // An own-format member (the water copy) never shares, whatever the overlap.
+        assert!(!pair_may_share(100, (100, true), (100, false), 0.0));
+        assert!(!pair_may_share(100, (100, false), (100, true), 0.0));
+        // At 0 any pair the allowances let overlap still may.
+        assert!(pair_may_share(1, (100, false), (200, false), 0.0));
+        // At 1 only where all of the smaller one's bytes are in common.
+        assert!(!pair_may_share(99, (100, false), (200, false), 1.0));
+        assert!(pair_may_share(100, (100, false), (200, false), 1.0));
+        assert!(pair_may_share(50, (100, false), (200, false), 0.5));
     }
 }
