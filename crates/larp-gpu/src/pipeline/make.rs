@@ -46,6 +46,10 @@ const TIER_DRAWN: u8 = 1;
 const TIER_NO_DEPTH_SHADOW: u8 = 2;
 /// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
 const TIER_NO_DEPTH_OTHER: u8 = 3;
+/// Gameplay hot-set pipelines (`hot-pipelines.txt`), queued in creation-cost
+/// order (most expensive first) so the costliest gameplay creates are resident
+/// before the cheaper ones while the menu holds.
+const TIER_HOT: u8 = 4;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -202,7 +206,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
-    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
+    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_HOT`]).
     preload_tier: AtomicU8,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
@@ -333,6 +337,12 @@ impl Pending {
         }
     }
 
+    fn mark_preload_hot(&self) {
+        if !self.computes() {
+            self.preload_tier.store(TIER_HOT, Ordering::Relaxed);
+        }
+    }
+
     fn should_preload_keep(&self) -> bool {
         if self.computes() {
             return false;
@@ -406,7 +416,11 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // Keep pipelines resident besides compute/already-asked when:
         // 1. Resident mode or previously drawn (`drawn-pipelines.txt`) with commit headroom.
-        // 2. Gameplay hot-set pipelines (`hot-pipelines.txt`).
+        // 2. Gameplay hot-set pipelines (`hot-pipelines.txt`), and — once
+        //    Windows commit headroom falls below the drawn-pipeline floor —
+        //    only the high-cost ones: their foreground creation is the hitch
+        //    the hot set exists to skip, so the cheap ones fall back to the
+        //    synchronous on-demand path in `ready`.
         // 3. Dynamic pipelines the title creates during gameplay after startup
         //    has settled (`late` — Claude's S2 fix).
         let compute = self.computes();
@@ -414,7 +428,8 @@ impl Pending {
             && LISTED_QUEUED.load(Ordering::Relaxed)
             && !AT_PHASES.load(Ordering::Relaxed)
             && WAITING.load(Ordering::Relaxed) < 256;
-        let hot = !compute && (is_hot(&self.key) || late || revived);
+        let hot = !compute
+            && (keep_hot_pipeline(&self.key, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) || late || revived);
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
@@ -1295,10 +1310,11 @@ fn start_bg_prewarm() {
 }
 
 /// Non-compute pipeline keys drawn in earlier runs (`super::created::hot`),
-/// pre-warmed and kept in parallel at startup so gameplay draws do not stall
-/// on serial blob loads. Loaded once on first check (~200 KB file, <2 ms).
-fn hot_keys() -> &'static HashSet<String> {
-    static HOT: OnceLock<HashSet<String>> = OnceLock::new();
+/// each with its creation cost (ms), pre-warmed and kept in parallel at
+/// startup so gameplay draws do not stall on serial blob loads. Loaded once
+/// on first check (~200 KB file, <2 ms).
+fn hot_keys() -> &'static HashMap<String, u64> {
+    static HOT: OnceLock<HashMap<String, u64>> = OnceLock::new();
     HOT.get_or_init(|| {
         let keys = super::created::hot();
         if !keys.is_empty() {
@@ -1308,12 +1324,39 @@ fn hot_keys() -> &'static HashSet<String> {
                 "pipelines: loaded gameplay hot set for startup pre-warm"
             );
         }
-        keys
+        keys.into_iter().collect()
     })
 }
 
 fn is_hot(key: &str) -> bool {
-    hot_keys().contains(key)
+    hot_keys().contains_key(key)
+}
+
+/// The recorded creation cost (ms) of the hot-set pipeline `key`, or 0 if it
+/// is not in the hot set.
+fn hot_cost(key: &str) -> u64 {
+    hot_keys().get(key).copied().unwrap_or(0)
+}
+
+/// Creation cost (ms) at or above which a hot-set pipeline stays resident
+/// even while Windows commit headroom is below the drawn-pipeline floor
+/// ([`DRAWN_COMMIT_LOW`]): the hot set exists to skip the serial foreground
+/// create, so the expensive ones are kept and the cheap ones fall back to the
+/// synchronous on-demand path in [`ready`]. Equal to
+/// `created::DEFAULT_HOT_COST_MS`, so a key saved before costs were recorded
+/// (unknown cost) is still kept under pressure.
+const HOT_KEEP_UNDER_PRESSURE_MS: u64 = 100;
+
+/// Whether a hot pipeline of `cost_ms` is kept resident under the commit
+/// guard: always while commit headroom holds, else only the high-cost ones.
+fn keep_hot_cost(cost_ms: u64, commit_low: bool) -> bool {
+    !commit_low || cost_ms >= HOT_KEEP_UNDER_PRESSURE_MS
+}
+
+/// Whether the hot-set pipeline `key` is kept resident once made, honoring
+/// the drawn-pipeline commit guard ([`DRAWN_COMMIT_LOW`]) with cost priority.
+fn keep_hot_pipeline(key: &str, commit_low: bool) -> bool {
+    hot_keys().get(key).is_some_and(|&cost| keep_hot_cost(cost, commit_low))
 }
 
 /// Active foreground draw/dispatch pipeline waits. When > 0 (and menu hold is over),
@@ -2038,6 +2081,12 @@ fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    // The foreground creation cost is the hitch the gameplay hot set exists
+    // to skip: record it so the next start pre-warms the expensive creates
+    // first (a key not in the hot set is ignored).
+    if !p.computes() {
+        super::created::note_hot_cost(p.key(), began.elapsed().as_millis() as u64);
+    }
     let loaded_delta = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(loaded_before);
     let made_delta = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(made_before);
     if loaded_delta > 0 {
@@ -2236,7 +2285,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if marks_prior_draw(p.computes(), prior_draws().contains(p.key())) {
+    if !p.computes() && is_hot(p.key()) {
+        p.mark_preload_hot();
+    } else if marks_prior_draw(p.computes(), prior_draws().contains(p.key())) {
         p.mark_preload_drawn();
     }
     // Revive-on-recreate: after startup menu hold ends, if the title re-creates
@@ -2420,16 +2471,26 @@ fn listed() {
         let mut bg_mesh = Vec::new();
         let mut bg_graphics = Vec::new();
         let [mut queued, mut variants, mut drawn_marked] = [0u64; 3];
+        // Hot-set pipelines are queued after the read, most expensive
+        // creation first, so the costliest gameplay creates are made before
+        // the cheaper ones while the menu holds.
+        let mut hot_pending: Vec<Arc<Pending>> = Vec::new();
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            if drawn_keys.contains(p.key()) {
+            let hot = !p.computes() && is_hot(p.key());
+            if hot {
+                p.mark_preload_hot();
+                hot_pending.push(p.clone());
+            } else if drawn_keys.contains(p.key()) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
-            queue(&p);
+            if !hot {
+                queue(&p);
+            }
             queued += 1;
             if bg_mode != BgPrewarmMode::Off && !p.computes() && !is_hot(p.key()) {
                 if p.has_mesh() {
@@ -2475,6 +2536,15 @@ fn listed() {
             }
             None => (0, 0, false),
         };
+        // Queue the hot set, most expensive creation first, ahead of the
+        // drawn and queued lanes ([`Queue::pop`]).
+        hot_pending.sort_by(|a, b| {
+            let (ca, cb) = (hot_cost(a.key()), hot_cost(b.key()));
+            cb.cmp(&ca).then_with(|| a.key().cmp(b.key()))
+        });
+        for p in hot_pending {
+            queue(&p);
+        }
         let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
             catalog_bytes,
@@ -2926,6 +2996,9 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    /// Gameplay hot-set pipelines (`hot-pipelines.txt`), queued in
+    /// creation-cost order (most expensive first).
+    preload_hot: VecDeque<Arc<Pending>>,
     /// Previously drawn, bake, and cull graphics pipelines (highest graphics
     /// preload priority).
     preload_drawn: VecDeque<Arc<Pending>>,
@@ -2947,6 +3020,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            preload_hot: VecDeque::new(),
             preload_drawn: VecDeque::new(),
             preload_shadows: VecDeque::new(),
             preload_other: VecDeque::new(),
@@ -2976,6 +3050,7 @@ impl Queue {
             self.compute_queued.push_back(p.clone());
         } else {
             match p.preload_tier() {
+                TIER_HOT => self.preload_hot.push_back(p.clone()),
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
                 TIER_NO_DEPTH_OTHER => self.preload_other.push_back(p.clone()),
@@ -3003,6 +3078,7 @@ impl Queue {
                 }
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                    .or_else(|| Self::pop_from_graphics(&mut self.preload_hot, &self.compiling))
                     .or_else(|| Self::pop_from_graphics(&mut self.preload_drawn, &self.compiling))
                     .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
                     .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
@@ -4474,6 +4550,41 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn hot_pipelines_prewarm_in_cost_order_ahead_of_drawn_and_queued() {
+        let mut queue = Queue::new();
+        let hot_expensive = pending("mesh", "hot_expensive");
+        hot_expensive.mark_preload_hot();
+        let hot_cheap = pending("mesh", "hot_cheap");
+        hot_cheap.mark_preload_hot();
+        let drawn = pending("vertex", "drawn");
+        drawn.mark_preload_drawn();
+        let plain = pending("vertex", "plain");
+        // `listed` queues the hot set most expensive first; the hot lane pops
+        // ahead of the drawn lane and the plain queued lane.
+        for p in [&hot_expensive, &hot_cheap, &drawn, &plain] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        assert_eq!(drained(&mut queue), ["hot_expensive", "hot_cheap", "drawn", "plain"]);
+        // A compute pipeline is never marked hot.
+        let compute = pending("compute", "c");
+        compute.mark_preload_hot();
+        assert_eq!(compute.preload_tier(), TIER_NONE);
+    }
+
+    #[test]
+    fn hot_pipelines_are_kept_only_if_expensive_when_commit_is_low() {
+        // With commit headroom, every hot pipeline is kept.
+        assert!(keep_hot_cost(0, false));
+        assert!(keep_hot_cost(HOT_KEEP_UNDER_PRESSURE_MS, false));
+        // With commit headroom low, only the expensive ones are kept: their
+        // foreground creation is the hitch the hot set exists to skip.
+        assert!(!keep_hot_cost(HOT_KEEP_UNDER_PRESSURE_MS - 1, true));
+        assert!(!keep_hot_cost(0, true));
+        assert!(keep_hot_cost(HOT_KEEP_UNDER_PRESSURE_MS, true));
+        assert!(keep_hot_cost(u64::MAX, true));
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {

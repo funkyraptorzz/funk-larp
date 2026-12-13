@@ -71,6 +71,13 @@ const HOT_FILE: &str = "hot-pipelines.txt";
 /// Default cap on saved gameplay hot-set keys (overridden via `LARP_HOT_PIPELINES`; `0` disables).
 const DEFAULT_HOT_LIMIT: usize = 8_000;
 const MAX_HOT_LIMIT: usize = 32_000;
+/// Creation cost (ms) a hot-set key carries when none was recorded: an old
+/// `hot-pipelines.txt` line names only a key, and parses with this weight so
+/// runs started from files written before costs were saved keep their keys.
+/// It sits at the make-side retention floor (`HOT_KEEP_UNDER_PRESSURE_MS`),
+/// so an unknown-cost key stays resident under commit pressure but sorts
+/// below every key with a higher recorded cost.
+const DEFAULT_HOT_COST_MS: u64 = 100;
 
 fn parse_hot_limit(raw: Option<&str>) -> usize {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -199,7 +206,10 @@ struct Noted {
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
     hot: HashSet<String>,
-    fresh_hot: Vec<String>,
+    /// Hot keys noted but not saved yet, with their creation cost (ms). The
+    /// cost starts at [`DEFAULT_HOT_COST_MS`] and is raised by [`note_hot_cost`]
+    /// when a title thread makes the pipeline.
+    fresh_hot: Vec<(String, u64)>,
 }
 
 impl Noted {
@@ -211,6 +221,15 @@ impl Noted {
                     self.fresh_shaders.push(Arc::clone(shader));
                 }
             }
+        }
+    }
+
+    /// Raises the recorded creation cost of the pending hot key `key` (noted
+    /// by [`note_hot`] and not saved yet) to at least `cost_ms`; a key not
+    /// pending (never noted, or saved already) is left as it is.
+    fn raise_hot_cost(&mut self, key: &str, cost_ms: u64) {
+        if let Some((_, cost)) = self.fresh_hot.iter_mut().find(|(k, _)| k == key) {
+            *cost = (*cost).max(cost_ms);
         }
     }
 }
@@ -263,8 +282,21 @@ pub(crate) fn note_hot(key: &str) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.hot.insert(key.to_owned()) {
-        noted.fresh_hot.push(key.to_owned());
+        noted.fresh_hot.push((key.to_owned(), DEFAULT_HOT_COST_MS));
     }
+}
+
+/// A title thread made the pipeline with `key` in `cost_ms` (its foreground
+/// creation, [`make::make_here`]): raise the creation cost the hot set saves
+/// for it, so the next start pre-warms the most expensive gameplay creates
+/// first. Keys not in the hot set ([`note_hot`]) are ignored.
+pub(crate) fn note_hot_cost(key: &str, cost_ms: u64) {
+    if hot_limit() == 0 || super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    noted.raise_hot_cost(key, cost_ms);
 }
 
 /// Whether anything waits for a save.
@@ -295,7 +327,7 @@ struct Disk {
     quads: HashSet<String>,
     drawn: HashSet<String>,
     drawn_whole: u64,
-    hot: HashSet<String>,
+    hot: HashMap<String, u64>,
     /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
     /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
     seed: Option<SeedFingerprints>,
@@ -696,7 +728,7 @@ fn save_to_with_hot_limit(
     {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_hot: Vec<String>| {
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_hot: Vec<(String, u64)>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
@@ -735,17 +767,18 @@ fn save_to_with_hot_limit(
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let mut new_drawn = fresh_drawn;
     let room = hot_cap.saturating_sub(disk.hot.len());
-    let mut new_hot = Vec::new();
+    let mut new_hot: Vec<(String, u64)> = Vec::new();
     if room > 0 {
         let mut seen = HashSet::new();
-        for key in fresh_hot {
-            if !disk.hot.contains(&key) && seen.insert(key.clone()) {
-                new_hot.push(key);
-                if new_hot.len() >= room {
-                    break;
-                }
+        let mut candidates: Vec<(String, u64)> = Vec::new();
+        for (key, cost) in fresh_hot {
+            if !disk.hot.contains_key(&key) && seen.insert(key.clone()) {
+                candidates.push((key, cost));
             }
         }
+        // Most expensive first: a tight cap keeps the costly creations, the
+        // ones whose foreground creation is the hitch the hot set exists to skip.
+        new_hot = top_hot(candidates, room);
     }
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
@@ -791,7 +824,8 @@ fn save_to_with_hot_limit(
     }
     if !new_hot.is_empty() {
         let written = OpenOptions::new().create(true).append(true).open(dir.join(HOT_FILE)).and_then(|mut file| {
-            file.write_all(new_hot.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+            let batch: String = new_hot.iter().map(|(key, cost)| format!("{key} {cost}\n")).collect();
+            file.write_all(batch.as_bytes())
         });
         match written {
             Ok(()) => {
@@ -1061,29 +1095,61 @@ fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
     try_read_key_file(dir, file).unwrap_or_default()
 }
 
-/// The keys of non-compute pipelines drawn in earlier runs, capped at
-/// [`hot_limit`] (most recent lines first if the file exceeds the cap).
-pub(crate) fn hot() -> HashSet<String> {
+/// The keys of non-compute pipelines drawn in earlier runs, most expensive
+/// creation first, capped at [`hot_limit`]: `(key, creation cost ms)`. A key
+/// saved before costs were recorded ([`DEFAULT_HOT_COST_MS`]) keeps its place,
+/// but sorts below any key with a higher recorded cost.
+pub(crate) fn hot() -> Vec<(String, u64)> {
     let limit = hot_limit();
     if limit == 0 {
-        return HashSet::new();
+        return Vec::new();
     }
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_hot(dir, limit))
+    super::blobs::dir().map_or_else(Vec::new, |dir| read_hot_vec(dir, limit))
 }
 
-fn read_hot(dir: &Path, limit: usize) -> HashSet<String> {
+fn read_hot(dir: &Path, limit: usize) -> HashMap<String, u64> {
+    read_hot_vec(dir, limit).into_iter().collect()
+}
+
+fn read_hot_vec(dir: &Path, limit: usize) -> Vec<(String, u64)> {
     if limit == 0 {
-        return HashSet::new();
+        return Vec::new();
     }
     let listed = std::fs::read_to_string(dir.join(HOT_FILE)).unwrap_or_default();
-    let mut set = HashSet::new();
-    for line in listed.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
-        if set.len() >= limit {
-            break;
-        }
-        set.insert(line.to_owned());
+    top_hot(hot_entries(&listed), limit)
+}
+
+/// One hot-set line: `key`, or `key cost_ms`. A cost that does not parse (or
+/// is absent) is [`DEFAULT_HOT_COST_MS`], so lines written before costs were
+/// saved read cleanly.
+fn parse_hot_line(line: &str) -> Option<(String, u64)> {
+    let mut parts = line.split_whitespace();
+    let key = parts.next()?;
+    let cost = parts
+        .next()
+        .and_then(|cost| cost.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HOT_COST_MS);
+    Some((key.to_owned(), cost))
+}
+
+/// Every hot-set key in `text` with its cost; the most recent of duplicate
+/// lines wins (the file is append-only, so later lines are newer).
+fn hot_entries(text: &str) -> Vec<(String, u64)> {
+    let mut by_key: HashMap<String, u64> = HashMap::new();
+    for line in text.lines().rev() {
+        let Some((key, cost)) = parse_hot_line(line) else { continue };
+        by_key.entry(key).or_insert(cost);
     }
-    set
+    by_key.into_iter().collect()
+}
+
+/// `entries` ordered by creation cost descending (key ascending as a stable
+/// tie-break), capped at `limit`.
+fn top_hot(entries: Vec<(String, u64)>, limit: usize) -> Vec<(String, u64)> {
+    let mut entries = entries;
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(limit);
+    entries
 }
 
 /// [`read_key_file`], with an error other than a missing file returned.
@@ -1906,37 +1972,104 @@ mod tests {
     }
 
     #[test]
-    fn hot_list_saves_deduplicates_and_respects_limit() {
+    fn hot_list_saves_deduplicates_and_respects_limit_by_cost() {
         let dir = registration_tests::TestDir::new();
         let noted = Mutex::new(Some(Noted::default()));
         let mut disk = None;
         {
             let mut n = noted.lock().unwrap();
             let n = n.as_mut().unwrap();
-            for key in ["k1", "k2", "k2", "k3", "k4"] {
+            for (key, cost) in [("k1", 100), ("k2", 5000), ("k2", 5000), ("k3", 1), ("k4", 900)] {
                 if n.hot.insert(key.to_owned()) {
-                    n.fresh_hot.push(key.to_owned());
+                    n.fresh_hot.push((key.to_owned(), cost));
                 }
             }
         }
-        // Cap at 3 on save: only k1, k2, k3 are persisted.
+        // Cap at 3 on save: the most expensive three are persisted, most
+        // expensive first (k2, k4, k1); the cheap k3 is dropped.
         save_to_with_hot_limit(&dir.0, &mut disk, &noted, 3, append_shaders).unwrap().unwrap();
-        assert_eq!(read_hot(&dir.0, 10), HashSet::from(["k1".into(), "k2".into(), "k3".into()]));
+        assert_eq!(std::fs::read_to_string(dir.0.join(HOT_FILE)).unwrap(), "k2 5000\nk4 900\nk1 100\n");
+        assert_eq!(
+            read_hot(&dir.0, 10),
+            HashMap::from([("k1".into(), 100), ("k2".into(), 5000), ("k4".into(), 900)])
+        );
 
-        // Lowering read limit keeps the most recently appended keys first (k3, k2).
-        assert_eq!(read_hot(&dir.0, 2), HashSet::from(["k2".into(), "k3".into()]));
+        // Lowering the read limit keeps the most expensive keys first.
+        assert_eq!(read_hot(&dir.0, 2), HashMap::from([("k2".into(), 5000), ("k4".into(), 900)]));
         assert!(read_hot(&dir.0, 0).is_empty());
 
-        // Appending more under a higher cap deduplicates against disk and adds k4.
+        // Appending more under a higher cap deduplicates against disk and adds k5.
         {
             let mut n = noted.lock().unwrap();
             let n = n.as_mut().unwrap();
-            for key in ["k1", "k4"] {
-                n.fresh_hot.push(key.to_owned());
-            }
+            n.fresh_hot.push(("k1".to_owned(), 100));
+            n.fresh_hot.push(("k5".to_owned(), 2000));
         }
         save_to_with_hot_limit(&dir.0, &mut disk, &noted, 5, append_shaders).unwrap().unwrap();
-        assert_eq!(read_hot(&dir.0, 10), HashSet::from(["k1".into(), "k2".into(), "k3".into(), "k4".into()]));
+        assert_eq!(
+            read_hot(&dir.0, 10),
+            HashMap::from([
+                ("k1".into(), 100),
+                ("k2".into(), 5000),
+                ("k4".into(), 900),
+                ("k5".into(), 2000),
+            ])
+        );
+    }
+
+    #[test]
+    fn hot_lines_parse_old_keys_and_cost_weighted_keys() {
+        assert_eq!(parse_hot_line("abcd"), Some(("abcd".to_owned(), DEFAULT_HOT_COST_MS)));
+        assert_eq!(parse_hot_line("abcd 1500"), Some(("abcd".to_owned(), 1500)));
+        assert_eq!(parse_hot_line("  abcd   1500  "), Some(("abcd".to_owned(), 1500)));
+        // An unparseable cost is the default weight, not a dropped key.
+        assert_eq!(parse_hot_line("abcd nope"), Some(("abcd".to_owned(), DEFAULT_HOT_COST_MS)));
+        assert_eq!(parse_hot_line(""), None);
+        assert_eq!(parse_hot_line("   "), None);
+    }
+
+    #[test]
+    fn hot_set_keeps_the_most_expensive_under_a_tight_limit() {
+        let text = "a 5\nb 1500\nc 200\nd\n";
+        assert_eq!(hot_entries(text).len(), 4);
+        // Tight limit: the two most expensive survive.
+        assert_eq!(
+            top_hot(hot_entries(text), 2),
+            vec![("b".to_owned(), 1500), ("c".to_owned(), 200)]
+        );
+        // No cap: everything, most expensive first. Old `d` keeps the default
+        // weight, which sorts above `a`'s recorded 5 ms but below `c`'s 200 ms.
+        assert_eq!(
+            top_hot(hot_entries(text), usize::MAX),
+            vec![
+                ("b".to_owned(), 1500),
+                ("c".to_owned(), 200),
+                ("d".to_owned(), DEFAULT_HOT_COST_MS),
+                ("a".to_owned(), 5),
+            ]
+        );
+        // A duplicate key keeps its most recent cost.
+        assert_eq!(
+            top_hot(hot_entries("a 10\na 999\n"), usize::MAX),
+            vec![("a".to_owned(), 999)]
+        );
+    }
+
+    #[test]
+    fn note_hot_cost_raises_only_the_pending_keys_cost() {
+        let mut noted = Noted::default();
+        for key in ["k1", "k2"] {
+            noted.hot.insert(key.to_owned());
+            noted.fresh_hot.push((key.to_owned(), DEFAULT_HOT_COST_MS));
+        }
+        noted.raise_hot_cost("k1", 500);
+        noted.raise_hot_cost("k1", 120); // never lowers
+        noted.raise_hot_cost("k2", 700);
+        noted.raise_hot_cost("absent", 9999); // not pending: ignored
+        assert_eq!(
+            noted.fresh_hot,
+            vec![("k1".to_owned(), 500), ("k2".to_owned(), 700)]
+        );
     }
 
     #[test]
