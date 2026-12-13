@@ -164,7 +164,10 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The option the LOD hold follows (`lod_scale` before its rename, which
+/// `larp_game::settings` still maps to this key).
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the [`LOD_KEY`] option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -192,6 +195,14 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by the tests that install a [`State`] or change the LOD hold's
+/// globals, so they do not run over each other.
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: Mutex<()> = Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn output_size_alias(text: &str) -> &str {
@@ -818,7 +829,7 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the [`LOD_KEY`] option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -854,7 +865,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the [`LOD_KEY`] option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1101,7 +1112,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
@@ -1181,7 +1192,7 @@ pub unsafe fn updating(manager: usize) {
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
 /// The frame's ask is also where the world LOD scale is held
-/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// ([`lod_scale_once`]): after the hand-over, whatever it did, so a frame that hands nothing
 /// over still corrects the scale the title's LOD start-up or its
 /// subsystem init has replaced.
 ///
@@ -1189,7 +1200,18 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { hand_over(manager) };
+    // After the hand-over, so a change of the option made in F10 moves the
+    // hold in this same frame.
     lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of a waiting change to the manager's set.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1224,6 +1246,13 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        // The hold follows the change now: the set may take it as no change
+        // (the title's block already held that value), and then no apply
+        // ([`applying`]) follows to update it, e.g. `1` to `default` with the
+        // title's own `1`.
+        if o.def.key == LOD_KEY {
+            lod_want(o.written());
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1290,9 +1319,197 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env, file,
+        get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state, test_globals,
     };
+
+    fn lod_setting() -> &'static Setting {
+        SETTINGS
+            .iter()
+            .find(|s| s.key == LOD_KEY)
+            .expect("the LOD hold's option exists")
+    }
+
+    fn lod_choice(text: &str) -> usize {
+        lod_setting()
+            .choices
+            .iter()
+            .position(|c| c.text == text)
+            .expect("a choice of it")
+    }
+
+    fn lod_opt(pick: Pick) -> Opt {
+        Opt {
+            def: lod_setting(),
+            wanted: pick,
+            running: pick,
+            queued: None,
+            title: None,
+            env: None,
+        }
+    }
+
+    fn install(opts: Vec<Opt>, manager: Option<&'static larp_game::hooks::SettingsManager>) {
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            menu: menu::Menu::default(),
+            manager,
+            live: manager.is_some(),
+            applied: false,
+        });
+    }
+
+    /// The LOD hold's globals, put back (and the state taken) on drop.
+    struct LodGlobals(u32, usize, bool);
+
+    impl LodGlobals {
+        fn save() -> Self {
+            Self(
+                LOD_WANT.load(Ordering::Relaxed),
+                LOD_SCALE_AT.load(Ordering::Relaxed),
+                QUEUED.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl Drop for LodGlobals {
+        fn drop(&mut self) {
+            LOD_WANT.store(self.0, Ordering::Relaxed);
+            LOD_SCALE_AT.store(self.1, Ordering::Relaxed);
+            QUEUED.store(self.2, Ordering::Relaxed);
+            state().take();
+        }
+    }
+
+    /// The hold followed `lod_scale`, a key the option no longer has after
+    /// its rename to `object_detail_distance`, so it never engaged.
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        let s = lod_setting();
+        assert_eq!(s.key, "object_detail_distance");
+        assert!(s.target.in_block());
+        for text in ["0.5", "0.75", "1"] {
+            let _ = lod_choice(text);
+        }
+        assert!(
+            SETTINGS.iter().all(|s| s.key != "lod_scale"),
+            "the old key is back as an option"
+        );
+    }
+
+    #[test]
+    fn applying_sets_the_lod_want_from_object_detail_distance() {
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let want_after_apply = |pick: Pick| {
+            install(vec![lod_opt(pick)], None);
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe { applying(copy.as_mut_ptr().cast::<u8>()) };
+            state().take();
+            LOD_WANT.load(Ordering::Relaxed)
+        };
+        LOD_WANT.store(0, Ordering::Relaxed);
+        assert_eq!(want_after_apply(Some(lod_choice("0.75"))), 0.75f32.to_bits());
+        assert_eq!(want_after_apply(None), 0, "default asks for nothing");
+        assert_eq!(want_after_apply(Some(lod_choice("1"))), 1.0f32.to_bits());
+    }
+
+    static SETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    extern "system" fn fake_set(_manager: usize, _block: usize) -> u8 {
+        SETS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    #[test]
+    fn a_live_change_moves_the_lod_hold_in_its_own_frame() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        const NONE: Function = Function {
+            rva: 0,
+            entry: &[],
+            rip_relative: &[],
+        };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        // The manager: its vtable at +0, its flags at +8 and +9, its current
+        // block from +16. Leaked, as the title's is never freed.
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([fake_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
+            .as_mut_ptr() as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        // SAFETY: the pending flag's byte of our manager.
+        let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
+        // The title's global, leaked: the hold may write it from any frame.
+        let scale: &'static std::sync::atomic::AtomicU32 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())));
+        LOD_SCALE_AT.store(scale.as_ptr() as usize, Ordering::Relaxed);
+        let held = || f32::from_bits(scale.load(Ordering::Relaxed));
+        let want = || LOD_WANT.load(Ordering::Relaxed);
+        let queue = |pick: Pick| {
+            state().as_mut().unwrap().opts[0].queued = Some(pick);
+            QUEUED.store(true, Ordering::Release);
+        };
+        let running = || state().as_ref().unwrap().opts[0].running;
+        // SAFETY: our manager, laid out as `m` says.
+        let frame = || unsafe { asking(at) };
+
+        let mut opt = lod_opt(Some(lod_choice("0.75")));
+        opt.title = Some(1.0);
+        install(vec![opt], Some(m));
+        QUEUED.store(false, Ordering::Release);
+        super::lod_want(Some(0.75));
+        // A frame with nothing to hand over still holds the scale.
+        frame();
+        assert_eq!(held(), 0.75);
+
+        // 0.75 to 0.5 while the manager is busy: nothing handed over, the
+        // old value held.
+        queue(Some(lod_choice("0.5")));
+        busy(true);
+        scale.store(1.0f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.75, "the hold runs on the frame that waits");
+        assert_eq!(want(), 0.75f32.to_bits());
+        assert!(QUEUED.load(Ordering::Acquire));
+        // Then handed over: the new value held in that frame.
+        busy(false);
+        let sets = SETS.load(Ordering::Relaxed);
+        frame();
+        assert_eq!(SETS.load(Ordering::Relaxed), sets + 1, "handed to the set");
+        assert!(!QUEUED.load(Ordering::Acquire));
+        assert_eq!(running(), Some(lod_choice("0.5")));
+        assert_eq!(want(), 0.5f32.to_bits());
+        assert_eq!(held(), 0.5, "the transition frame holds the new value");
+
+        // 0.5 to 1, then 1 to default, the title's own value 1: the set sees
+        // no change, no apply follows, and the hold lets go.
+        queue(Some(lod_choice("1")));
+        frame();
+        assert_eq!(want(), 1.0f32.to_bits());
+        assert_eq!(held(), 1.0);
+        queue(None);
+        frame();
+        assert_eq!(running(), None);
+        assert_eq!(want(), 0, "default asks for nothing");
+        // The title's own LOD start-up or init now has its way.
+        scale.store(0.25f32.to_bits(), Ordering::Relaxed);
+        frame();
+        assert_eq!(held(), 0.25);
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1352,10 +1569,11 @@ mod tests {
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first. One of the tests that set
+    /// [`super::STATE`] (under [`super::test_globals`]).
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _globals = test_globals();
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")

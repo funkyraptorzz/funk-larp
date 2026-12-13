@@ -467,6 +467,10 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        // 16:10, common on laptops: past the Series S stock (82 MiB), so
+        // the pool must be patched (clancy 0e29fb7).
+        assert_eq!(ui_pool_bytes_for(1920, 1200), 84 << 20);
+        assert_eq!(ui_pool_bytes_for(2560, 1600), 98 << 20);
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((5120, 2160), (2560, 1080)), 108 << 20);

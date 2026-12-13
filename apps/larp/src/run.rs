@@ -1273,6 +1273,9 @@ fn apply_zen2_patches(image: &larp_loader::LoadedImage) {
         insertq_patched = r.insertq_patched,
         "zen2_patch: load-time Zen 2 ISA patch pass complete"
     );
+    // Every other `clzero` loop in the image (any exe build), after the
+    // fixed sites above so those are not found twice (clancy-larp port).
+    zero_loops(image);
     // Report any fallback #UD emulation counts on the 5 s release perf line.
     fn report_console_insn() {
         static PREV: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
@@ -1293,6 +1296,34 @@ fn apply_zen2_patches(image: &larp_loader::LoadedImage) {
         }
     }
     larp_hle::modules::d3d12x::on_every_report(report_console_insn);
+}
+
+/// The title's `clzero` zeroing loops done by stores of ours where the
+/// processor has no `clzero` (`larp_loader::zeroloops`): one `#UD` a loop
+/// otherwise. Shares the `LARP_PATCH_ZEN2=0` kill switch.
+fn zero_loops(image: &larp_loader::LoadedImage) {
+    if !larp_loader::zeroloops::wanted() {
+        return;
+    }
+    const EXECUTE: u32 = 0x2000_0000;
+    let base = image.base();
+    let info = image.info();
+    let ranges: Vec<(usize, usize)> = info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & EXECUTE != 0)
+        .map(|s| (base + s.rva as usize, s.virtual_size as usize))
+        .collect();
+    // SAFETY: the image's executable sections, mapped at `base`; no title
+    // code runs yet.
+    match unsafe { larp_loader::zeroloops::patch(base, info.size_of_image as usize, &ranges) } {
+        Ok((patched, refused)) => tracing::info!(
+            patched,
+            refused,
+            "zeroloops: the title's clzero loops done by stores of ours"
+        ),
+        Err(e) => tracing::warn!("zeroloops: clzero loops not patched: {e}"),
+    }
 }
 
 fn install_pause_after_dispatcher(
