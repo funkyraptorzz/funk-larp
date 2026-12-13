@@ -167,6 +167,10 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Destination ranges of copy-queue uploads by the fence value that
+    /// orders them ([`CopyDeps`]), under the submission lock as the sends
+    /// and signals are.
+    copy_deps: Mutex<CopyDeps>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -774,6 +778,147 @@ impl Spans {
     }
 }
 
+/// Adds `[from, to)` to sorted, disjoint ranges, joining any it meets.
+fn push_joined(ranges: &mut Vec<(u64, u64)>, from: u64, to: u64) {
+    if from >= to {
+        return;
+    }
+    let mut start = from;
+    let mut end = to;
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    let mut inserted = false;
+    for &(a, b) in ranges.iter() {
+        if b < start {
+            out.push((a, b));
+        } else if a > end {
+            if !inserted {
+                out.push((start, end));
+                inserted = true;
+            }
+            out.push((a, b));
+        } else {
+            start = start.min(a);
+            end = end.max(b);
+        }
+    }
+    if !inserted {
+        out.push((start, end));
+    }
+    *ranges = out;
+}
+
+/// Whether [`Host::early_copy_send`] dispatches the ready copy batch now,
+/// ahead of graphics submission preparation, rather than leaving it to
+/// [`Host::small_and_heap_send`]. `pending` is `None` when the direct-queue
+/// fast path is off (`direct_limit == 0`): then every ready batch is flushed
+/// early. With `direct_limit == u64::MAX` nothing is flushed early (the
+/// direct path takes every batch); otherwise only a batch larger than the
+/// direct threshold is flushed early.
+fn early_flush(has_any: bool, direct_limit: u64, pending: Option<u64>) -> bool {
+    if !has_any || direct_limit == u64::MAX {
+        return false;
+    }
+    match pending {
+        Some(pending) => pending > direct_limit,
+        None => true,
+    }
+}
+
+/// Destination ranges of copy-queue uploads, grouped by the copy-fence value
+/// that orders them, so a submission can wait only for the copies its own
+/// work overlaps instead of every copy the queue was ever sent
+/// ([`Host::behind_copies_for`]).
+///
+/// The copy queue has one fence ([`Host::copy_fence`]), signalled once per
+/// generation of copies ([`Host::signal_copies`]); a generation's value
+/// orders every copy sent since the previous signal, and the fence is
+/// monotonic, so waiting for a generation waits for every earlier one too.
+/// Ranges are keyed by the destination buffer's raw pointer and kept sorted
+/// and disjoint. Pure bookkeeping under the submission lock: nothing here
+/// touches a queue or a fence.
+#[derive(Default)]
+struct CopyDeps {
+    /// Ranges of the generation being built (copies sent since the last
+    /// signal), by destination buffer.
+    building: FastMap<usize, Vec<(u64, u64)>>,
+    /// Signalled generations in fence-value order: `(value, ranges)`,
+    /// oldest first.
+    signalled: Vec<(u64, FastMap<usize, Vec<(u64, u64)>>)>,
+}
+
+impl CopyDeps {
+    /// Adds one copy's destination range to the generation being built.
+    fn note(&mut self, to: usize, at: u64, len: u64) {
+        let ranges = self.building.entry(to).or_default();
+        push_joined(ranges, at, at.saturating_add(len));
+    }
+
+    /// Finalizes the generation being built under fence value `value` (its
+    /// signal is on the copy queue behind every copy in it). No-op with
+    /// nothing built.
+    fn signal(&mut self, value: u64) {
+        if self.building.is_empty() {
+            return;
+        }
+        let ranges = std::mem::take(&mut self.building);
+        self.signalled.push((value, ranges));
+    }
+
+    /// Drops generations whose fence value has completed (the fence is
+    /// monotonic, so all of the same value or earlier are done).
+    fn retire(&mut self, completed: u64) {
+        let keep = self.signalled.iter().take_while(|&&(v, _)| v <= completed).count();
+        if keep > 0 {
+            self.signalled.drain(..keep);
+        }
+    }
+
+    /// The furthest signalled value (0 with none).
+    #[cfg(test)]
+    fn latest(&self) -> u64 {
+        self.signalled.last().map_or(0, |&(v, _)| v)
+    }
+
+    /// The furthest fence value any of the signalled generations writes a
+    /// byte of a range in `touched`; 0 when none overlaps. Each `touched`
+    /// entry is `(buffer, from, to)`; `(buffer, 0, u64::MAX)` means the
+    /// whole buffer.
+    fn wait_for(&self, touched: &[(usize, u64, u64)]) -> u64 {
+        let mut need = 0;
+        for &(value, ref ranges) in &self.signalled {
+            let hit = touched.iter().any(|&(buf, from, to)| {
+                let Some(rs) = ranges.get(&buf) else { return false };
+                rs.iter().any(|&(a, b)| a < to && from < b)
+            });
+            if hit {
+                need = value;
+            }
+        }
+        need
+    }
+}
+
+/// What a submission's work provably touches, for [`Host::behind_copies_for`].
+enum CopyTouch {
+    /// Dependencies unknown, aliased, or involving tile mappings: wait for
+    /// every copy the queue was sent ([`Host::behind_copies`]).
+    All,
+    /// Only these destination ranges matter (buffer raw pointer, `[from, to)`);
+    /// `(buffer, 0, u64::MAX)` for a whole buffer. Proven by the caller to be
+    /// complete and non-aliasing.
+    Ranges(Vec<(usize, u64, u64)>),
+}
+
+/// The copy-fence value a submission behind `touched` must wait for: the
+/// latest signalled value for [`CopyTouch::All`], else the furthest signalled
+/// generation that overlaps any range (never more than `latest`).
+fn copy_wait_value(deps: &CopyDeps, latest: u64, touched: &CopyTouch) -> u64 {
+    match touched {
+        CopyTouch::All => latest,
+        CopyTouch::Ranges(ranges) => deps.wait_for(ranges).min(latest),
+    }
+}
+
 mod copy_stream;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -1145,6 +1290,135 @@ mod copy_runs_tests {
             let actual = copy_runs_core(case.len(), |i| case[i]);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_deps_tests {
+    use super::*;
+
+    fn range(buffer: usize, from: u64, to: u64) -> (usize, u64, u64) {
+        (buffer, from, to)
+    }
+
+    fn whole(to: usize) -> (usize, u64, u64) {
+        (to, 0, u64::MAX)
+    }
+
+    #[test]
+    fn push_joined_keeps_ranges_sorted_and_disjoint() {
+        let mut ranges = Vec::new();
+        push_joined(&mut ranges, 10, 20);
+        push_joined(&mut ranges, 0, 5);
+        push_joined(&mut ranges, 5, 12);
+        push_joined(&mut ranges, 30, 40);
+        push_joined(&mut ranges, 25, 35);
+        assert_eq!(ranges, vec![(0, 20), (25, 40)]);
+
+        // Whole-buffer wildcard absorbs everything.
+        push_joined(&mut ranges, 0, u64::MAX);
+        assert_eq!(ranges, vec![(0, u64::MAX)]);
+
+        // Empty ranges are ignored.
+        let mut empty = Vec::new();
+        push_joined(&mut empty, 5, 5);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn independent_copy_fence_is_not_waited_for() {
+        // Generation 1 writes buffer 1, generation 2 writes buffer 2. A
+        // submission touching only buffer 1 waits for 1, not 2.
+        let mut deps = CopyDeps::default();
+        deps.note(1, 0, 100);
+        deps.signal(1);
+        deps.note(2, 0, 100);
+        deps.signal(2);
+
+        let latest = deps.latest();
+        assert_eq!(latest, 2);
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![whole(1)])), 1);
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![whole(2)])), 2);
+        // Nothing overlaps buffer 3: no wait at all.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![whole(3)])), 0);
+    }
+
+    #[test]
+    fn overlapping_ranges_wait_for_the_latest_overlapping_generation() {
+        let mut deps = CopyDeps::default();
+        // Generation 1 writes [0, 100) of buffer 1.
+        deps.note(1, 0, 100);
+        deps.signal(1);
+        // Generation 2 writes [50, 150) of buffer 1: overlaps generation 1.
+        deps.note(1, 50, 100);
+        deps.signal(2);
+        // Generation 3 writes an unrelated buffer.
+        deps.note(2, 0, 10);
+        deps.signal(3);
+
+        let latest = deps.latest();
+        // Touching [0, 50) overlaps generation 1 only -> wait for 1.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![range(1, 0, 50)])), 1);
+        // Touching [50, 100) overlaps generation 2 (and 1) -> wait for 2.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![range(1, 50, 100)])), 2);
+        // Touching [100, 150) is written only by generation 2 -> wait for 2.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![range(1, 100, 150)])), 2);
+        // A whole-buffer touch waits for the furthest overlapping generation.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![whole(1)])), 2);
+    }
+
+    #[test]
+    fn unknown_or_aliased_dependencies_wait_for_everything() {
+        let mut deps = CopyDeps::default();
+        deps.note(1, 0, 100);
+        deps.signal(1);
+        deps.note(2, 0, 100);
+        deps.signal(2);
+
+        let latest = deps.latest();
+        assert_eq!(latest, 2);
+        // `CopyTouch::All` (unknown dependencies / aliasing / tile mappings)
+        // always waits for the latest value, never a subset.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::All), 2);
+        // Even a proven range set never waits past the latest value.
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![whole(9)])), 0);
+        assert_eq!(copy_wait_value(&deps, latest, &CopyTouch::Ranges(vec![whole(2)])), 2);
+    }
+
+    #[test]
+    fn retire_drops_completed_generations() {
+        let mut deps = CopyDeps::default();
+        deps.note(1, 0, 100);
+        deps.signal(1);
+        deps.note(2, 0, 100);
+        deps.signal(2);
+        deps.note(1, 100, 100);
+        deps.signal(3);
+
+        deps.retire(1);
+        // Generation 1 is gone; buffer 1's remaining write is generation 3.
+        assert_eq!(deps.wait_for(&[whole(1)]), 3);
+        assert_eq!(deps.wait_for(&[whole(2)]), 2);
+
+        deps.retire(2);
+        assert_eq!(deps.wait_for(&[whole(1)]), 3);
+        assert_eq!(deps.wait_for(&[whole(2)]), 0);
+        assert_eq!(deps.latest(), 3);
+    }
+
+    #[test]
+    fn early_flush_fires_ready_batches_ahead_of_graphics_submission() {
+        // Nothing queued: never flush.
+        assert!(!early_flush(false, 0, None));
+        // Direct path takes everything (`u64::MAX`): never flush early.
+        assert!(!early_flush(true, u64::MAX, None));
+        assert!(!early_flush(true, u64::MAX, Some(u64::MAX)));
+        // No direct fast path (`direct_limit == 0`): flush every ready batch.
+        assert!(early_flush(true, 0, None));
+        // Direct fast path on: small batches stay, large batches flush early.
+        assert!(!early_flush(true, 4096, Some(4096)));
+        assert!(!early_flush(true, 4096, Some(1)));
+        assert!(early_flush(true, 4096, Some(4097)));
     }
 }
 
@@ -3600,6 +3874,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_deps: Mutex::new(CopyDeps::default()),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8644,27 +8919,26 @@ impl Host {
         let has_heap = crate::heapfeed::queued();
         let has_owned = crate::shadow::owned_sends_waiting();
         let has_pieces = crate::pieces::has_copies();
-        if !has_heap && !has_owned && !has_pieces {
-            return (Vec::new(), false);
-        }
+        let has_any = has_heap || has_owned || has_pieces;
         let direct_limit = if can_direct {
             crate::perf_flags::direct_copy_limit_bytes()
         } else {
             0
         };
-        if direct_limit == u64::MAX {
-            return (Vec::new(), false);
-        }
         // Only pull pieces early when no geometry tile mapping is pending on GRAPHICS,
         // so `early_copy_send` never blocks `copy_queue` on `tiles_fence`.
         let pieces_ready = has_pieces && !crate::sparse::pending() && !self.tiles_fence_pending();
-        if direct_limit > 0 {
-            let pending = crate::heapfeed::queued_bytes()
+        // The ready bytes, asked only when the direct fast path could keep them
+        // (direct_limit > 0); with no direct path (`direct_limit == 0`) every
+        // ready batch is flushed early, and with `direct_limit == u64::MAX`
+        // nothing is.
+        let pending = (direct_limit > 0).then(|| {
+            crate::heapfeed::queued_bytes()
                 .saturating_add(crate::shadow::owned_pending_bytes())
-                .saturating_add(if pieces_ready { crate::pieces::pending_bytes() } else { 0 });
-            if pending <= direct_limit {
-                return (Vec::new(), false);
-            }
+                .saturating_add(if pieces_ready { crate::pieces::pending_bytes() } else { 0 })
+        });
+        if !early_flush(has_any, direct_limit, pending) {
+            return (Vec::new(), false);
         }
         let pieces = if pieces_ready { crate::pieces::take() } else { Vec::new() };
         let owned_all = if has_owned {
@@ -9178,6 +9452,15 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        // Record every destination range of this batch for the generation
+        // `signal_copies` will finalize, so `behind_copies_for` can order a
+        // submission behind only the copies its own work overlaps.
+        {
+            let mut deps = self.copy_deps.lock().unwrap_or_else(|e| e.into_inner());
+            for c in copies {
+                deps.note(c.to.as_raw() as usize, c.at, c.len);
+            }
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -9289,6 +9572,7 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            self.copy_deps.lock().unwrap_or_else(|e| e.into_inner()).signal(value);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -9303,8 +9587,31 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        self.behind_copies_for(queue, CopyTouch::All);
+    }
+
+    /// [`Host::behind_copies`] for the copies a submission's work provably
+    /// depends on. `touched` names the destination ranges the submission
+    /// touches ([`CopyTouch::Ranges`]); only those copies the queue was sent
+    /// are waited for. Anything not proven — unknown dependencies, aliasing,
+    /// or pending tile mappings — must arrive as [`CopyTouch::All`], which is
+    /// exactly [`Host::behind_copies`] and never skips a wait.
+    fn behind_copies_for(&self, queue: usize, touched: CopyTouch) {
         self.signal_copies();
-        let value = self.copy_sent.load(Ordering::Acquire);
+        let latest = self.copy_sent.load(Ordering::Acquire);
+        let value = match &touched {
+            CopyTouch::All => latest,
+            CopyTouch::Ranges(_) => {
+                // SAFETY: a plain query.
+                let completed = unsafe { self.copy_fence.GetCompletedValue() };
+                let mut deps = self.copy_deps.lock().unwrap_or_else(|e| e.into_inner());
+                deps.retire(completed);
+                copy_wait_value(&deps, latest, &touched)
+            }
+        };
+        if value == 0 {
+            return;
+        }
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
             return;
@@ -9322,6 +9629,94 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+    }
+
+    /// The copy-queue destinations a submission's lists provably touch, for
+    /// [`Host::behind_copies_for`], or [`CopyTouch::All`] where that is not
+    /// fully known and the caller must wait for every copy
+    /// ([`Host::behind_copies`]).
+    ///
+    /// [`CopyTouch::All`] (conservative) whenever:
+    /// - tile mappings are still in flight ([`Host::tiles_fence_pending`]):
+    ///   the copy queue may be ordered behind the graphics queue through
+    ///   `tiles_fence`, so which fence values have completed cannot be
+    ///   reasoned about per copy;
+    /// - the lists read or write ray-tracing structures, which alias buffers
+    ///   the layer does not track per copy;
+    /// - a list takes a texture to a copy layout and back, so the
+    ///   submission's dependency set is not provably buffer-only; or
+    /// - a card compare reads a host copy the layer holds by pointer only
+    ///   and cannot resolve to a buffer.
+    ///
+    /// Otherwise the set is the destination buffers (whole) the lists name
+    /// or read/write: every copy held, refreshed or written by their steps,
+    /// and every range the card plan touches. Whole buffers, never ranges,
+    /// so a submission never skips a copy that writes the same buffer.
+    fn copy_touch(
+        &self,
+        runs: &[&HostList],
+        card: Option<&CardPlan>,
+        touch: Option<&Touch>,
+    ) -> CopyTouch {
+        if self.tiles_fence_pending() {
+            return CopyTouch::All;
+        }
+        let Some(touch) = touch else {
+            return CopyTouch::All;
+        };
+        if touch.rt_read || touch.rt_write || touch.textures.values().any(|u| u.bracket) {
+            return CopyTouch::All;
+        }
+        use std::sync::Arc;
+        let mut by_ptr: FastMap<usize, usize> = FastMap::default();
+        let mut buffers: FastSet<usize> = FastSet::default();
+        let add = |by_ptr: &mut FastMap<usize, usize>, buffers: &mut FastSet<usize>, shadow: &Arc<crate::shadow::Shadow>| {
+            let buffer = shadow.buffer.as_raw() as usize;
+            by_ptr.entry(Arc::as_ptr(shadow) as usize).or_insert(buffer);
+            buffers.insert(buffer);
+        };
+        for list in runs {
+            // Every copy the list's commands read or write, and the host
+            // copies its deferred steps refresh or write: hold the deferred
+            // lock only for these, as `Touch::of` does.
+            {
+                let deferred = list.deferred();
+                for (_, shadow) in deferred.copies_held.iter() {
+                    add(&mut by_ptr, &mut buffers, shadow);
+                }
+                for step in &deferred.copies {
+                    match step {
+                        Step::Refresh(shadow, ..) | Step::Exact(shadow, ..) | Step::GpuWrite(shadow, ..) => {
+                            add(&mut by_ptr, &mut buffers, shadow);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (shadow, _, _) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                add(&mut by_ptr, &mut buffers, shadow);
+            }
+            for (copy, _, _, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                add(&mut by_ptr, &mut buffers, copy);
+                add(&mut by_ptr, &mut buffers, from);
+            }
+            // `card_reads` holds shadow pointers only; resolve them through
+            // what is held above, else the dependency is unknown.
+            for &(shadow, _, _) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                match by_ptr.get(&shadow).copied() {
+                    Some(buffer) => {
+                        buffers.insert(buffer);
+                    }
+                    None => return CopyTouch::All,
+                }
+            }
+        }
+        if let Some(plan) = card {
+            for r in &plan.ranges {
+                add(&mut by_ptr, &mut buffers, &r.shadow);
+            }
+        }
+        CopyTouch::Ranges(buffers.into_iter().map(|buffer| (buffer, 0, u64::MAX)).collect())
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -11911,18 +12306,24 @@ impl Host {
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
-        // Kick large pending uploads (`heapfeed` / `owned_sends` / ready `pieces`)
+        // Kick pending uploads (`heapfeed` / `owned_sends` / ready `pieces`)
         // onto `copy_queue` + signal `copy_fence` BEFORE CPU submission prep so
         // PCIe DMA overlaps with `AskOnce`, `run_deferred`, `prelude` (RT builds),
         // and `texture_send`. Small batches stay for the direct-queue fast path.
+        // This is the default (Rewrite B): the copy fence is signalled as soon
+        // as the copies are on the queue, never delayed behind graphics
+        // recording/prep.
         let can_direct_copies =
             late && queue == crate::queues::GRAPHICS && !self.has_flights(crate::queues::COMPUTE, 0);
-        let (early_readback, early_sent_pieces) =
-            if crate::perf_flags::opt_copy_batch() && crate::perf_flags::early_copy_kick() {
-                self.early_copy_send(this_submission, can_direct_copies)
-            } else {
-                (Vec::new(), false)
-            };
+        // `early_copy_kick` was the Rewrite-A opt-in switch; early dispatch is
+        // now the default, and the switch is still read so the env var stays
+        // recognized in A/B logs (its value no longer gates this path).
+        let _early_copy_kick = crate::perf_flags::early_copy_kick();
+        let (early_readback, early_sent_pieces) = if crate::perf_flags::opt_copy_batch() {
+            self.early_copy_send(this_submission, can_direct_copies)
+        } else {
+            (Vec::new(), false)
+        };
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -12271,10 +12672,14 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
-                // Behind every copy the copy queue was sent so far, whichever
-                // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
+                // Behind only the copies this submission's lists provably
+                // touch; every copy where that is not known, aliased, or a
+                // tile mapping is in flight ([`Host::copy_touch`]).
+                let touched = touch
+                    .as_ref()
+                    .map(|ft| ft.get_or_build(|noted, from| Touch::of(runs, card.as_ref(), noted, from)));
+                let copy_touch = self.copy_touch(runs, card.as_ref(), touched);
+                self.behind_copies_for(queue, copy_touch);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
