@@ -160,6 +160,51 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
+/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
+fn windows_switch(name: &str) -> bool {
+    windows_switch_of(std::env::var(name).ok().as_deref(), dxc_opt::on_wine())
+}
+
+/// [`windows_switch`] of the value `value` on a host that is (`on_wine`) Wine or not.
+fn windows_switch_of(value: Option<&str>, on_wine: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !on_wine,
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
+/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
+/// already does, instead of returning from the program at the latch. That return inside each
+/// loop made AMD's compiler keep the values of the whole program live through its loops
+/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
+/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// Windows (measured by clancy-larp on an RX 7900 XT), off under Wine (never measured under
+/// vkd3d-proton); `0` / `1` say otherwise. The switch is a kill switch for the soak of the
+/// port only, to be removed once it is the only form. Part of the translation: the shader
+/// cache keys on it ([`crate::SWITCHES`]). Ported from clancy-larp (cool_fox 6becc5fc2).
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. On by default on Windows (measured by clancy-larp on an
+/// RX 7900 XT), off under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise.
+/// A kill switch for the soak of the port only, to be removed once it is the only form. Part
+/// of the translation: the shader cache keys on it ([`crate::SWITCHES`]). Ported from
+/// clancy-larp (cool_fox 1e316adbe).
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
@@ -1023,6 +1068,23 @@ fn wave64_host_retries<T>(wave32_host: bool, stage: HwStage, wave64: bool, origi
         && stage == HwStage::Cs
         && wave64
         && matches!(original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+}
+
+#[cfg(test)]
+mod windows_switch_tests {
+    use super::windows_switch_of as on;
+
+    /// `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES`: on by default on Windows, off under Wine;
+    /// `0` / `1` (spaces trimmed, as cmd keeps them) say otherwise; anything else is the default.
+    #[test]
+    fn on_on_windows_off_under_wine_unless_asked() {
+        assert!(on(None, false));
+        assert!(!on(None, true));
+        assert!(!on(Some("0 "), false));
+        assert!(on(Some(" 1"), true));
+        assert!(on(Some("yes"), false));
+        assert!(!on(Some("yes"), true));
+    }
 }
 
 #[cfg(test)]

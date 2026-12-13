@@ -241,7 +241,7 @@ fn load_dll(path: Option<&Path>) -> Option<Dll> {
 }
 
 /// Whether the process runs under Wine (`ntdll` exports `wine_get_version`).
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     // SAFETY: plain Win32 calls with NUL-terminated names.
     unsafe {
         let ntdll = GetModuleHandleW(wide("ntdll.dll".as_ref()).as_ptr());

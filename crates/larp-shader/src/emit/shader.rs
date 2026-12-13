@@ -712,6 +712,38 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_with_first_lane(block, index, sampler, nonuniform, props, super::lower::heap_first_lane())
+    }
+
+    /// [`Self::heap_handle`] with `LARP_HEAP_FIRST_LANE` (`super::lower::heap_first_lane`) as
+    /// `first_lane` says.
+    fn heap_handle_with_first_lane(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+    ) -> V {
+        // On AMD under Windows (`super::lower::heap_first_lane`): in a pixel program, an index
+        // without the non-uniform mark is read as one value for the wave first, ahead of the
+        // clamps below, so the driver makes the handle from a scalar (nothing for a constant).
+        // Other programs are left as they are: there such an index is often a lane's own (a
+        // compute program's thread), and the first lane's value gave the other lanes a wrong
+        // view in clancy-larp (green water, boats and window lights on RX 9070 / 9060 cards).
+        // Nor inside lane pairs, where one host lane carries two console lanes.
+        let index = if first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1144,6 +1176,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // (`LARP_JOIN_EDGES`: one exit block for a loop whose exits all lead
+        // to one join, as DXC writes them; before the latches are made one)
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
@@ -1279,6 +1316,63 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    /// `heap_handle_with_first_lane` scalarizes non-constant, uniform
+    /// pixel-shader heap indices with `WAVE_OPS` when enabled, while leaving
+    /// disabled, non-pixel, non-uniform, constant, and lane-paired calls alone.
+    /// Does not touch process-global `HOST_IS_AMD` or environment variables.
+    #[test]
+    fn heap_handle_first_lane_pixel_only() {
+        // 1. Enabled + pixel + dynamic + uniform -> sets WAVE_OPS.
+        let mut ps = Shader::new(true);
+        let entry = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(entry, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        ps.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        assert_ne!(ps.flags & flags::WAVE_OPS, 0);
+
+        // 2. Disabled + pixel + dynamic + uniform -> never sets WAVE_OPS.
+        let mut ps_off = Shader::new(true);
+        let entry = ps_off.entry;
+        let zero = ps_off.m.i32(0);
+        let dyn_idx = ps_off.op(entry, "threadId.i32", Attr::ReadNone, ps_off.t.i32, 93, &[zero]);
+        ps_off.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), false);
+        assert_eq!(ps_off.flags & flags::WAVE_OPS, 0);
+
+        // 3. Enabled + pixel + non-uniform -> never sets WAVE_OPS.
+        let mut ps_nu = Shader::new(true);
+        let entry = ps_nu.entry;
+        let zero = ps_nu.m.i32(0);
+        let dyn_idx = ps_nu.op(entry, "threadId.i32", Attr::ReadNone, ps_nu.t.i32, 93, &[zero]);
+        ps_nu.heap_handle_with_first_lane(entry, dyn_idx, false, true, (11, 0), true);
+        assert_eq!(ps_nu.flags & flags::WAVE_OPS, 0);
+
+        // 4. Enabled + pixel + constant index -> never sets WAVE_OPS.
+        let mut ps_const = Shader::new(true);
+        let entry = ps_const.entry;
+        let c_idx = ps_const.m.i32(42);
+        ps_const.heap_handle_with_first_lane(entry, c_idx, false, false, (11, 0), true);
+        assert_eq!(ps_const.flags & flags::WAVE_OPS, 0);
+
+        // 5. Enabled + non-pixel (compute/mesh) -> never sets WAVE_OPS.
+        let mut cs = Shader::new(false);
+        let entry = cs.entry;
+        let zero = cs.m.i32(0);
+        let dyn_idx = cs.op(entry, "threadId.i32", Attr::ReadNone, cs.t.i32, 93, &[zero]);
+        cs.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+
+        // 6. Enabled + pixel inside lane-paired execution -> never sets WAVE_OPS.
+        let mut ps_lp = Shader::new(true);
+        let entry = ps_lp.entry;
+        let zero = ps_lp.m.i32(0);
+        let dyn_idx = ps_lp.op(entry, "threadId.i32", Attr::ReadNone, ps_lp.t.i32, 93, &[zero]);
+        super::super::lower::with_lane_pairs(|| {
+            ps_lp.heap_handle_with_first_lane(entry, dyn_idx, false, false, (11, 0), true);
+        });
+        assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
+    }
+
 
     fn slow_op(
         s: &mut Shader,
