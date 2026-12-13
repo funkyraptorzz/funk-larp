@@ -155,6 +155,56 @@ fn local_shadow_allocations_reuse_the_ballot_that_reserved_the_slots() {
     }
 }
 
+/// The four 32-thread replacements handed the tile atlas entry of the lane that
+/// allocated each tile to the lanes of that tile through a groupshared slot
+/// read without a barrier, so a lane could read another lane's entry (or a
+/// stale one) and misplace or drop its atlas store. They now broadcast the
+/// entry from the active allocating lane of the caller's tile with the shared
+/// `shadow_rays_tile_entry` helper; the 64-thread Full keeps its barrier-
+/// synchronized slot as the control.
+#[test]
+fn local_shadow_tile_entries_broadcast_from_the_active_allocating_lane() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return; // vodka-rdna uses the release pack.
+    }
+    let hlsli = std::fs::read_to_string(dir.join("trace_shadow_rays.hlsli")).unwrap();
+    assert!(hlsli.contains("uint shadow_rays_tile_entry(uint entry, uint writer)"));
+    assert!(hlsli.contains("return WaveReadLaneAt(entry, writer);"));
+
+    // (program, entry, allocating lane of the caller's tile, the entry the
+    // allocating lane assigns, the racy groupshared slot it replaced). Half and
+    // FullAdaptive own one tile (lane 0); the Quarter owns two interleaved
+    // tiles (lanes 0 and 8, `_261 << 3`); the Eighth owns four (lanes 0, 8, 16
+    // and 24, `_237 << 3`).
+    for (hash, entry, writer, assigned, slot) in [
+        ("002e93a6cc2aa355", "_17861", "0u", "_17861 = _17858 ? _17859 : _17485;", "_79[512u]"),
+        ("0e64f14fae060d04", "_19544", "_261 << 3u", "_19544 = _19541 ? _19542 : _19166;", "_91[(_19174 + 2080u) >> 2u]"),
+        ("96ccb14ef981fd85", "_22614", "_237 << 3u", "_22614 = _22611 ? _22612 : _22183;", "_92[(_22213 + 2112u) >> 2u]"),
+        ("dbdbf36298727135", "_33649", "0u", "_33649 = _33646 ? _33647 : _33228;", "_77[512u]"),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        // The entry is broadcast from the lane that owns the caller's tile, not
+        // read back from a groupshared slot without a barrier.
+        let call = format!("shadow_rays_tile_entry({entry}, {writer})");
+        assert!(text.contains(&call), "{hash}: {call}");
+        assert!(!text.contains(slot), "{hash}: {slot} remains");
+        // An allocating lane writes 256 plus the allocated index; an inactive
+        // writer keeps the constant fallback (below 256), so the atlas store
+        // stays gated on the broadcast entry being above 255.
+        assert!(text.contains(assigned), "{hash}: {assigned}");
+        assert!(text.contains("256u +"), "{hash}: allocated entry 256 + index");
+        assert!(text.contains("255u <"), "{hash}: allocated-entry gate");
+    }
+
+    // The 64-thread Full is the synchronized control: one slot written by the
+    // owner lane and read by every lane after GroupMemoryBarrierWithGroupSync.
+    let full = std::fs::read_to_string(dir.join("07c93bfb77fecebb.compute.hlsl")).unwrap();
+    assert!(full.contains("_79[1024u]"));
+    assert!(full.contains("GroupMemoryBarrierWithGroupSync();"));
+    assert!(!full.contains("shadow_rays_tile_entry("));
+}
+
 #[test]
 fn shadow_candidates_keep_shifted_vector_loads_and_validate_rays_before_tracing() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
