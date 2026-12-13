@@ -2585,7 +2585,10 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    super::drivercomp::sync(false);
+    // The render phases are built, but startup compilation (the menu hold)
+    // may still be going: the driver's compiler threads go below normal
+    // only once the hold is over, never while it compiles.
+    super::drivercomp::sync(startup_active());
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
