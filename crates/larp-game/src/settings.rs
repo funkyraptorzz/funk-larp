@@ -277,6 +277,30 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+impl Setting {
+    /// The offered choice of the number `n`, or the one the title does the
+    /// same with ([`FORMER_LEVELS`]); none for a number it never took.
+    pub fn choice_of(&self, n: f64) -> Option<usize> {
+        let at = |v: f64| self.choices.iter().position(|c| (c.value - v).abs() < 1e-4);
+        at(n).or_else(|| {
+            let former = former_levels(self.key)?;
+            let &(_, now) = former.same.iter().find(|&&(was, _)| (was - n).abs() < 1e-4)?;
+            at(now)
+        })
+    }
+
+    /// The offered choice named `text` (any case), or the one a former level
+    /// of that name reads as ([`FORMER_LEVELS`]).
+    pub fn choice_named(&self, text: &str) -> Option<usize> {
+        if let Some(i) = self.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text)) {
+            return Some(i);
+        }
+        let former = former_levels(self.key)?;
+        let level = former.levels.iter().find(|c| c.text.eq_ignore_ascii_case(text))?;
+        self.choice_of(level.value)
+    }
+}
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
@@ -285,6 +309,69 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+
+// Ray-traced and see-through shadows: the title does not tell all four of its
+// levels apart (a static trace of build 1.0.2.1's settings code, from
+// larp-RT, github.com/zeldapkmn/larp-RT, commit f42667c). Levels that do the
+// same are offered as one, and [`FORMER_LEVELS`] reads the old names.
+
+/// Low, or the whole effect at the title's medium (high and ultra do the
+/// same): the ray-traced sun and local shadows.
+const LOW_FULL_AT_MEDIUM: &[Choice] = &[c("low", 0.0), c("full", 1.0)];
+/// The see-through shadows' resolution as a part of the full one. The title's
+/// ultra is a half again, below its high.
+const SEE_THROUGH_SIZES: &[Choice] = &[c("1/4", 0.0), c("1/2", 1.0), c("full", 2.0)];
+
+/// The levels of an option before they were merged ([`FORMER_LEVELS`]).
+#[derive(Debug)]
+pub struct Former {
+    pub key: &'static str,
+    /// The levels a settings file or an export of before may name.
+    pub levels: &'static [Choice],
+    /// Values the title does the same with as an offered one: the value,
+    /// then the offered value.
+    pub same: &'static [(f64, f64)],
+}
+
+/// Options whose levels were merged, so that a settings file or an export of
+/// before reads as it did.
+pub const FORMER_LEVELS: &[Former] = &[
+    Former { key: "rt_directional_shadows", levels: QUALITY, same: &[(2.0, 1.0), (3.0, 1.0)] },
+    Former { key: "rt_local_shadows", levels: QUALITY, same: &[(2.0, 1.0), (3.0, 1.0)] },
+    Former { key: "shadow_alpha_shadow_quality", levels: QUALITY, same: &[(3.0, 1.0)] },
+];
+
+/// How an option's levels were before; none for an option whose levels are as
+/// they were.
+pub fn former_levels(key: &str) -> Option<&'static Former> {
+    FORMER_LEVELS.iter().find(|f| f.key == key)
+}
+
+/// Options whose field no code of the title was found to read while it runs
+/// (the same trace). They are still offered, read and written, so that an
+/// existing settings file keeps working; their texts say they do nothing.
+pub const UNREAD_KEYS: &[&str] = &[
+    "async_compute_enabled",
+    "desired_fps",
+    "graphics_quality_preset",
+    "grass_lod",
+    "map_msaa",
+    "people_texture_limit",
+    "pom_quality",
+    "shadow_long_shadows",
+    "sharpen_intensity",
+    "ssro_sample_count",
+    "texture_quality",
+    "transfer_queues_enabled",
+    "volumetrics_quality",
+    "water_quality",
+    "water_reflection_ssr",
+];
+
+/// Whether the option is one of [`UNREAD_KEYS`].
+pub fn is_unread(key: &str) -> bool {
+    UNREAD_KEYS.contains(&key)
+}
 
 /// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
 /// narrowest.
@@ -860,10 +947,13 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
-    untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
+    // ambientLightingQuality (the title's default is medium): a row of values
+    // per level, applied at the frame reset.
+    untested("ambient_lighting_quality", "Ambient lighting quality", "Quality of the ambient lighting.", 0x494, Kind::I32, QUALITY, When::Reset),
+    untested("desired_fps", "Desired frame rate", "No effect found (the title has no reader of it): A frame rate the title keeps beside the cap.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
-    untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("graphics_quality_preset", "Graphics quality preset", "No effect found (the title has no reader of it): The title's graphics preset number.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
@@ -871,10 +961,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
-    untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
-    untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
-    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
-    untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
+    untested("texture_quality", "Texture quality", "No effect found (the title has no reader of it): Texture quality.", 0x4d4, Kind::I32, QUALITY, When::Now),
+    untested("volumetrics_quality", "Volumetrics quality", "No effect found (the title has no reader of it): Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
+    untested("water_quality", "Water quality", "No effect found (the title has no reader of it): Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
+    untested("async_compute_enabled", "Asynchronous compute", "No effect found (the title has no reader of it): Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
     untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
@@ -883,7 +973,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
     untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("grass_lod", "Grass detail distance", "No effect found (the title has no reader of it): Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
     untested("object_detail_distance", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
@@ -904,22 +994,24 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_upgrades_a_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
-    untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
+    // particleLightingQuality (the title's default is low).
+    untested("particle_lighting_quality", "Particle lighting quality", "Quality of the lighting of particles.", 0x578, Kind::I32, QUALITY, When::Reset),
+    untested("people_texture_limit", "People texture limit", "No effect found (the title has no reader of it): Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
-    untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    untested("pom_quality", "Parallax occlusion quality", "No effect found (the title has no reader of it): Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun. Full: the title's medium, high and ultra, which do the same.", 0x588, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Full: the title's medium, high and ultra, which do the same.", 0x58c, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of the shadows of see-through surfaces, as a part of the full one.", 0x59c, Kind::I32, SEE_THROUGH_SIZES, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "No effect found (the title has no reader of it): Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
-    untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
-    untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
+    untested("sharpen_intensity", "Sharpening strength (adv.)", "No effect found (the title has no reader of it): A second sharpening strength, of the advanced part.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
+    untested("ssro_sample_count", "Screen-space samples", "No effect found (the title has no reader of it): Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("transfer_queues_enabled", "Transfer queues", "No effect found (the title has no reader of it): Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
@@ -927,17 +1019,19 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_texture_limit", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    // volumetricsRaymarchQuality (the title's default is medium).
+    untested("volumetrics_raymarch_quality", "Volumetric ray-march quality", "Quality of the ray marching of volumetric effects.", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
     untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
-    untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
+    untested("water_reflection_ssr", "Water screen-space reflection", "No effect found (the title has no reader of it): Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
     untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
     untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
     untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
     untested("weapon_texture_limit", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
     untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
-    untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
+    untested("map_msaa", "Map multisampling", "No effect found (the title has no reader of it): Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
@@ -981,5 +1075,108 @@ mod renamed_tests {
         assert!(matches!(s.when, super::When::Start(_)));
         assert_eq!(s.env, Some("LARP_HEAT_HAZE"));
         assert!(s.about.starts_with("Experimental"));
+    }
+}
+
+#[cfg(test)]
+mod traced_tests {
+    use super::{
+        FORMER_LEVELS, Kind, QUALITY, SETTINGS, Setting, Target, UNREAD_KEYS, When, former_levels, is_unread,
+    };
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no option {key}"))
+    }
+
+    fn offered(key: &str) -> Vec<(&'static str, f64)> {
+        option(key).choices.iter().map(|c| (c.text, c.value)).collect()
+    }
+
+    #[test]
+    fn the_traced_shadow_levels_are_those_the_title_tells_apart() {
+        for key in ["rt_directional_shadows", "rt_local_shadows"] {
+            assert_eq!(offered(key), [("low", 0.0), ("full", 1.0)], "{key}");
+        }
+        assert_eq!(offered("shadow_alpha_shadow_quality"), [("1/4", 0.0), ("1/2", 1.0), ("full", 2.0)]);
+        // Every level of these does something of its own.
+        for key in ["local_shadow_quality", "shadow_soft_shadows", "hair_gpu_memory_budget"] {
+            assert_eq!(option(key).choices, QUALITY, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_level_of_before_reads_as_the_one_it_does_the_same_as() {
+        let named = |key: &str, text: &str| option(key).choice_named(text).map(|i| option(key).choices[i].text);
+        for key in ["rt_directional_shadows", "rt_local_shadows"] {
+            assert_eq!(named(key, "low"), Some("low"));
+            for text in ["medium", "high", "ultra", "Full"] {
+                assert_eq!(named(key, text), Some("full"), "{key} = {text}");
+            }
+            assert_eq!(named(key, "sharp"), None);
+        }
+        let see = "shadow_alpha_shadow_quality";
+        assert_eq!(named(see, "low"), Some("1/4"));
+        assert_eq!(named(see, "medium"), Some("1/2"));
+        assert_eq!(named(see, "high"), Some("full"));
+        assert_eq!(named(see, "ultra"), Some("1/2"));
+        let of = |key: &str, n: f64| option(key).choice_of(n).map(|i| option(key).choices[i].text);
+        assert_eq!(of("rt_local_shadows", 3.0), Some("full"));
+        assert_eq!(of("rt_local_shadows", 7.0), None);
+        assert_eq!(of("tree_quality", 4.0), None);
+    }
+
+    #[test]
+    fn every_former_level_reads_as_an_offered_one() {
+        for f in FORMER_LEVELS {
+            let s = option(f.key);
+            assert!(former_levels(f.key).is_some());
+            for level in f.levels {
+                assert!(s.choice_named(level.text).is_some(), "{} = {}", f.key, level.text);
+                assert!(s.choice_of(level.value).is_some(), "{} = {}", f.key, level.value);
+            }
+        }
+    }
+
+    #[test]
+    fn the_title_fields_the_menu_lacked_are_options_left_at_the_titles_value() {
+        for (key, at) in [
+            ("ambient_lighting_quality", 0x494),
+            ("particle_lighting_quality", 0x578),
+            ("volumetrics_raymarch_quality", 0x5e4),
+        ] {
+            let s = option(key);
+            assert_eq!(s.target, Target::Field { at, kind: Kind::I32 }, "{key}");
+            assert_eq!(s.choices, QUALITY, "{key}");
+            assert_eq!(s.when, When::Reset, "{key}");
+            // `default` writes nothing: no value of the layer's, no variable.
+            assert_eq!(s.target.layer_default(), None, "{key}");
+            assert_eq!(s.env, None, "{key}");
+        }
+    }
+
+    #[test]
+    fn unread_options_stay_and_say_that_they_do_nothing() {
+        for key in UNREAD_KEYS {
+            assert!(option(key).about.starts_with("No effect found"), "{key}");
+        }
+        for s in SETTINGS {
+            assert_eq!(s.about.starts_with("No effect found"), is_unread(s.key), "{}", s.key);
+        }
+        assert!(!is_unread("hair_gpu_memory_budget"), "it has a reader");
+    }
+
+    #[test]
+    fn no_two_options_share_a_field() {
+        let mut fields: Vec<usize> = SETTINGS
+            .iter()
+            .filter_map(|s| match s.target {
+                Target::Field { at, .. } => Some(at),
+                _ => None,
+            })
+            .collect();
+        let all = fields.len();
+        fields.sort_unstable();
+        fields.dedup();
+        assert_eq!(fields.len(), all);
     }
 }

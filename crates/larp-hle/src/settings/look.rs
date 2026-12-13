@@ -160,6 +160,19 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
+/// What a trace of the title's code found about an option, where its own
+/// text (which a locale may give) does not say it.
+fn traced_note(key: &str) -> Option<&'static str> {
+    let (id, english) = if larp_game::settings::is_unread(key) {
+        ("look.note.unread", "No effect: the game never reads this setting.")
+    } else if larp_game::settings::former_levels(key).is_some() {
+        ("look.note.merged_levels", "Levels the game treats alike are listed once.")
+    } else {
+        return None;
+    };
+    Some(larp_core::i18n::lookup(id).unwrap_or(english))
+}
+
 /// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
@@ -858,6 +871,9 @@ fn view(s: &State) -> View {
             }
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
+            }
+            if let Some(note) = traced_note(opt.def.key) {
+                notes.push(format!("\t{note}"));
             }
             (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
         }
@@ -1760,6 +1776,17 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn the_new_options_have_tabs_and_traced_options_have_notes() {
+        assert_eq!(untested_tab("ambient_lighting_quality"), 0);
+        assert_eq!(untested_tab("particle_lighting_quality"), 0);
+        assert_eq!(untested_tab("volumetrics_raymarch_quality"), 3);
+        assert!(traced_note("water_quality").is_some());
+        assert!(traced_note("rt_local_shadows").is_some());
+        assert_eq!(traced_note("hair_gpu_memory_budget"), None);
+        assert_eq!(traced_note("heat_haze"), None);
     }
 
     #[test]

@@ -19,14 +19,26 @@
 //! 2. If the device passed `Activate(ISpatialAudioClient)` and reported
 //!    `GetCount() > 0`, retries once on the same device with `*force_stereo = 1`
 //!    (restoring the previous byte on failure).
-//! 3. Otherwise enumerates active render endpoints, ranks working spatial
+//! 3. Otherwise tries the *current* default render endpoint, if the title was
+//!    handed another one (the default moved meanwhile) or a stale one
+//!    (`AUDCLNT_E_DEVICE_INVALIDATED`).
+//! 4. Otherwise enumerates active render endpoints, ranks working spatial
 //!    physical endpoints (headphones/headsets, speakers, other physical outputs,
 //!    then virtual/unknown) ahead of broken/virtual ones, and retries the
 //!    title's initializer on each viable candidate until one succeeds.
+//!
+//! The title owns its spatial stream and calls this initializer again when the
+//! playback device changes; nothing here opens a stream of its own, so an
+//! output that no endpoint took stays silent until the title calls again.
+//! [`Recovery`] counts those losses and returns for the log. A stereo format
+//! forced by a retry is taken back before the next call, so that a new device
+//! is first asked for the title's own choice.
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
 ///
@@ -42,6 +54,150 @@ pub type SpatialInitFn =
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FORCE_STEREO_ADDR: AtomicUsize = AtomicUsize::new(0);
+/// The title's force-stereo byte is 1 because a retry of ours set it.
+static FORCED_STEREO: AtomicBool = AtomicBool::new(false);
+static RECOVERY: Mutex<Recovery> = Mutex::new(Recovery::new());
+
+/// The endpoint was removed or reconfigured under the object that names it.
+const AUDCLNT_E_DEVICE_INVALIDATED: u32 = 0x8889_0004;
+
+/// Where the spatial output was set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// On the endpoint the title gave, as it asked.
+    Given,
+    /// On that endpoint, forced to stereo.
+    GivenStereo,
+    /// On the current default endpoint, opened anew.
+    CurrentDefault,
+    /// On another active endpoint.
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// The initializer has not been called.
+    Idle,
+    Live,
+    Silent { since: Instant },
+}
+
+/// Counts over the run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryStats {
+    /// Calls of the title's initializer.
+    pub inits: u32,
+    /// Outputs set up anywhere but as the title asked.
+    pub rerouted: u32,
+    /// Calls that left the game silent.
+    pub failures: u32,
+    /// Returns of the output after a call that left it silent.
+    pub recoveries: u32,
+    /// Calls whose endpoint had been invalidated.
+    pub invalidated: u32,
+}
+
+/// What one call of the initializer did to the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    Started(Route),
+    Reopened(Route),
+    Recovered { route: Route, silent_for: Duration },
+    Lost,
+    StillSilent,
+}
+
+/// The state of the title's spatial output, as its initializer's results
+/// show it.
+#[derive(Debug)]
+pub struct Recovery {
+    output: Output,
+    stats: RecoveryStats,
+}
+
+impl Recovery {
+    pub const fn new() -> Self {
+        let stats = RecoveryStats { inits: 0, rerouted: 0, failures: 0, recoveries: 0, invalidated: 0 };
+        Self { output: Output::Idle, stats }
+    }
+
+    pub fn stats(&self) -> RecoveryStats {
+        self.stats
+    }
+
+    /// One finished call: `route` is where the output was set up, `None` if
+    /// nowhere; `invalidated`, that the title's endpoint was invalidated.
+    pub fn finish(&mut self, route: Option<Route>, invalidated: bool, now: Instant) -> Transition {
+        self.stats.inits = self.stats.inits.saturating_add(1);
+        self.stats.invalidated = self.stats.invalidated.saturating_add(u32::from(invalidated));
+        let Some(route) = route else {
+            self.stats.failures = self.stats.failures.saturating_add(1);
+            if matches!(self.output, Output::Silent { .. }) {
+                return Transition::StillSilent;
+            }
+            self.output = Output::Silent { since: now };
+            return Transition::Lost;
+        };
+        if route != Route::Given {
+            self.stats.rerouted = self.stats.rerouted.saturating_add(1);
+        }
+        match std::mem::replace(&mut self.output, Output::Live) {
+            Output::Idle => Transition::Started(route),
+            Output::Live => Transition::Reopened(route),
+            Output::Silent { since } => {
+                self.stats.recoveries = self.stats.recoveries.saturating_add(1);
+                Transition::Recovered { route, silent_for: now.saturating_duration_since(since) }
+            }
+        }
+    }
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether the current default endpoint is worth a call of its own after the
+/// title's endpoint failed: it is another endpoint, or the title's object was
+/// invalidated (a new object of the same endpoint may work).
+fn try_current_default(failed_id: Option<&str>, current_id: Option<&str>, invalidated: bool) -> bool {
+    invalidated
+        || matches!((failed_id, current_id), (Some(failed), Some(current)) if !failed.eq_ignore_ascii_case(current))
+}
+
+/// Records one call's result and says what changed.
+fn record(route: Option<Route>, invalidated: bool) {
+    let (transition, stats) = {
+        let mut recovery = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+        (recovery.finish(route, invalidated, Instant::now()), recovery.stats())
+    };
+    match transition {
+        Transition::Started(_) => {}
+        Transition::Reopened(route) => tracing::info!(?route, ?stats, "audio: spatial output opened again"),
+        Transition::Recovered { route, silent_for } => tracing::info!(
+            ?route,
+            silent_s = silent_for.as_secs_f32(),
+            ?stats,
+            "audio: spatial output is back"
+        ),
+        Transition::Lost | Transition::StillSilent => tracing::warn!(
+            ?stats,
+            "audio: no endpoint took the spatial output; silent until the title sets it up again (a change of playback device)"
+        ),
+    }
+}
+
+/// Takes back a stereo format an earlier retry forced.
+///
+/// # Safety
+/// If non-null, `force_stereo_ptr` must point to a valid, writable `u8`.
+unsafe fn take_back_stereo(forced: &AtomicBool, force_stereo_ptr: *mut u8) {
+    if forced.swap(false, Ordering::AcqRel) && !force_stereo_ptr.is_null() {
+        // SAFETY: the caller's.
+        unsafe { force_stereo_ptr.write_volatile(0) };
+    }
+}
 
 /// Installs the detour for [`larp_game::hooks::SpatialAudioInit`] before any
 /// title thread runs.
@@ -184,6 +340,9 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    // SAFETY: the title's own flag byte in its mapped image, or null.
+    unsafe { take_back_stereo(&FORCED_STEREO, FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8) };
+
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
@@ -202,6 +361,7 @@ unsafe extern "system" fn hook_spatial_init(
             force_stereo = ?force_stereo,
             "audio: the title set up its spatial output on the default endpoint (no fallback)"
         );
+        record(Some(Route::Given), false);
         return ret;
     }
 
@@ -212,17 +372,29 @@ unsafe extern "system" fn hook_spatial_init(
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_init(recovered),
+            Ok(recovered) => {
+                record(recovered.route, recovered.invalidated);
+                win_probe::DEFAULT_WARNINGS.finish_init(recovered.ret)
+            }
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
+                record(None, false);
                 0
             }
         }
     }
     #[cfg(not(windows))]
     {
+        record(None, false);
         0
     }
+}
+
+/// How the failure path ended.
+struct Recovered {
+    ret: u32,
+    route: Option<Route>,
+    invalidated: bool,
 }
 
 /// Outcome of the read-only `ISpatialAudioClient` diagnostic probe.
@@ -280,7 +452,7 @@ mod win_probe {
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
         DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
-        MMDeviceEnumerator, eRender,
+        MMDeviceEnumerator, eConsole, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
@@ -288,8 +460,9 @@ mod win_probe {
     use windows::core::{GUID, Interface};
 
     use super::{
-        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
+        AUDCLNT_E_DEVICE_INVALIDATED, CandidateInfo, FORCE_STEREO_ADDR, FORCED_STEREO, Recovered, Route,
+        SpatialInitFn, SpatialStep, headphones_flag_for_form_factor, rank_fallback_candidates,
+        retry_with_force_stereo, try_current_default,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -494,8 +667,62 @@ mod win_probe {
         }
     }
 
-    /// Diagnoses the failed default endpoint and attempts recovery via
-    /// force-stereo retry and active physical endpoint fallback.
+    /// Looks up the current default render endpoint and probes it, again
+    /// shortly while the title's endpoint was invalidated and the new default
+    /// is not ready yet (the device is still switching).
+    fn current_default(enumerator: &IMMDeviceEnumerator, invalidated: bool) -> Option<(IMMDevice, DeviceProbe)> {
+        let tries = if invalidated { 4 } else { 1 };
+        let mut last = None;
+        for i in 0..tries {
+            if i != 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // SAFETY: a live enumerator.
+            let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+                continue;
+            };
+            // SAFETY: a live `IMMDevice`.
+            let probe = unsafe { probe_device(&device) };
+            let ready = probe.spatial.ready();
+            last = Some((device, probe));
+            if ready {
+                break;
+            }
+        }
+        last
+    }
+
+    /// Calls the title's initializer on `device`, then once more forced to
+    /// stereo. Returns its result and whether stereo was forced.
+    ///
+    /// # Safety
+    /// As [`recover_spatial_init`]; `device` is a live `IMMDevice*`.
+    unsafe fn try_endpoint(
+        orig: SpatialInitFn,
+        this: *mut c_void,
+        device: *mut c_void,
+        headphones: u32,
+        device_changed: u32,
+        config: *const c_void,
+    ) -> Option<(u32, bool)> {
+        // SAFETY: the title's arguments, a live device.
+        let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+        if ret & 0xFF != 0 {
+            return Some((ret, false));
+        }
+        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
+        // SAFETY: the title's flag byte or null; the arguments as above.
+        let ret = unsafe {
+            retry_with_force_stereo(force_stereo_ptr, || orig(this, device, headphones, device_changed, config))
+        };
+        (ret & 0xFF != 0).then(|| {
+            FORCED_STEREO.store(true, Ordering::Release);
+            (ret, true)
+        })
+    }
+
+    /// Diagnoses the failed endpoint and attempts recovery: force-stereo
+    /// retry, the current default endpoint, then other active endpoints.
     ///
     /// # Safety
     /// Called from `hook_spatial_init` with the title's live arguments.
@@ -506,9 +733,10 @@ mod win_probe {
         headphones: u32,
         device_changed: u32,
         config: *const c_void,
-    ) -> u32 {
+    ) -> Recovered {
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
+        let mut invalidated = false;
 
         // (a) Probe the failed device without altering the title's COM refcount.
         if !device.is_null() {
@@ -518,6 +746,7 @@ mod win_probe {
                 ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
             let probe = unsafe { probe_device(&borrowed) };
             warn_default_failure(&probe);
+            invalidated = probe.spatial.summary().1 == Some(AUDCLNT_E_DEVICE_INVALIDATED);
 
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
@@ -527,11 +756,12 @@ mod win_probe {
                     })
                 };
                 if ret & 0xFF != 0 {
+                    FORCED_STEREO.store(true, Ordering::Release);
                     tracing::info!(
                         endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
                         "audio: recovered spatial audio on default endpoint with force_stereo=1"
                     );
-                    return ret;
+                    return Recovered { ret, route: Some(Route::GivenStereo), invalidated };
                 }
             }
 
@@ -539,23 +769,48 @@ mod win_probe {
         } else {
             tracing::warn!("audio: spatial init failed with null IMMDevice");
         }
+        let lost = Recovered { ret: 0, route: None, invalidated };
 
-        // (c) Enumerate active render endpoints and try viable spatial fallbacks.
         let Ok(enumerator) = (unsafe {
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         }) else {
             tracing::warn!("audio: spatial fallback could not create IMMDeviceEnumerator");
-            return 0;
+            return lost;
         };
+
+        // (c) The current default endpoint, as a new object.
+        let mut tried_default: Option<String> = None;
+        if let Some((dev, probe)) = current_default(&enumerator, invalidated)
+            && probe.spatial.ready()
+            && try_current_default(failed_id.as_deref(), probe.id.as_deref(), invalidated)
+        {
+            let flag = headphones_flag_for_form_factor(probe.form_factor, headphones);
+            // SAFETY: `dev` stays alive for the call; a title that keeps it
+            // takes its own reference.
+            if let Some((ret, stereo)) =
+                unsafe { try_endpoint(orig, this, dev.as_raw(), flag, device_changed, config) }
+            {
+                tracing::info!(
+                    endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                    headphones = flag,
+                    force_stereo = stereo,
+                    "audio: spatial output opened on the current default endpoint"
+                );
+                return Recovered { ret, route: Some(Route::CurrentDefault), invalidated };
+            }
+            tried_default = probe.id;
+        }
+
+        // (d) Enumerate active render endpoints and try viable spatial fallbacks.
         let Ok(collection) =
             (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
         else {
             tracing::warn!("audio: spatial fallback could not enumerate active render endpoints");
-            return 0;
+            return lost;
         };
         let count = unsafe { collection.GetCount() }.unwrap_or(0);
         if count == 0 {
-            return 0;
+            return lost;
         }
 
         let mut devices: Vec<Option<IMMDevice>> = Vec::with_capacity(count as usize);
@@ -586,40 +841,29 @@ mod win_probe {
             let Some(info) = candidates.iter().find(|c| c.index == idx) else {
                 continue;
             };
+            if tried_default.is_some() && info.id == tried_default {
+                continue;
+            }
             let fallback_headphones =
                 headphones_flag_for_form_factor(info.form_factor, headphones);
-            let raw = dev.as_raw();
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
-            let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
-            if ret & 0xFF != 0 {
+            if let Some((ret, stereo)) =
+                unsafe { try_endpoint(orig, this, dev.as_raw(), fallback_headphones, device_changed, config) }
+            {
                 tracing::info!(
                     endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
                     form_factor = ?info.form_factor,
                     headphones = fallback_headphones,
+                    force_stereo = stereo,
                     "audio: recovered spatial audio using fallback endpoint"
                 );
-                return ret;
-            }
-            let stereo_ret = unsafe {
-                retry_with_force_stereo(force_stereo_ptr, || {
-                    orig(this, raw, fallback_headphones, device_changed, config)
-                })
-            };
-            if stereo_ret & 0xFF != 0 {
-                tracing::info!(
-                    endpoint = info.friendly_name.as_deref().unwrap_or("<unknown>"),
-                    endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
-                    form_factor = ?info.form_factor,
-                    headphones = fallback_headphones,
-                    "audio: recovered spatial audio using fallback endpoint with force_stereo=1"
-                );
-                return stereo_ret;
+                return Recovered { ret, route: Some(Route::Fallback), invalidated };
             }
         }
 
-        0
+        lost
     }
 
     #[cfg(test)]
@@ -783,6 +1027,58 @@ mod tests {
         // Null pointer is a safe no-op.
         let r_null = unsafe { retry_with_force_stereo(std::ptr::null_mut(), || 1) };
         assert_eq!(r_null, 0);
+    }
+
+    #[test]
+    fn recovery_follows_loss_and_return_and_times_the_silence() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut r = Recovery::new();
+        assert_eq!(r.finish(Some(Route::Given), false, at(0)), Transition::Started(Route::Given));
+        assert_eq!(r.finish(Some(Route::CurrentDefault), true, at(1)), Transition::Reopened(Route::CurrentDefault));
+        assert_eq!(r.finish(None, true, at(2)), Transition::Lost);
+        assert_eq!(r.finish(None, false, at(5)), Transition::StillSilent);
+        // The silence counts from the first failure.
+        assert_eq!(
+            r.finish(Some(Route::Fallback), false, at(9)),
+            Transition::Recovered { route: Route::Fallback, silent_for: Duration::from_secs(7) }
+        );
+        assert_eq!(r.finish(Some(Route::Given), false, at(10)), Transition::Reopened(Route::Given));
+        assert_eq!(
+            r.stats(),
+            RecoveryStats { inits: 6, rerouted: 2, failures: 2, recoveries: 1, invalidated: 2 }
+        );
+    }
+
+    #[test]
+    fn a_first_call_that_fails_is_a_loss() {
+        let now = Instant::now();
+        let mut r = Recovery::new();
+        assert_eq!(r.finish(None, false, now), Transition::Lost);
+        assert!(matches!(r.finish(Some(Route::Given), false, now), Transition::Recovered { .. }));
+    }
+
+    #[test]
+    fn current_default_is_tried_when_it_moved_or_the_given_one_is_stale() {
+        assert!(try_current_default(Some("{old}"), Some("{new}"), false));
+        assert!(!try_current_default(Some("{A}"), Some("{a}"), false));
+        assert!(try_current_default(Some("{a}"), Some("{a}"), true));
+        assert!(!try_current_default(None, Some("{a}"), false));
+        assert!(try_current_default(None, None, true));
+    }
+
+    #[test]
+    fn only_a_stereo_format_we_forced_is_taken_back() {
+        let ours = AtomicBool::new(true);
+        let mut flag = 1u8;
+        // SAFETY: a local byte.
+        unsafe { take_back_stereo(&ours, &mut flag) };
+        assert_eq!(flag, 0);
+        // The title's own 1 stays.
+        flag = 1;
+        // SAFETY: as above.
+        unsafe { take_back_stereo(&ours, &mut flag) };
+        assert_eq!(flag, 1);
     }
 
     #[test]

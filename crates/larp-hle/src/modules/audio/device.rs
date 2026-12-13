@@ -11,9 +11,19 @@
 //! class's method table and points its `Initialize` entry at ours; every
 //! client in the process then calls through ours, which calls the original
 //! at once (with the longer buffer, or as asked if that is refused).
+//!
+//! With the variable set, `GetCurrentPadding` is watched too, for the log: a
+//! stream that had sound queued and is found empty (an underrun, as far as
+//! the caller's polls show), a stream that answers
+//! `AUDCLNT_E_DEVICE_INVALIDATED`, and a stream initialized after that. Only
+//! clients of this class are seen, and their owners re-open them, not the
+//! layer. (The title's spatial output is followed by
+//! `crate::spatial_fallback`.)
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,13 +46,132 @@ type ReleaseFn = unsafe extern "system" fn(Obj) -> u32;
 type GetDefaultFn = unsafe extern "system" fn(Obj, u32, u32, *mut Obj) -> i32;
 type ActivateFn = unsafe extern "system" fn(Obj, *const Guid, u32, *const c_void, *mut Obj) -> i32;
 type InitFn = unsafe extern "system" fn(Obj, u32, u32, i64, i64, *const c_void, *const Guid) -> i32;
+type PaddingFn = unsafe extern "system" fn(Obj, *mut u32) -> i32;
 
 // Method table slots (IUnknown 0-2, then the interface's methods in order).
 const RELEASE: usize = 2;
 const INITIALIZE: usize = 3;
+const GET_CURRENT_PADDING: usize = 6;
+
+const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
 
 /// The original `Initialize`.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The original `GetCurrentPadding`.
+static ORIGINAL_PADDING: AtomicUsize = AtomicUsize::new(0);
+static MONITOR: Mutex<Monitor> = Mutex::new(Monitor::new());
+
+/// The streams followed at once; a further one takes the place of the oldest.
+const STREAMS: usize = 16;
+/// Underruns are summed up in the log this often at most.
+const REPORT_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct Stream {
+    /// The client's address; 0: an empty place.
+    client: usize,
+    /// Sound was queued at the last poll.
+    queued: bool,
+    /// It answered that its device is invalidated.
+    lost: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Totals {
+    underruns: u32,
+    invalidated: u32,
+    reopened: u32,
+}
+
+/// What the polls of the streams showed.
+struct Monitor {
+    streams: [Stream; STREAMS],
+    next: usize,
+    totals: Totals,
+    reported: Option<Instant>,
+    /// A stream was lost and none has been initialized since.
+    awaiting: bool,
+}
+
+impl Monitor {
+    const fn new() -> Self {
+        Self {
+            streams: [Stream { client: 0, queued: false, lost: false }; STREAMS],
+            next: 0,
+            totals: Totals { underruns: 0, invalidated: 0, reopened: 0 },
+            reported: None,
+            awaiting: false,
+        }
+    }
+
+    fn stream(&mut self, client: usize) -> &mut Stream {
+        let at = self.streams.iter().position(|s| s.client == client).unwrap_or_else(|| {
+            let at = self.next;
+            self.next = (at + 1) % STREAMS;
+            self.streams[at] = Stream { client, queued: false, lost: false };
+            at
+        });
+        &mut self.streams[at]
+    }
+
+    /// One `GetCurrentPadding`: the totals if they are to be said now (at
+    /// once for a stream newly lost).
+    fn poll(&mut self, client: usize, hr: i32, padding: u32, now: Instant) -> Option<Totals> {
+        let stream = self.stream(client);
+        if hr == AUDCLNT_E_DEVICE_INVALIDATED {
+            if std::mem::replace(&mut stream.lost, true) {
+                return None;
+            }
+            self.totals.invalidated = self.totals.invalidated.saturating_add(1);
+            self.awaiting = true;
+        } else if hr < 0 {
+            return None;
+        } else {
+            let had = std::mem::replace(&mut stream.queued, padding != 0);
+            if !had || padding != 0 {
+                return None;
+            }
+            self.totals.underruns = self.totals.underruns.saturating_add(1);
+            if self.reported.is_some_and(|at| now.saturating_duration_since(at) < REPORT_EVERY) {
+                return None;
+            }
+        }
+        self.reported = Some(now);
+        Some(self.totals)
+    }
+
+    /// A stream was initialized: the totals if it is the first after a loss.
+    fn opened(&mut self, client: usize) -> Option<Totals> {
+        // A new client may lie where a released one did.
+        *self.stream(client) = Stream { client, queued: false, lost: false };
+        if !std::mem::take(&mut self.awaiting) {
+            return None;
+        }
+        self.totals.reopened = self.totals.reopened.saturating_add(1);
+        Some(self.totals)
+    }
+}
+
+unsafe extern "system" fn h_padding(this: Obj, out: *mut u32) -> i32 {
+    // SAFETY: the original method of this object.
+    let f = unsafe { std::mem::transmute::<usize, PaddingFn>(ORIGINAL_PADDING.load(Relaxed)) };
+    // SAFETY: the caller's arguments.
+    let hr = unsafe { f(this, out) };
+    // SAFETY: a succeeded call wrote `out`.
+    let padding = if hr >= 0 && !out.is_null() { unsafe { out.read() } } else { 0 };
+    // An audio thread is not made to wait: a contended poll goes uncounted.
+    let said = MONITOR.try_lock().ok().and_then(|mut m| m.poll(this as usize, hr, padding, Instant::now()));
+    if let Some(totals) = said {
+        tracing::info!(
+            underruns = totals.underruns,
+            invalidated = totals.invalidated,
+            reopened = totals.reopened,
+            device_invalidated = hr == AUDCLNT_E_DEVICE_INVALIDATED,
+            "audio device: WASAPI stream health"
+        );
+    }
+    hr
+}
 
 /// `LARP_AUDIO_DEVICE_MS`, in 100 ns units (0: off).
 fn raise_to() -> i64 {
@@ -78,6 +207,15 @@ unsafe extern "system" fn h_initialize(
         // SAFETY: as asked by the title.
         hr = unsafe { f(this, mode, flags, duration, period, format, session) };
     }
+    let reopened = (hr >= 0).then(|| MONITOR.lock().unwrap_or_else(|e| e.into_inner()).opened(this as usize)).flatten();
+    if let Some(totals) = reopened {
+        tracing::info!(
+            underruns = totals.underruns,
+            invalidated = totals.invalidated,
+            reopened = totals.reopened,
+            "audio device: a WASAPI stream was initialized after an invalidated device"
+        );
+    }
     static SAID: AtomicU32 = AtomicU32::new(0);
     if asked != duration && SAID.fetch_add(1, Relaxed) < 8 {
         tracing::info!(
@@ -91,8 +229,8 @@ unsafe extern "system" fn h_initialize(
     hr
 }
 
-/// Points `table[slot]` at `ours`, keeping the original.
-fn patch(table: *mut usize, slot: usize, ours: usize) -> bool {
+/// Points `table[slot]` at `ours`, keeping the original in `original`.
+fn patch(table: *mut usize, slot: usize, ours: usize, original: &AtomicUsize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
     // SAFETY: a method table entry of a class in a pinned module; made
     // writable for the one word, then put back.
@@ -102,7 +240,7 @@ fn patch(table: *mut usize, slot: usize, ours: usize) -> bool {
         if VirtualProtect(entry.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
             return false;
         }
-        ORIGINAL.store(entry.read_volatile(), Relaxed);
+        original.store(entry.read_volatile(), Relaxed);
         entry.write_volatile(ours);
         let mut back: PAGE_PROTECTION_FLAGS = 0;
         VirtualProtect(entry.cast(), size_of::<usize>(), old, &mut back);
@@ -217,8 +355,11 @@ fn probe() -> Result<(), String> {
         if !pin(table as usize) {
             return Err("the module holding the method table could not be pinned".into());
         }
-        if !patch(table, INITIALIZE, h_initialize as InitFn as usize) {
+        if !patch(table, INITIALIZE, h_initialize as InitFn as usize, &ORIGINAL) {
             return Err("the method table entry could not be made writable".into());
+        }
+        if !patch(table, GET_CURRENT_PADDING, h_padding as PaddingFn as usize, &ORIGINAL_PADDING) {
+            tracing::warn!("audio device: stream health not watched (the method table entry could not be made writable)");
         }
     }
     Ok(())
@@ -226,6 +367,60 @@ fn probe() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{AUDCLNT_E_DEVICE_INVALIDATED, Monitor, STREAMS, Totals};
+
+    fn totals(underruns: u32, invalidated: u32, reopened: u32) -> Totals {
+        Totals { underruns, invalidated, reopened }
+    }
+
+    #[test]
+    fn an_underrun_is_a_queue_found_emptied() {
+        let now = Instant::now();
+        let mut m = Monitor::new();
+        // Empty before anything was queued: not one.
+        assert_eq!(m.poll(1, 0, 0, now), None);
+        assert_eq!(m.poll(1, 0, 480, now), None);
+        assert_eq!(m.poll(1, 0, 0, now), Some(totals(1, 0, 0)));
+        // Still empty: the same underrun.
+        assert_eq!(m.poll(1, 0, 0, now), None);
+        // The next within the window is counted, not said.
+        assert_eq!(m.poll(1, 0, 480, now), None);
+        assert_eq!(m.poll(1, 0, 0, now), None);
+        let later = now + Duration::from_secs(30);
+        assert_eq!(m.poll(1, 0, 480, later), None);
+        assert_eq!(m.poll(1, 0, 0, later), Some(totals(3, 0, 0)));
+    }
+
+    #[test]
+    fn a_lost_stream_is_said_once_and_its_replacement_once() {
+        let now = Instant::now();
+        let mut m = Monitor::new();
+        assert_eq!(m.opened(1), None);
+        assert_eq!(m.poll(1, AUDCLNT_E_DEVICE_INVALIDATED, 0, now), Some(totals(0, 1, 0)));
+        assert_eq!(m.poll(1, AUDCLNT_E_DEVICE_INVALIDATED, 0, now), None);
+        // Another failure says nothing about the device.
+        assert_eq!(m.poll(1, -1, 0, now), None);
+        assert_eq!(m.opened(2), Some(totals(0, 1, 1)));
+        assert_eq!(m.opened(3), None);
+        // A new client at a released one's address starts over.
+        assert_eq!(m.opened(1), None);
+        assert_eq!(m.poll(1, AUDCLNT_E_DEVICE_INVALIDATED, 0, now), Some(totals(0, 2, 1)));
+    }
+
+    #[test]
+    fn the_stream_table_reuses_the_oldest_place() {
+        let now = Instant::now();
+        let mut m = Monitor::new();
+        for client in 1..=STREAMS + 1 {
+            assert_eq!(m.poll(client, 0, 480, now), None);
+        }
+        // Client 1 was displaced: its empty queue is no underrun.
+        assert_eq!(m.poll(1, 0, 0, now), None);
+        assert_eq!(m.poll(STREAMS + 1, 0, 0, now), Some(totals(1, 0, 0)));
+    }
+
     #[test]
     fn only_a_shorter_shared_buffer_is_raised() {
         let ms = 10_000;

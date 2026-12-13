@@ -225,7 +225,8 @@ fn output_size_alias(text: &str) -> &str {
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// is, former levels included (`larp_game::settings::FORMER_LEVELS`);
+/// `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
@@ -235,18 +236,11 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     } else {
         value
     };
-    if let Some(i) = s
-        .choices
-        .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(lookup))
-    {
+    if let Some(i) = s.choice_named(lookup) {
         return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
-    s.choices
-        .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+    s.choice_of(n).map(Some)
 }
 
 /// `value` as a pick of `s`, as [`parse`] takes it. An output size may also
@@ -1756,6 +1750,29 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    /// An existing `settings.ini` (or import, which parses the same way) keeps
+    /// loading: merged shadow levels and keys nothing reads alike.
+    #[test]
+    fn a_settings_file_of_before_still_parses() {
+        let text_of = |key: &str, value: &str| {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no option {key}"));
+            parse(s, value).map(|pick| pick.map(|i| s.choices[i].text))
+        };
+        assert_eq!(text_of("rt_local_shadows", "ultra"), Some(Some("full")));
+        assert_eq!(text_of("rt_directional_shadows", "2"), Some(Some("full")));
+        assert_eq!(text_of("shadow_alpha_shadow_quality", "ultra"), Some(Some("1/2")));
+        assert_eq!(text_of("shadow_alpha_shadow_quality", "default"), Some(None));
+        assert_eq!(text_of("water_quality", "high"), Some(Some("high")));
+        assert_eq!(text_of("sharpen_intensity", "1.25"), Some(Some("1.25")));
+        assert_eq!(text_of("rt_local_shadows", "sharp"), None);
+        // Every line of the default file is read back.
+        for e in file::File::parse(&file::default_text()).entries() {
+            if let Some(s) = SETTINGS.iter().find(|s| s.key == e.key) {
+                assert_eq!(parse(s, e.value), Some(None), "{}", e.key);
+            }
+        }
     }
 
     #[test]
