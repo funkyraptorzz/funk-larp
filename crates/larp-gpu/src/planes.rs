@@ -484,6 +484,24 @@ fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), s
     area
 }
 
+/// Where a `stage`-shaped plane lies in a picture of size `output`, as
+/// `[left, top, width, height]` shares of it: as large as fits at the
+/// stage's aspect, centred.
+pub fn fit_area(output: (u32, u32), stage: (u32, u32)) -> [f32; 4] {
+    let (ow, oh, sw, sh) = (u64::from(output.0), u64::from(output.1), u64::from(stage.0), u64::from(stage.1));
+    if ow == 0 || oh == 0 || sw == 0 || sh == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    if ow * sh > oh * sw {
+        // The output is wider: bars beside the plane.
+        let width = (oh * sw) as f32 / (ow * sh) as f32;
+        [(1.0 - width) * 0.5, 0.0, width, 1.0]
+    } else {
+        let height = (ow * sh) as f32 / (oh * sw) as f32;
+        [0.0, (1.0 - height) * 0.5, 1.0, height]
+    }
+}
+
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     if stretch() {
         return None;
@@ -567,17 +585,13 @@ pub(crate) fn record(
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                if u64::from(size[0]) * 9 >= u64::from(size[1]) * 16 {
-                    // Wider than 16:9 (21:9 / 32:9): fit height, center horizontally.
-                    let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                    vp.TopLeftX += (vp.Width - width) * 0.5;
-                    vp.Width = width;
-                } else {
-                    // Narrower than 16:9 (16:10): fit width, center vertically so menus aren't cropped.
-                    let height = vp.Height * (size[0] as f32 * 9.0 / 16.0) / size[1] as f32;
-                    vp.TopLeftY += (vp.Height - height) * 0.5;
-                    vp.Height = height;
-                }
+                // Bars beside it on 21:9 / 32:9, above and below on 16:10
+                // (so menus aren't cropped).
+                let [left, top, width, height] = fit_area((size[0], size[1]), (16, 9));
+                vp.TopLeftX += vp.Width * left;
+                vp.TopLeftY += vp.Height * top;
+                vp.Width *= width;
+                vp.Height *= height;
             }
         }
         if !blend && window_viewport.is_some() {
@@ -713,6 +727,29 @@ mod tests {
         // Zero output dimensions guard.
         assert!(near(interface_area_for([1920, 1080], (0, 1080), centred, false), [0.0, 0.0, 1.0, 1.0]));
         assert!(near(interface_area_for([1920, 1080], (1920, 0), centred, false), [0.0, 0.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn the_interface_fits_custom_outputs_to_a_pixel() {
+        // Output, then the 16:9 interface's rectangle in output pixels.
+        for (output, want) in [
+            ((1920, 1080), [0.0, 0.0, 1920.0, 1080.0]),
+            ((3000, 1250), [3500.0 / 9.0, 0.0, 20000.0 / 9.0, 1250.0]),
+            ((3440, 1440), [440.0, 0.0, 2560.0, 1440.0]),
+            ((5120, 1440), [1280.0, 0.0, 2560.0, 1440.0]),
+            ((2880, 1800), [0.0, 90.0, 2880.0, 1620.0]),
+        ] {
+            let (w, h) = (output.0 as f32, output.1 as f32);
+            // A client of the output's own pixels, at 100% and at 150%.
+            for client in [[output.0, output.1], [output.0 * 3 / 2, output.1 * 3 / 2]] {
+                let a = interface_area_for(client, output, (3840, 2160), false);
+                let got = [a[0] * w, a[1] * h, a[2] * w, a[3] * h];
+                assert!(got.iter().zip(want).all(|(g, x)| (g - x).abs() < 1.0), "{output:?} {got:?}");
+            }
+            let a = fit_area(output, (16, 9));
+            let got = [a[0] * w, a[1] * h, a[2] * w, a[3] * h];
+            assert!(got.iter().zip(want).all(|(g, x)| (g - x).abs() < 1.0), "{output:?} {got:?}");
+        }
     }
 
     #[test]

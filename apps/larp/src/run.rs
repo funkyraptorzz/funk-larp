@@ -212,16 +212,9 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(
-            res,
-            (2560, 1080)
-                | (3440, 1440)
-                | (3840, 1600)
-                | (5120, 1440)
-                | (2560, 1600)
-                | (2880, 1800)
-                | (3840, 2400)
-        ) {
+        // Before anything is patched for it.
+        larp_game::settings::validate_output_size(res.0, res.1).map_err(anyhow::Error::msg)?;
+        if needs_native_output(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -351,6 +344,29 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Whether `res` is outside the title's own mode list, and so needs the
+/// native output hook.
+fn needs_native_output(res: (u32, u32)) -> bool {
+    !larp_game::settings::TITLE_OUTPUT_SIZES.contains(&res)
+}
+
+#[cfg(test)]
+mod output_route_tests {
+    use super::needs_native_output;
+
+    #[test]
+    fn every_size_outside_the_titles_list_takes_the_native_output_hook() {
+        for res in [(3000, 1250), (3440, 1440), (5120, 1440), (2560, 1080), (2560, 1600),
+            (2880, 1800), (3840, 1600), (3840, 2400), (3200, 1800), (1920, 1200)]
+        {
+            assert!(needs_native_output(res), "{res:?}");
+        }
+        for res in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            assert!(!needs_native_output(res), "{res:?}");
+        }
+    }
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,

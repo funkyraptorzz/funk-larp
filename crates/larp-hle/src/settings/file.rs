@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When};
+use larp_game::settings::{MAX_OUTPUT_SIZE, MIN_OUTPUT_SIZE, Page, SETTINGS, Setting, Target, When};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -150,6 +150,13 @@ pub(super) fn values(setting: &Setting) -> String {
     for c in setting.choices {
         out.push_str(", ");
         out.push_str(c.text);
+    }
+    if matches!(setting.target, Target::OutputSize { .. }) {
+        let (min, max) = (MIN_OUTPUT_SIZE, MAX_OUTPUT_SIZE);
+        out.push_str(&format!(
+            ", or any WIDTHxHEIGHT from {}x{} to {}x{}",
+            min.0, min.1, max.0, max.1
+        ));
     }
     out
 }

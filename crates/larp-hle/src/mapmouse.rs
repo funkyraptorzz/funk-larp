@@ -199,14 +199,17 @@ fn ptr_ok(at: u64) -> bool {
 }
 
 /// Convert the centered authored stage into the map camera's output pixels.
+/// The stage lies in the output as the plane is shown: at its own aspect,
+/// with bars where the output's differs.
 fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
     let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
     let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
     let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
+    let [left, top, width, height] = larp_gpu::planes::fit_area(output, stage);
     [
-        (point[0] * scale + ox) * output.0 as f32 / sw,
-        (point[1] * scale + oy) * output.1 as f32 / sh,
+        (point[0] * scale + ox) / sw * width * output.0 as f32 + left * output.0 as f32,
+        (point[1] * scale + oy) / sh * height * output.1 as f32 + top * output.1 as f32,
     ]
 }
 
@@ -833,7 +836,21 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let client = [w as u32, h as u32];
+    // Without a native output the picture is one of the title's 16:9 sizes.
+    let output = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
+    Some(picture_norm([x, y], client, larp_gpu::planes::picture_area(client, output)))
+}
+
+/// A client pixel as a share of the picture shown at `area` (shares of the
+/// client area); a pixel on a bar gives the picture's nearest edge. Both
+/// are in the window's own coordinates, so its DPI scale cancels out.
+fn picture_norm(at: [i32; 2], client: [u32; 2], area: [f32; 4]) -> [f32; 2] {
+    let norm = |i: usize| ((at[i] as f32 / client[i] as f32 - area[i]) / area[i + 2]).clamp(0.0, 1.0);
+    [norm(0), norm(1)]
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -1239,6 +1256,51 @@ mod tests {
         assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
         assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
         assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+    }
+
+    #[test]
+    fn a_centred_stage_maps_into_the_middle_of_an_ultrawide_or_16_10_output() {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        let stage = (3840, 2160);
+        assert!(near(map_stage_to_output([0.0, 0.0], stage, (3440, 1440)), [440.0, 0.0]));
+        assert!(near(map_stage_to_output([3840.0, 2160.0], stage, (5120, 1440)), [3840.0, 1440.0]));
+        assert!(near(map_stage_to_output([0.0, 0.0], stage, (2880, 1800)), [0.0, 90.0]));
+        assert!(near(map_stage_to_output([3840.0, 2160.0], stage, (1920, 1080)), [1920.0, 1080.0]));
+        assert!(near(map_stage_to_output([1920.0, 1080.0], (5184, 2160), (3000, 1250)), [1500.0, 625.0]));
+    }
+
+    #[test]
+    fn the_cursor_is_the_inverse_of_the_picture_shown_to_an_output_pixel() {
+        for output in [(1920u32, 1080u32), (3000, 1250), (3440, 1440), (5120, 1440), (2880, 1800)] {
+            // Windows of the output's size, 16:9, 16:10 and 32:9, at 100% and 150%.
+            for base in [[output.0, output.1], [3840, 2160], [3840, 2400], [5120, 1440]] {
+                for client in [base, [base[0] * 3 / 2, base[1] * 3 / 2]] {
+                    let area = larp_gpu::planes::picture_area(client, output);
+                    let shown = [area[2] * client[0] as f32, area[3] * client[1] as f32];
+                    // Where the window shows less than half the output's
+                    // pixels, one client pixel is more than two of them.
+                    if shown[0] * 2.0 < output.0 as f32 {
+                        continue;
+                    }
+                    for share in [[0.0f32, 0.0], [0.25, 0.75], [0.5, 0.5], [0.9, 0.1]] {
+                        let at: [i32; 2] = std::array::from_fn(|i| {
+                            ((area[i] + share[i] * area[i + 2]) * client[i] as f32).round() as i32
+                        });
+                        let norm = picture_norm(at, client, area);
+                        let error = [
+                            (norm[0] - share[0]).abs() * output.0 as f32,
+                            (norm[1] - share[1]).abs() * output.1 as f32,
+                        ];
+                        assert!(error[0] <= 1.01 && error[1] <= 1.01, "{output:?} in {client:?}: {error:?}");
+                    }
+                }
+            }
+        }
+        // 3440x1440 pillarboxed in 5120x1440: a click on a bar stays on the edge.
+        let area = larp_gpu::planes::picture_area([5120, 1440], (3440, 1440));
+        assert_eq!(picture_norm([0, 720], [5120, 1440], area), [0.0, 0.5]);
+        assert_eq!(picture_norm([5119, 720], [5120, 1440], area), [1.0, 0.5]);
+        assert!((picture_norm([840, 0], [5120, 1440], area)[0]).abs() < 1e-5);
     }
 
     #[test]

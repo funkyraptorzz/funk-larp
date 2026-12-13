@@ -181,6 +181,42 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// The smallest output size accepted: the title's own smallest.
+pub const MIN_OUTPUT_SIZE: (u32, u32) = (1280, 720);
+/// The largest: 8K, under D3D12's 16384 a side. It also keeps the two sides
+/// within [`size`] and the title's UI memory pool within its `u32`.
+pub const MAX_OUTPUT_SIZE: (u32, u32) = (7680, 4320);
+/// The sizes in the title's own mode list. Any other needs the native output hook.
+pub const TITLE_OUTPUT_SIZES: [(u32, u32); 5] =
+    [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+/// `(width, height)` if both sides are within the accepted range, else why not.
+pub fn validate_output_size(width: u32, height: u32) -> Result<(u32, u32), String> {
+    let (min, max) = (MIN_OUTPUT_SIZE, MAX_OUTPUT_SIZE);
+    if (min.0..=max.0).contains(&width) && (min.1..=max.1).contains(&height) {
+        Ok((width, height))
+    } else {
+        Err(format!(
+            "{width}x{height} is outside {}x{} to {}x{}",
+            min.0, min.1, max.0, max.1
+        ))
+    }
+}
+
+/// A `WxH` text as a validated output size.
+pub fn parse_output_size(text: &str) -> Result<(u32, u32), String> {
+    let side = |s: &str| {
+        let s = s.trim();
+        // `parse` alone would take a leading `+`.
+        s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<u32>().ok()).flatten()
+    };
+    let (width, height) = text
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((side(w)?, side(h)?)))
+        .ok_or_else(|| format!("`{}` is not a size written WIDTHxHEIGHT", text.trim()))?;
+    validate_output_size(width, height)
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
