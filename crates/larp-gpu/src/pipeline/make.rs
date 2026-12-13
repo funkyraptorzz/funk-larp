@@ -430,7 +430,12 @@ impl Pending {
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_preload = self.should_preload_keep();
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || hot || world || keep_preload;
-        let warming = self.needs_blob_only(keep_resident);
+        // With the driver's own cache cold, one drawn in an earlier run is
+        // made now too, though its blob is on disk, and released as the
+        // others are: the driver keeps what it compiled, so its first draw
+        // in play does not wait on that compile ([`warms_driver`]).
+        let for_driver = !keep_resident && warms_driver(compute, &self.key);
+        let warming = self.needs_blob_only(keep_resident) && !for_driver;
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -506,6 +511,9 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
+            if for_driver && made.is_some() {
+                MADE_FOR_DRIVER.fetch_add(1, Ordering::Relaxed);
+            }
             drop(made);
         }
         {
@@ -793,6 +801,76 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+/// What a start does when the host driver's own pipeline cache is cold
+/// (`super::blobs::driver_cache_maybe_cold`), `LARP_PRELOAD_COLD`: the
+/// pipelines whose blobs are on disk are passed over at the start as when it
+/// is warm, but each then compiles at its first draw in play, about a second
+/// each on AMD's driver ("Preparing shaders" in the world, 2026-12-09).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdDriver {
+    /// `off`: passed over as when warm.
+    Off,
+    /// `drawn`, the default: every graphics pipeline drawn in an earlier run
+    /// (`drawn-pipelines.txt`, not only the [`keep_drawn_pipelines_limit`]
+    /// kept resident) is made at the start and released, which leaves the
+    /// driver's cache warm for play and the process's memory as it was.
+    Drawn,
+    /// `all`: every one, about 85,000 more (on the order of an hour on
+    /// 24 workers): to measure, not to play with.
+    All,
+}
+
+fn parse_cold_driver(value: Option<&str>) -> ColdDriver {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => ColdDriver::Off,
+        Some("all") => ColdDriver::All,
+        _ => ColdDriver::Drawn,
+    }
+}
+
+fn cold_driver_mode() -> ColdDriver {
+    static MODE: OnceLock<ColdDriver> = OnceLock::new();
+    *MODE.get_or_init(|| parse_cold_driver(std::env::var("LARP_PRELOAD_COLD").ok().as_deref()))
+}
+
+/// Whether a pipeline made only for its blob ([`Pending::needs_blob_only`])
+/// is made all the same, to warm the driver's own cache ([`ColdDriver`]):
+/// a graphics one, while that cache may be cold, drawn in an earlier run
+/// (or any, with `all`). Compute pipelines are made at the start anyway.
+fn warms_driver(compute: bool, key: &str) -> bool {
+    let mode = cold_driver_mode();
+    warms_driver_for(mode, compute, mode != ColdDriver::Off && super::blobs::driver_cache_maybe_cold(), || {
+        drawn_ever(key)
+    })
+}
+
+fn warms_driver_for(mode: ColdDriver, compute: bool, maybe_cold: bool, drawn: impl FnOnce() -> bool) -> bool {
+    !compute
+        && maybe_cold
+        && match mode {
+            ColdDriver::Off => false,
+            ColdDriver::All => true,
+            ColdDriver::Drawn => drawn(),
+        }
+}
+
+/// Whether draws asked for this graphics pipeline in an earlier run: the
+/// whole list, uncapped ([`drawn_before`] is the part kept resident).
+fn drawn_ever(key: &str) -> bool {
+    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    DRAWN
+        .get_or_init(|| {
+            let drawn = super::created::drawn();
+            tracing::info!(
+                count = drawn.len(),
+                "pipelines: with the driver's own cache cold, the graphics pipelines drawn in earlier runs are made \
+                 at the start and released (LARP_PRELOAD_COLD=off: not)"
+            );
+            drawn
+        })
+        .contains(key)
+}
+
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
@@ -958,6 +1036,9 @@ static KEPT_HOT: AtomicU64 = AtomicU64::new(0);
 static KEPT_BG: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Of [`RELEASED`], those made only to warm the driver's own cache
+/// ([`warms_driver`]): their blobs were on disk.
+static MADE_FOR_DRIVER: AtomicU64 = AtomicU64::new(0);
 
 /// Mode for post-menu low-priority background pre-warming (`LARP_BG_PREWARM`).
 /// Defaults to `Off` on every platform: the startup hot set (`hot_keys`)
@@ -2625,6 +2706,7 @@ fn progress() {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        made_for_cold_driver = MADE_FOR_DRIVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         hot_prewarmed = KEPT_HOT.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
@@ -4113,6 +4195,26 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cold_driver_makes_the_drawn_pipelines_by_default() {
+        use super::{ColdDriver, parse_cold_driver, warms_driver_for};
+        assert_eq!(parse_cold_driver(None), ColdDriver::Drawn);
+        assert_eq!(parse_cold_driver(Some("")), ColdDriver::Drawn);
+        assert_eq!(parse_cold_driver(Some(" OFF ")), ColdDriver::Off);
+        assert_eq!(parse_cold_driver(Some("0")), ColdDriver::Off);
+        assert_eq!(parse_cold_driver(Some("all")), ColdDriver::All);
+        // Drawn: only one drawn before, only while the cache may be cold.
+        assert!(warms_driver_for(ColdDriver::Drawn, false, true, || true));
+        assert!(!warms_driver_for(ColdDriver::Drawn, false, true, || false));
+        assert!(!warms_driver_for(ColdDriver::Drawn, false, false, || true));
+        // Never a compute pipeline (made at the start anyway), never with off.
+        assert!(!warms_driver_for(ColdDriver::Drawn, true, true, || true));
+        assert!(!warms_driver_for(ColdDriver::Off, false, true, || true));
+        // All: every graphics one, drawn or not, the list not even read.
+        assert!(warms_driver_for(ColdDriver::All, false, true, || panic!("not read")));
+        assert!(!warms_driver_for(ColdDriver::All, false, false, || true));
+    }
+
     use super::*;
 
     #[test]

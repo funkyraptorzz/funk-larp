@@ -39,7 +39,7 @@ pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
-/// `LARP_RECSET_GUARD=report|1` (cnf-extras): the record-set 16-bit overflow guard.
+/// `LARP_RECSET_GUARD` (cnf-extras; on by default): the record-set 16-bit overflow guard.
 pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;

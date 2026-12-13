@@ -316,7 +316,7 @@ pub fn run(
     apply_zen2_patches(&image);
     // Last of the hooks in the title's code, so that its byte checks see
     // what every other hook left: the record-set guard
-    // (`LARP_RECSET_GUARD=report|1`, cnf-extras; unset: nothing is changed).
+    // (cnf-extras; on by default, `LARP_RECSET_GUARD=0` leaves the code as it is).
     // Only for the build the hook tables know; every byte relied on is
     // compared first and nothing is placed on a difference.
     // SAFETY: the image is mapped at its base, its size in bytes, and no

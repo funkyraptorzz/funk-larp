@@ -519,3 +519,13 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn the_driver_cache_is_cold_from_20_ms_a_compute_pipeline() {
+    // Warm: 0.4 ms a compute pipeline from its blob (the first 64);
+    // cold: about 200 ms (the first 243), 15 ms for the first 64 alone.
+    assert!(!driver_cold_for(Duration::from_micros(400)));
+    assert!(!driver_cold_for(Duration::from_millis(19)));
+    assert!(driver_cold_for(Duration::from_millis(20)));
+    assert!(driver_cold_for(Duration::from_millis(200)));
+}
