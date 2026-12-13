@@ -558,7 +558,18 @@ pub(crate) fn may_place_cap_with_rt_res(budget: u64, hw_rt: bool, pixels: u64) -
 }
 
 pub(crate) fn may_place_cap(budget: u64) -> u64 {
-    may_place_cap_with_rt_res(budget, crate::bvh::hooked(), crate::pager::resolved_output_pixels())
+    let cap = may_place_cap_with_rt_res(budget, crate::bvh::hooked(), crate::pager::resolved_output_pixels());
+    if budget < SHARE_UNDER && crate::rr::ready() {
+        reserve_ray_reconstruction(budget, cap)
+    } else {
+        cap
+    }
+}
+
+/// Leave another 512 MiB for NGX and the guide textures, as in VODKA, while
+/// keeping the existing placement floor on smaller cards.
+fn reserve_ray_reconstruction(budget: u64, cap: u64) -> u64 {
+    cap.saturating_sub(512 << 20).max((budget / 3).min(cap))
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -812,5 +823,13 @@ mod tests {
         assert!(cap_8g_4k >= (8 * GIB) / 3);
         // >= 9 GiB ignores high-res extra reserve.
         assert_eq!(may_place_cap_with_rt_res(10 * GIB, true, UHD), may_place_cap_with_rt(10 * GIB, true));
+    }
+
+    #[test]
+    fn ray_reconstruction_reserves_room_above_the_placement_floor() {
+        let budget = 8 << 30;
+        let cap = may_place_cap_with_rt_res(budget, true, 3840 * 2160);
+        assert_eq!(reserve_ray_reconstruction(budget, cap), cap - (512 << 20));
+        assert_eq!(reserve_ray_reconstruction(budget, budget / 3 + 1), budget / 3);
     }
 }

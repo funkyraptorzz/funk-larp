@@ -108,6 +108,9 @@ fn tracking_map<'a>(
 }
 
 fn probe_frames() -> Option<u64> {
+    if !super::asked() {
+        return None;
+    }
     static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
     let frames = (*FRAMES.get_or_init(|| {
         let val = std::env::var("LARP_RR_PROBE").or_else(|_| std::env::var("DARNER_RR_PROBE")).ok()?;

@@ -304,7 +304,9 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
-    crate::rr::reset_guides(None);
+    if crate::rr::asked() {
+        crate::rr::reset_guides(None);
+    }
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -773,11 +775,6 @@ pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
 }
 
-/// Whether startup would use DLSS with the RR runtime available.
-pub fn rr_at_start() -> bool {
-    rr_available() && asked_upscaler() == DLSS
-}
-
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -963,7 +960,7 @@ fn preset_name(preset: u32) -> String {
 }
 
 /// NGX searches the executable and the optional model directory (`bin/dlss/` or
-/// `LARP_DLSS_PATH`). An already-loaded runtime can also come from the driver or an interposer.
+/// `LARP_DLSS_PATH`). Streamline can also supply its own search directory to NGX.
 fn rr_runtime_present(model: Option<&str>) -> bool {
     const DLL: &str = "nvngx_dlssd.dll";
     let name = wide(DLL);
@@ -971,6 +968,7 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
     let loaded = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name.as_ptr()) };
     !loaded.is_null()
         || model.is_some_and(|dir| std::path::Path::new(dir).join(DLL).is_file())
+        || (crate::slfg::ready() && crate::slfg::dir().is_some_and(|dir| dir.join(DLL).is_file()))
         || std::env::current_exe().ok().is_some_and(|exe| exe.with_file_name(DLL).is_file())
         || std::path::Path::new(DLL).is_file()
 }
@@ -1185,6 +1183,8 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
+    /// RR has gathered guides on this context and may need cleanup after it is disabled.
+    rr_used: AtomicBool,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1316,6 +1316,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
+        rr_used: AtomicBool::new(false),
         dispatches: AtomicU64::new(0),
         fsr,
     };
@@ -1672,9 +1673,9 @@ fn ensure_feature(
     (feature, true)
 }
 
-fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
+fn release_idle(slot: &Mutex<FeatureSlot>) {
     let feature = slot.lock().unwrap_or_else(|e| e.into_inner()).feature.take();
-    feature.is_some()
+    drop(feature);
 }
 
 /// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
@@ -1895,7 +1896,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
-    if reset {
+    let rr_requested = crate::rr::asked();
+    let rr_ready = rr_requested && crate::rr::available();
+    if reset && rr_ready {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
     }
     crate::list::with_state(title_list, |list, state| {
@@ -1909,8 +1912,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
-        let color_res = input_resource(list, title_color).cloned();
-        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let color_res = input_resource(list, title_color);
+        let found = (color_res.map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1940,7 +1943,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        if rr_ready
+            && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res)
+        {
             let rr_request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, raw, render, rr_request);
             if let Some(feature) = feature {
@@ -2009,10 +2014,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        if rr_ready {
+            ctx.rr_used.store(true, Relaxed);
+        } else if ctx.rr_used.load(Relaxed) && ctx.rr_used.swap(false, Relaxed) {
+            release_idle(&ctx.rr_feature);
+            crate::rr::release_guides();
+        }
+
         if code != FFX_OK {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
-                crate::rr::release_guides();
-            }
             // The feature for these sizes, made on this list if it is not yet.
             // NGX's creation records into the list (`make_feature`), failed or
             // not: the list's state is NGX's from then on.
@@ -2029,7 +2038,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::cardzones::own(list, "layer: upscaler (DLSS)");
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, CARD_UPSCALING);
-            let sr_reset = reset || crate::rr::switching(false);
+            let switched_to_sr = crate::rr::switching(false);
+            let sr_reset = reset || switched_to_sr;
             let (result, sr_reset) = {
                 let _held = lock();
                 if feature.history.skipped(dispatch) && !sr_reset {
@@ -2055,7 +2065,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // The list's run needs the feature: released only after it.
             list.hold(Box::new(feature));
             if succeeded(result) {
-                crate::rr::took(false);
+                if rr_requested || switched_to_sr {
+                    crate::rr::took(false);
+                }
                 EVALUATED.fetch_add(1, Relaxed);
                 RESETS.fetch_add(u64::from(sr_reset), Relaxed);
                 code = FFX_OK;

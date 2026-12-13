@@ -3004,12 +3004,12 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
-        let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
+        let mut gb_slots = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some())
+            .then(smallvec::SmallVec::<[(usize, u32); 8]>::new);
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
-                    gb_slots.push((0, 0));
+                if let Some(slots) = &mut gb_slots {
+                    slots.push((0, 0));
                 }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -3026,9 +3026,9 @@ impl State {
                 continue;
             };
             let desc = record.desc();
-            if collect_rr {
+            if let Some(slots) = &mut gb_slots {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
-                gb_slots.push((record.resource as usize, fmt));
+                slots.push((record.resource as usize, fmt));
             }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
@@ -3042,17 +3042,19 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
-            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+            if gb_slots.is_some() {
+                gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+            }
             self.depth_state = depth_state(texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
-        if collect_rr {
+        if let Some(slots) = gb_slots {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
             let complete = rtvs.len() == self.target_handles.len();
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, complete);
+            crate::rr::gbuffer::bound(&slots, self.depth, gb_depth_fmt, complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.

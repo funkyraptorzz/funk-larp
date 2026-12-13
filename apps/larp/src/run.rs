@@ -269,8 +269,8 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    let rr_at_start = dlss(&hash, &image)?;
-    apply_denoiser_patches(&hash, image.base(), rr_at_start);
+    dlss(&hash, &image)?;
+    apply_denoiser_patches(&hash, image.base());
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
@@ -481,7 +481,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
+fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
@@ -489,7 +489,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         if let Some(mode) = mode {
             crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
         }
-        return Ok(false);
+        return Ok(());
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
@@ -501,7 +501,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     let Some(mode) = mode else {
         println!("dlss           not used: no hooks for this build (the upscaler's pick)");
         dlss::not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(false);
+        return Ok(());
     };
     let imports = [
         ("ffxCreateContext", dlss::create_context as *const () as usize),
@@ -511,7 +511,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
-        return Ok(false);
+        return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
@@ -540,7 +540,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
             println!("dlss           {hint}");
         }
-        return Ok(false);
+        return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
@@ -549,8 +549,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    let hooked = crate::hooks::upscaler_mode(image.base(), &mode);
-    if hooked {
+    if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -559,14 +558,16 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             println!("dlss           {line}");
         }
     }
-    Ok(hooked && dlss::rr_at_start() && larp_hle::rr::asked())
+    Ok(())
 }
 
-fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
+fn apply_denoiser_patches(hash: &str, base: usize) {
+    let Ok(setting) = std::env::var("LARP_TITLE_DENOISERS") else {
+        return;
+    };
     let Some(build) = larp_game::identify(hash) else {
         return;
     };
-    let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let setting = setting.trim();
     // Keep the title's reflection & shadow denoisers intact by default even
     // when Ray Reconstruction is active: disabling the reflection spatial
@@ -578,7 +579,7 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     } else if setting.eq_ignore_ascii_case("reflections") {
         ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
     } else {
-        ("", &[])
+        return;
     };
     let mut patched = 0usize;
     for list in lists {

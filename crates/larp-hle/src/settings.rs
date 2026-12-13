@@ -1687,6 +1687,7 @@ mod tests {
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
         let _globals = test_globals();
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
+        assert_eq!(def.target.layer_default(), Some("off"));
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nray_reconstruction = off\n";
         let off = parse(def, "off").unwrap();

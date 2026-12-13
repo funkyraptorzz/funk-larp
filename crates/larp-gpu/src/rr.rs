@@ -59,13 +59,14 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 pub fn ask(on: Option<bool>) {
+    let was_on = asked();
     let code = match on {
         None => 0,
         Some(false) => 1,
         Some(true) => 2,
     };
     ASKED_OVERRIDE.store(code, Relaxed);
-    if !asked() {
+    if was_on && !asked() {
         release_guides();
     }
 }
@@ -87,7 +88,11 @@ pub fn asked() -> bool {
 }
 
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    asked() && available() && crate::dlss::upscaler() == crate::dlss::DLSS
+}
+
+pub(crate) fn available() -> bool {
+    crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
 pub fn status() -> String {
@@ -394,7 +399,7 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     Some(v)
 }
 
-// Both SR and RR call took() on success. This survives the periodic reset
+// Both SR and RR report success while RR is requested. This survives the periodic reset
 // of the DLSS diagnostics counters, including during a G-buffer probe.
 fn has_evaluated() -> bool {
     LAST_TAKEN.load(Relaxed) != 0
@@ -505,9 +510,6 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
-    if !ready() {
-        return None;
-    }
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
         Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
