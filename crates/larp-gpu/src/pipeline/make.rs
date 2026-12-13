@@ -801,11 +801,13 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-/// What a start does when the host driver's own pipeline cache is cold
-/// (`super::blobs::driver_cache_maybe_cold`), `LARP_PRELOAD_COLD`: the
+/// What a start does when the host driver's own pipeline cache is measured
+/// cold (`super::blobs::driver_cache_cold`), `LARP_PRELOAD_COLD`: the
 /// pipelines whose blobs are on disk are passed over at the start as when it
 /// is warm, but each then compiles at its first draw in play, about a second
-/// each on AMD's driver ("Preparing shaders" in the world, 2026-12-09).
+/// each on AMD's driver ("Preparing shaders" in the world, 2026-12-09). An
+/// as-yet unmeasured cache (too few compute loads judged yet) is not cold, so
+/// a warm/upgrading user is not made to re-create drawn pipelines at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColdDriver {
     /// `off`: passed over as when warm.
@@ -835,18 +837,18 @@ fn cold_driver_mode() -> ColdDriver {
 
 /// Whether a pipeline made only for its blob ([`Pending::needs_blob_only`])
 /// is made all the same, to warm the driver's own cache ([`ColdDriver`]):
-/// a graphics one, while that cache may be cold, drawn in an earlier run
+/// a graphics one, while that cache is measured cold, drawn in an earlier run
 /// (or any, with `all`). Compute pipelines are made at the start anyway.
 fn warms_driver(compute: bool, key: &str) -> bool {
     let mode = cold_driver_mode();
-    warms_driver_for(mode, compute, mode != ColdDriver::Off && super::blobs::driver_cache_maybe_cold(), || {
+    warms_driver_for(mode, compute, mode != ColdDriver::Off && super::blobs::driver_cache_cold(), || {
         drawn_ever(key)
     })
 }
 
-fn warms_driver_for(mode: ColdDriver, compute: bool, maybe_cold: bool, drawn: impl FnOnce() -> bool) -> bool {
+fn warms_driver_for(mode: ColdDriver, compute: bool, cold: bool, drawn: impl FnOnce() -> bool) -> bool {
     !compute
-        && maybe_cold
+        && cold
         && match mode {
             ColdDriver::Off => false,
             ColdDriver::All => true,
@@ -3097,7 +3099,6 @@ fn next(worker: usize) -> Arc<Pending> {
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -3113,8 +3114,14 @@ fn worker_count() -> (usize, usize) {
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
         None => {
-            let cap = if windows_amd_rdna4 { WIN_AMD_BUSY_CAP } else { usize::MAX };
-            (default.min(cap), hold_workers_for(logical, ram_gib).min(cap))
+            // RDNA 4 keeps its crash-avoiding 4-worker cap; elsewhere the
+            // startup cap raises [`memory_cap`] where headroom allows.
+            let cap = if windows_amd_rdna4 {
+                WIN_AMD_BUSY_CAP
+            } else {
+                startup_memory_cap(logical, ram_gib, avail_memory_headroom())
+            };
+            (default_workers_for(logical, cap), hold_workers_for(logical, cap))
         }
     };
     tracing::info!(
@@ -3223,11 +3230,13 @@ fn wait_for_commit_headroom(worker: usize) {
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+/// `cap` (the most workers the PC's memory lets compile at once,
+/// [`memory_cap`] or the startup [`startup_memory_cap`]) so concurrent D3D12
+/// driver compiles (~400–600 MB working set each) do not exhaust system memory
+/// or thrash the pagefile on 16–32 GiB PCs.
+fn default_workers_for(logical: usize, cap: usize) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    cpu_target.min(cap).max(2)
 }
 
 /// The most workers a PC's memory lets compile at once (32 GiB capped at 8 so
@@ -3245,12 +3254,54 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// A PC sold with at least this much RAM reports it (32 GiB reports ~31):
+/// only from here does the startup worker cap raise past [`memory_cap`].
+const STARTUP_RAISE_TOTAL_GIB: u64 = 30;
+/// Free physical RAM and commit headroom the startup raise needs (a compile
+/// worker's working set is ~400–600 MB); below them [`memory_cap`] stands and
+/// the low-memory throttle ([`wait_for_commit_headroom`]) stays the safety net.
+const STARTUP_RAISE_PHYS_BYTES: u64 = 8 << 30;
+const STARTUP_RAISE_COMMIT_BYTES: u64 = 8 << 30;
+/// Logical processors from which, with comfortable commit headroom, the raise
+/// goes to 14 workers rather than 12.
+const STARTUP_RAISE_HIGH_LOGICAL: usize = 16;
+const STARTUP_RAISE_COMFORT_COMMIT_BYTES: u64 = 16 << 30;
+
+/// The startup worker cap: [`memory_cap`], raised on a non-RDNA4 PC with
+/// healthy headroom ([`startup_raise`]). The low-memory throttle
+/// ([`wait_for_commit_headroom`]) still pulls the workers down if headroom
+/// runs out mid-compile.
+fn startup_memory_cap(logical: usize, ram_gib: Option<u64>, headroom: Option<(u64, u64)>) -> usize {
+    memory_cap(ram_gib).max(startup_raise(logical, ram_gib, headroom))
+}
+
+/// Extra startup workers over [`memory_cap`]: 12 on a 32 GiB PC (reported
+/// >= [`STARTUP_RAISE_TOTAL_GIB`] GiB) with free RAM and commit, 14 on
+/// 16+ logical-core PCs when commit headroom is comfortable. `None` headroom
+/// (or total RAM) leaves the base cap, as does any headroom short of the
+/// floors.
+fn startup_raise(logical: usize, ram_gib: Option<u64>, headroom: Option<(u64, u64)>) -> usize {
+    let Some(gb) = ram_gib else { return 0 };
+    let Some((commit, phys)) = headroom else { return 0 };
+    if gb < STARTUP_RAISE_TOTAL_GIB
+        || phys < STARTUP_RAISE_PHYS_BYTES
+        || commit < STARTUP_RAISE_COMMIT_BYTES
+    {
+        return 0;
+    }
+    if logical >= STARTUP_RAISE_HIGH_LOGICAL && commit >= STARTUP_RAISE_COMFORT_COMMIT_BYTES {
+        14
+    } else {
+        12
+    }
+}
+
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// ([`holding_input`]): one for each logical processor, up to 24 and to `cap`
+/// ([`memory_cap`] or the startup [`startup_memory_cap`]). The title draws its
+/// menu and nothing else then, and the workers stay below its threads' priority.
+fn hold_workers_for(logical: usize, cap: usize) -> usize {
+    logical.clamp(2, 24).min(cap).max(default_workers_for(logical, cap))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -4346,21 +4397,48 @@ mod tests {
 
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 32 GiB (reported as 31 or 32) caps at 8 workers to prevent RAM exhaustion (#239).
-        assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(default_workers_for(12, Some(32)), 8);
-        assert_eq!(default_workers_for(24, Some(31)), 8);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
-        // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        // The base cap from installed RAM (a PC sold with n GiB reports
+        // n - 1; 32 GiB caps at 8 so background apps do not exhaust it, #239).
+        assert_eq!(memory_cap(Some(31)), 8);
+        assert_eq!(memory_cap(Some(32)), 8);
+        assert_eq!(memory_cap(Some(15)), 4);
+        assert_eq!(memory_cap(Some(23)), 6);
+        assert_eq!(memory_cap(Some(63)), 16);
+        assert_eq!(memory_cap(Some(127)), 24);
+        assert_eq!(memory_cap(None), 8);
+        // Three quarters of the logical processors, never past the cap, never
+        // below 2.
+        assert_eq!(default_workers_for(12, 8), 8);
+        assert_eq!(default_workers_for(12, 4), 4);
+        assert_eq!(default_workers_for(12, 6), 6);
+        assert_eq!(default_workers_for(12, 12), 9);
+        assert_eq!(default_workers_for(12, 24), 9);
+        assert_eq!(default_workers_for(32, 16), 16);
+        assert_eq!(default_workers_for(32, 24), 24);
+        assert_eq!(default_workers_for(64, 24), 24);
+        assert_eq!(default_workers_for(1, 24), 2);
+        assert_eq!(default_workers_for(4, 24), 3);
+    }
+
+    #[test]
+    fn the_startup_cap_raises_where_32_gib_headroom_allows_and_leaves_the_base_cap_elsewhere() {
+        let gib = |n: u64| (n << 30, n << 30);
+        // No headroom (or total RAM) read: the base cap stands.
+        assert_eq!(startup_memory_cap(12, Some(31), None), 8);
+        assert_eq!(startup_memory_cap(12, None, Some(gib(16))), 8);
+        // 32 GiB reported with free RAM and commit raises to 12.
+        assert_eq!(startup_memory_cap(12, Some(31), Some(gib(8))), 12);
+        assert_eq!(startup_memory_cap(24, Some(31), Some(gib(8))), 12);
+        // 16+ logical cores with comfortable commit headroom raise to 14.
+        assert_eq!(startup_memory_cap(16, Some(31), Some(gib(16))), 14);
+        assert_eq!(startup_memory_cap(20, Some(31), Some((16 << 30, 8 << 30))), 14);
+        // Short of the commit/phys floors, or under 30 GiB reported, no raise.
+        assert_eq!(startup_memory_cap(20, Some(31), Some(gib(7))), 8);
+        assert_eq!(startup_memory_cap(20, Some(31), Some((7 << 30, 8 << 30))), 8);
+        assert_eq!(startup_memory_cap(20, Some(31), Some((8 << 30, 7 << 30))), 8);
+        assert_eq!(startup_memory_cap(20, Some(23), Some(gib(16))), 6);
+        // A 64 GiB PC already has 16 from the base cap.
+        assert_eq!(startup_memory_cap(20, Some(63), Some(gib(16))), 16);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -4471,16 +4549,16 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 8);
-        assert_eq!(hold_workers_for(16, Some(63)), 16);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
-        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+        assert_eq!(hold_workers_for(12, 8), 8);
+        assert_eq!(hold_workers_for(12, 4), 4);
+        assert_eq!(hold_workers_for(12, 6), 6);
+        assert_eq!(hold_workers_for(16, 8), 8);
+        assert_eq!(hold_workers_for(16, 16), 16);
+        assert_eq!(hold_workers_for(32, 16), 16);
+        assert_eq!(hold_workers_for(64, 24), 24);
+        assert_eq!(hold_workers_for(1, 24), 2);
+        for (logical, cap) in [(1, 24), (4, 24), (12, 8), (32, 24), (128, 4), (16, 14)] {
+            assert!(hold_workers_for(logical, cap) >= default_workers_for(logical, cap), "{logical} {cap}");
         }
         // Workers 0..12 stay on 64 GiB/16T; 12..16 leave once the hold is over, not before.
         assert!(!leaves(11, 12, false));

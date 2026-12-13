@@ -529,3 +529,12 @@ fn the_driver_cache_is_cold_from_20_ms_a_compute_pipeline() {
     assert!(driver_cold_for(Duration::from_millis(20)));
     assert!(driver_cold_for(Duration::from_millis(200)));
 }
+
+#[test]
+fn only_a_measured_cold_cache_counts_not_an_unknown_one() {
+    // `LARP_PRELOAD_COLD` warms drawn pipelines only once the cache is actually
+    // judged cold: the not-yet-judged `unknown` state must not force it.
+    assert!(driver_cache_state_is_cold(DRIVER_COLD));
+    assert!(!driver_cache_state_is_cold(DRIVER_WARM));
+    assert!(!driver_cache_state_is_cold(DRIVER_UNKNOWN));
+}

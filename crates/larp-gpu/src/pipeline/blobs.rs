@@ -601,7 +601,7 @@ impl Timed {
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
 
 /// The host driver's own pipeline cache, as this run's first compute
-/// pipelines created from their blobs show it ([`driver_cache_maybe_cold`]).
+/// pipelines created from their blobs show it ([`driver_cache_cold`]).
 /// A blob names the compiled pipeline but, on AMD's driver at least, does not
 /// hold it: with the driver's cache emptied (a driver update, its cache
 /// cleared, a new exe name) each one is compiled again. Compute pipelines,
@@ -622,11 +622,19 @@ const DRIVER_COLD: u8 = 2;
 const DRIVER_SAMPLES_JUDGED: usize = 256;
 const DRIVER_COLD_FROM: Duration = Duration::from_millis(20);
 
-/// Whether the host driver's own cache may be cold: until
-/// [`DRIVER_SAMPLES_JUDGED`] compute pipelines were created from their
-/// blobs, and after if they took [`DRIVER_COLD_FROM`] or more on average.
-pub(crate) fn driver_cache_maybe_cold() -> bool {
-    DRIVER_CACHE.load(Relaxed) != DRIVER_WARM
+/// Whether the host driver's own cache is measured cold: [`DRIVER_SAMPLES_JUDGED`]
+/// compute pipelines were created from their blobs and took [`DRIVER_COLD_FROM`]
+/// or more on average. An as-yet unmeasured cache ([`DRIVER_UNKNOWN`]) is not
+/// cold, so `LARP_PRELOAD_COLD` does not force extra startup PSO creations
+/// before the cache is actually judged.
+pub(crate) fn driver_cache_cold() -> bool {
+    driver_cache_state_is_cold(DRIVER_CACHE.load(Relaxed))
+}
+
+/// Whether a recorded driver cache state counts as cold: only [`DRIVER_COLD`],
+/// never the not-yet-judged [`DRIVER_UNKNOWN`].
+fn driver_cache_state_is_cold(state: u8) -> bool {
+    state == DRIVER_COLD
 }
 
 /// Whether a mean creation from a blob says the driver's cache is cold.

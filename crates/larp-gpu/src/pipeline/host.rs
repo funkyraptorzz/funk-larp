@@ -1236,6 +1236,10 @@ impl HostPipeline {
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(dxils.get(i).and_then(Option::as_ref));
         if is_compute {
+            // One-time 0x80 refusal: the atomic flag is read first, so once a
+            // worker sees `E_INVALIDARG` below and sets it, every other worker
+            // skips the flagged creation (and `pipelines_want_flag`) before
+            // attempting it, rather than failing once per worker.
             static OMM_FLAG_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             let wants_omm = !OMM_FLAG_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
                 && crate::omm::pipelines_want_flag()
