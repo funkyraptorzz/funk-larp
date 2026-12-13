@@ -1,49 +1,78 @@
-//! Opt-in priority of the driver's own shader-compiler threads
-//! (`LARP_THROTTLE_NV_COMPILER=1`), ported from skuza-oss/vodka in its
+//! Priority of the driver's own shader-compiler threads on NVIDIA
+//! (`LARP_THROTTLE_NV_COMPILER`), ported from skuza-oss/vodka in its
 //! final form (`abd2817` + `2d1dc51`, made opt-in by `9ac7af7`).
 //!
 //! D3D12 names its background compiler pool `D3D Background Thread`;
 //! NVIDIA's driver also runs compile threads that start inside
 //! `nvgpucomp64.dll`, and groups of three or more that start at one
-//! address in `nvwgf2umx.dll`. With the switch on, those threads are kept
-//! at `THREAD_PRIORITY_NORMAL` while the layer builds pipelines in bulk
+//! address in `nvwgf2umx.dll`. Those threads are kept at
+//! `THREAD_PRIORITY_NORMAL` while the layer builds pipelines in bulk
 //! (the menu hold, the title's render-phase wait) and set to
 //! `THREAD_PRIORITY_BELOW_NORMAL` in the world, so a late compile burst
 //! does not take the cores the title's frame threads run on.
 //!
-//! Off by default, as in vodka's final state: vodka measured a 3.9 s stall
-//! with it on by default, a priority inversion where a list thread waits
-//! inside `CreateGraphicsPipelineState` on a compile the lowered threads
-//! do. This tree also already removed the measured cause of the pool's
-//! 261-458% CPU at gameplay start (`LARP_BG_PREWARM` off by default). The
-//! switch is an A/B knob: promote it if a hardware run shows the in-world
-//! burst gone with no stall (`LARP_STALL_S` reports), remove it otherwise.
+//! On by default on a native NVIDIA host; `LARP_THROTTLE_NV_COMPILER=0`
+//! turns it off, `=1` turns it on elsewhere. Vodka's opt-in form measured a
+//! 3.9 s priority-inversion stall with it on: a title thread waiting inside
+//! `CreateGraphicsPipelineState` on a compile the lowered threads do. Here
+//! that cannot happen: a title thread that waits for a pipeline
+//! ([`waited`]) raises the lowered compiler threads back to normal priority
+//! at once, and they stay there while the wait lasts, before in-world
+//! throttling resumes.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-/// `LARP_THROTTLE_NV_COMPILER`: `1`/`on`/`true`/`yes` turns it on; anything
-/// else (or unset) leaves the driver's threads alone. Opt-in again (`10ecf2d2`
-/// had made it the default): lowering the driver's compiler threads in the
-/// world lets a title thread inside `CreateGraphicsPipelineState` wait on a
-/// compile those below-normal threads do — the priority inversion vodka
-/// measured as a 3.9 s stall, seen as mid-gameplay compile stutters.
-fn parse_on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// NVIDIA's PCI vendor id, as a DXGI adapter's `VendorId`.
+const NVIDIA: u32 = 0x10de;
+
+/// `LARP_THROTTLE_NV_COMPILER`: `1`/`on`/`true`/`yes` turns it on,
+/// `0`/`off`/`false`/`no` turns it off; anything else (or unset) leaves the
+/// default ([`enabled`] on a native NVIDIA host).
+fn parse(value: Option<&str>) -> Option<bool> {
+    let value = value?.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// [`nvidia_host`]'s decision, pure for tests: a native NVIDIA host (not
+/// under Wine, where vkd3d-proton compiles on its own threads, not the
+/// driver's).
+fn nvidia_host_for(vendor: u32, wine: bool) -> bool {
+    !wine && vendor == NVIDIA
+}
+
+/// Whether the host adapter is a native NVIDIA one ([`nvidia_host_for`]):
+/// the throttle's default, as only there do the driver's own compiler
+/// threads exist.
+fn nvidia_host() -> bool {
+    nvidia_host_for(crate::host::host_vendor(), crate::host::on_wine())
+}
+
+/// [`on`]'s decision, pure for tests: the parsed setting, or the default on
+/// a native NVIDIA host.
+fn enabled(setting: Option<bool>, nvidia: bool) -> bool {
+    setting.unwrap_or(nvidia)
 }
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_on(std::env::var("LARP_THROTTLE_NV_COMPILER").ok().as_deref());
+        let on = enabled(
+            parse(std::env::var("LARP_THROTTLE_NV_COMPILER").ok().as_deref()),
+            nvidia_host(),
+        );
         if on {
             tracing::info!(
-                "pipelines (LARP_THROTTLE_NV_COMPILER=1): the driver's shader compiler threads run below normal priority in the world"
+                "pipelines (LARP_THROTTLE_NV_COMPILER on): the driver's shader compiler threads run below normal priority in the world"
             );
         } else {
             tracing::info!(
-                "pipelines (LARP_THROTTLE_NV_COMPILER unset): the driver's shader compiler threads keep their default priority"
+                "pipelines (LARP_THROTTLE_NV_COMPILER off): the driver's shader compiler threads keep their default priority"
             );
         }
         on
@@ -130,8 +159,18 @@ fn wait_recent(waited_ms: u64, now_ms: u64) -> bool {
     waited_ms != u64::MAX && now_ms.saturating_sub(waited_ms) < RESWEEP_MS
 }
 
+/// Whether [`sync`] should sweep for `bulk` at `now_ms`, given when a title
+/// thread last waited for a pipeline (`waited_ms`, [`WAITED_MS`]), the
+/// state last set (`last_state`) and the last sweep's time (`last_ms`): a
+/// wait within [`RESWEEP_MS`] holds the threads at normal priority, so an
+/// in-world (`bulk` false) sweep is skipped while one lasts, and the
+/// throttling resumes once it has passed ([`sweep_due`]).
+fn should_sweep(bulk: bool, waited_ms: u64, last_state: u8, last_ms: u64, now_ms: u64) -> bool {
+    (bulk || !wait_recent(waited_ms, now_ms)) && sweep_due(last_state, last_ms, bulk, now_ms)
+}
+
 /// Sets the driver's compiler threads to normal priority (`bulk`) or below
-/// normal (in the world). Nothing without `LARP_THROTTLE_NV_COMPILER=1`.
+/// normal (in the world). Nothing without `LARP_THROTTLE_NV_COMPILER`.
 /// Not lowered within [`RESWEEP_MS`] of a title thread's wait for a
 /// pipeline ([`waited`]). Takes a thread snapshot: called from the
 /// pipeline workers and the layer's own waits, never a frame thread.
@@ -140,16 +179,27 @@ pub(super) fn sync(bulk: bool) {
         return;
     }
     let now = now_ms();
-    if !bulk && wait_recent(WAITED_MS.load(Ordering::Relaxed), now) {
-        return;
-    }
     let last_state = LAST_STATE.load(Ordering::Relaxed);
-    if !sweep_due(last_state, LAST_SWEEP_MS.load(Ordering::Relaxed), bulk, now) {
+    if !should_sweep(
+        bulk,
+        WAITED_MS.load(Ordering::Relaxed),
+        last_state,
+        LAST_SWEEP_MS.load(Ordering::Relaxed),
+        now,
+    ) {
         return;
     }
     LAST_SWEEP_MS.store(now, Ordering::Relaxed);
     LAST_STATE.store(u8::from(bulk), Ordering::Relaxed);
     sweep(bulk, last_state != u8::from(bulk));
+}
+
+/// Whether a title thread's wait ([`waited`]) must raise the threads the
+/// last sweep set back to normal priority at once: only when that sweep
+/// lowered them (state 0, in the world). Already normal (1) or never swept
+/// ([`u8::MAX`]) needs nothing.
+fn waited_raises(last_state: u8) -> bool {
+    last_state == 0
 }
 
 /// A title thread waits for a pipeline a worker makes (`boost_maker`):
@@ -162,7 +212,7 @@ pub(super) fn waited() {
         return;
     }
     WAITED_MS.store(now_ms(), Ordering::Relaxed);
-    if LAST_STATE.swap(1, Ordering::Relaxed) != 0 {
+    if !waited_raises(LAST_STATE.swap(1, Ordering::Relaxed)) {
         return;
     }
     let tids = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -324,13 +374,37 @@ mod tests {
     }
 
     #[test]
-    fn off_unless_asked() {
-        for v in [None, Some(""), Some("0"), Some("off"), Some("below"), Some("2")] {
-            assert!(!parse_on(v), "{v:?}");
+    fn parsing_has_off_on_and_unset() {
+        for v in [None, Some(""), Some("2"), Some("below")] {
+            assert_eq!(parse(v), None, "{v:?}");
+        }
+        for v in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(parse(Some(v)), Some(false), "{v}");
         }
         for v in ["1", "on", " ON ", "true", "yes"] {
-            assert!(parse_on(Some(v)), "{v}");
+            assert_eq!(parse(Some(v)), Some(true), "{v}");
         }
+    }
+
+    #[test]
+    fn default_is_on_nvidia_and_zero_disables_it() {
+        // Unset: on only for a native NVIDIA host.
+        assert!(enabled(None, true));
+        assert!(!enabled(None, false));
+        // `LARP_THROTTLE_NV_COMPILER=0` disables it even on NVIDIA.
+        assert!(!enabled(Some(false), true));
+        // `=1` turns it on elsewhere.
+        assert!(enabled(Some(true), false));
+    }
+
+    #[test]
+    fn only_a_native_nvidia_host_defaults_on() {
+        assert!(nvidia_host_for(NVIDIA, false));
+        // Under Wine vkd3d-proton compiles, not the driver's threads.
+        assert!(!nvidia_host_for(NVIDIA, true));
+        assert!(!nvidia_host_for(0x1002, false));
+        assert!(!nvidia_host_for(0x8086, false));
+        assert!(!nvidia_host_for(0, false));
     }
 
     #[test]
@@ -381,5 +455,27 @@ mod tests {
         assert!(wait_recent(100, 100));
         assert!(wait_recent(100, 100 + RESWEEP_MS - 1));
         assert!(!wait_recent(100, 100 + RESWEEP_MS));
+    }
+
+    #[test]
+    fn a_wait_lifts_the_compiler_threads_and_throttling_resumes_after() {
+        // Lowered in the world (state 0): a title thread's wait raises them at once.
+        assert!(waited_raises(0));
+        // Already normal (1) or never swept (u8::MAX): nothing to raise.
+        assert!(!waited_raises(1));
+        assert!(!waited_raises(u8::MAX));
+
+        let waited = 10_000;
+        let last_state = 0;
+        let last_ms = 0;
+        // While the wait is recent the in-world sweep is skipped, so the
+        // threads stay at normal priority for the draw or dispatch.
+        assert!(!should_sweep(false, waited, last_state, last_ms, waited));
+        assert!(!should_sweep(false, waited, last_state, last_ms, waited + RESWEEP_MS - 1));
+        // Once the wait has passed, the next in-world sweep lowers them again.
+        assert!(should_sweep(false, waited, last_state, last_ms, waited + RESWEEP_MS));
+        // Bulk (startup) sweeps even while a wait is recent: startup
+        // compilation is never throttled.
+        assert!(should_sweep(true, waited, last_state, last_ms, waited));
     }
 }
