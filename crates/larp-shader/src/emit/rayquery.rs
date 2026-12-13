@@ -38,6 +38,17 @@ use crate::native::RootType;
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
+/// Validate, trace and sample the same interval in both traversal paths.
+/// Ordered <= maps -0 to +0 and leaves NaNs for ray_valid to reject.
+#[cfg(test)]
+pub(super) fn clamp_tmin(s: &mut super::Shader, c: usize, bits: V) -> V {
+    let t = s.m.cast(c, Cast::Bitcast, bits, s.t.f32);
+    let zero = s.m.f32(0);
+    let non_positive = s.m.cmp(c, pred::OLE, t, zero);
+    let zero_bits = s.m.i32(0);
+    s.m.select(c, non_positive, zero_bits, bits)
+}
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -180,7 +191,7 @@ impl<'a> Lower<'a> {
             bits.push(self.i32_of(v)?);
         }
         let tmin_bits = match site.tmin {
-            Tmin::Const(f) => self.s.m.i32(f.to_bits()),
+            Tmin::Const(f) => self.s.m.i32(if f <= 0.0 { 0 } else { f.to_bits() }),
             Tmin::Reg { reg, .. } => {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
                 self.i32_of(v)?
@@ -568,6 +579,22 @@ fn emit_trace_ray_inline(
 /// Emits DXIL ray-validity checks (`origin`, `direction` ordered, and when `clamp_tmin`
 /// is set `tmin` ordered and `select(tmin > 0.0, tmin, 0.0) <= tmax`; otherwise
 /// `tmin <= tmax` directly) in block `c`, returning `(valid, non_negative_tmin)`.
+/// `v`'s bits as an i32 that orders as the float does (in `c`): -0 becomes +0, a
+/// negative value's magnitude bits are flipped so it sorts below every positive one.
+fn order_key(s: &mut crate::emit::shader::Shader, c: usize, v: V) -> V {
+    let i32t = s.t.i32;
+    let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+    let neg_zero = s.m.i32((-0.0_f32).to_bits());
+    let zero = s.m.i32(0);
+    let is_neg_zero = s.m.cmp(c, pred::EQ, bits, neg_zero);
+    let bits = s.m.select(c, is_neg_zero, zero, bits);
+    let k31 = s.m.i32(31);
+    let sign = s.m.bin(c, Bin::AShr, bits, k31);
+    let low = s.m.i32(0x7fff_ffff);
+    let flip = s.m.bin(c, Bin::And, sign, low);
+    s.m.bin(c, Bin::Xor, bits, flip)
+}
+
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -585,10 +612,18 @@ fn emit_ray_valid(
         // drivers implement DXIL `FMax(0.0, -0.0)` using `maxss` and return `-0.0`).
         let tmin_pos = s.m.cmp(c, pred::OGT, tmin, zero_f);
         let clamped_tmin = s.m.select(c, tmin_pos, tmin, zero_f);
-        let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
-        (s.m.bin(c, Bin::And, tmin_ord, in_order), clamped_tmin)
+        let lo = order_key(s, c, clamped_tmin);
+        let hi = order_key(s, c, tmax);
+        let in_order = s.m.cmp(c, pred::SLE, lo, hi);
+        let ordered = s.m.cmp(c, pred::ORD, clamped_tmin, tmax);
+        let in_range = s.m.bin(c, Bin::And, ordered, in_order);
+        (s.m.bin(c, Bin::And, tmin_ord, in_range), clamped_tmin)
     } else {
-        (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
+        let lo = order_key(s, c, tmin);
+        let hi = order_key(s, c, tmax);
+        let in_order = s.m.cmp(c, pred::SLE, lo, hi);
+        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        (s.m.bin(c, Bin::And, ordered, in_order), tmin)
     };
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);

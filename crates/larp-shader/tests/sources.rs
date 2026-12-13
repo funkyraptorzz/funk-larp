@@ -147,6 +147,7 @@ fn core_reaches_scoped_only_at_known_sites() {
             || AUX.contains(&name.as_str())
             || name.starts_with("emit/by_hash/")
             || name == "emit/sites/table.rs"
+            || test_only(&src, &name)
         {
             continue;
         }

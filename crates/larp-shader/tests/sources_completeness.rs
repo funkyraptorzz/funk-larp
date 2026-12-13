@@ -30,6 +30,7 @@ fn relative(path: &Path) -> String {
 fn exempt(relative: &str) -> bool {
     relative == "emit/sites/table.rs"
         || relative == "ir/tests.rs"
+        || relative == "emit/lower/translation_tests.rs"
         || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
 }
 
