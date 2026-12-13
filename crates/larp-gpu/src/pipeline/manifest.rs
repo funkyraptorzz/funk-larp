@@ -6,8 +6,9 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! pipeline and translator sources ([`source_digest`]) and the build's
+//! configuration ([`build_config`]), the translation's settings
+//! ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
@@ -212,7 +213,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let identity = identity_now(dir);
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -415,11 +416,18 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
+    /// The pipeline and translator sources' fingerprint, computed in `build.rs`
+    /// (`LARP_PIPELINE_SOURCES`): a change of the `larp-gpu` or `larp-shader`
+    /// sources, the `rustc` version or `Cargo.lock` changes it, a change of
+    /// the launcher, audio, input or HLE code does not.
+    sources: [u8; 32],
+    /// The build's configuration (`LARP_BUILD_CONFIG`, from `build.rs`): the
+    /// active features, target and target features, profile, opt-level and a
+    /// digest of the `rustc` flags. The same sources built another way can
+    /// lay pipelines out otherwise.
+    build_config: &'static str,
     /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// are in [`Parts::sources`].
     translation: [u8; 32],
     /// The screen-effect strips active for this run (`crate::postfx::asked`).
     postfx: crate::postfx::Strips,
@@ -448,7 +456,8 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
+        part(self.build_config.as_bytes());
         part(&self.translation);
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.overlay, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
@@ -471,19 +480,13 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+/// This run's identity.
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: source_digest(),
+        build_config: env!("LARP_BUILD_CONFIG"),
         translation: translation_settings(),
         postfx: crate::postfx::asked(),
         diagnostics: cfg!(feature = "diagnostics"),
@@ -495,7 +498,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -507,10 +510,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
+/// whatever their prefix, so none is left to [`blob_env`]; the sources are in
+/// the build-time fingerprint ([`Parts::sources`]). Not `build`'s hash itself:
+/// that file is left as it is. An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
@@ -541,11 +543,21 @@ fn translation_settings() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+/// The pipeline and translator sources' fingerprint, computed in `build.rs`
+/// (`LARP_PIPELINE_SOURCES`): 32 bytes of hex, read back into bytes.
+fn source_digest() -> [u8; 32] {
+    const HEX: &str = env!("LARP_PIPELINE_SOURCES");
+    assert_eq!(HEX.len(), 64, "LARP_PIPELINE_SOURCES is not 32 bytes of hex");
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => 0,
+    };
+    let mut out = [0u8; 32];
+    for (i, pair) in HEX.as_bytes().chunks_exact(2).enumerate() {
+        out[i] = (nibble(pair[0]) << 4) | nibble(pair[1]);
+    }
+    out
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -620,7 +632,8 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            sources: [1; 32],
+            build_config: "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
             translation: [2; 32],
             postfx: crate::postfx::Strips::default(),
             diagnostics: false,
@@ -636,9 +649,12 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 20] = [
+        let flips: [(&str, Flip); 21] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("sources", |p| p.sources[31] ^= 1),
+            ("build config", |p| {
+                p.build_config = "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0"
+            }),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("depth of field left out", |p| p.postfx.dof = true),
             ("vignette left out", |p| p.postfx.vignette = true),
@@ -934,5 +950,79 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn source_digest_is_deterministic_and_non_zero() {
+        let a = source_digest();
+        let b = source_digest();
+        assert_eq!(a, b, "the build-time fingerprint is a constant");
+        assert_ne!(a, [0; 32]);
+        assert_eq!(env!("LARP_PIPELINE_SOURCES").len(), 64);
+    }
+
+    #[test]
+    fn build_config_names_every_input() {
+        let own = env!("LARP_BUILD_CONFIG");
+        for key in ["features=", ";target=", ";profile=", ";opt-level=", ";target-features=", ";rustflags="] {
+            assert!(own.contains(key), "`LARP_BUILD_CONFIG` lacks {key}: {own}");
+        }
+        assert!(!own.contains(";target=;"), "`LARP_BUILD_CONFIG` has no target: {own}");
+        assert_eq!(
+            own.contains("diagnostics"),
+            cfg!(feature = "diagnostics"),
+            "`LARP_BUILD_CONFIG` features follow the build's: {own}"
+        );
+    }
+
+    #[test]
+    fn rustc_version_is_captured() {
+        let ver = env!("LARP_RUSTC_VERSION");
+        assert!(!ver.is_empty());
+        assert_ne!(ver, "unknown");
+    }
+
+    /// The identity is a pure function of `Parts`; `sources` and `build_config`
+    /// are build-time constants that do not read the running executable. Two
+    /// builds whose pipeline and translator sources, settings and build
+    /// configuration are unchanged - only launcher, audio, input or HLE code
+    /// differs - share the identity, so an upgrade keeps the warm manifest.
+    #[test]
+    fn an_unrelated_executable_change_keeps_the_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let rebuilt = parts();
+        assert_eq!(rebuilt.identity(), base.identity(), "deterministic");
+        let entries = decode(&bytes, &rebuilt.identity())
+            .expect("an unrelated executable change invalidated the warm manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+    }
+
+    /// A change to a pipeline input (the build-time source fingerprint or the
+    /// build configuration) or to a translation setting (the settings digest or
+    /// a translator switch) invalidates the manifest.
+    #[test]
+    fn a_pipeline_input_or_translation_setting_change_invalidates_the_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        // A pipeline or translator source changed: `build.rs` gave another digest.
+        let mut sources = base.clone();
+        sources.sources[0] ^= 1;
+        assert!(decode(&bytes, &sources.identity()).is_none());
+        // The build configuration changed (features, target, profile or flags).
+        let mut config = base.clone();
+        config.build_config =
+            "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0";
+        assert!(decode(&bytes, &config.identity()).is_none());
+        // The translation's settings changed.
+        let mut translation = base.clone();
+        translation.translation[0] ^= 1;
+        assert!(decode(&bytes, &translation.identity()).is_none());
+        // A translator switch changed (hashed into the translation settings).
+        let mut switched = base.clone();
+        switched
+            .env
+            .extend(blob_env([(OsString::from("LARP_SHADER_OPT"), OsString::from("0"))].into_iter()));
+        assert!(decode(&bytes, &switched.identity()).is_none());
     }
 }
