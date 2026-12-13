@@ -1,7 +1,7 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
+//! every one the title creates is queued at once. Startup workers continue
+//! until the queue drains ([`startup_active`]), with the count
 //! across the top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
@@ -1708,7 +1708,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     record_window_wait(p.kind_index(), waited.as_micros() as u64);
-    if long_in_play(waited, holding_input()) {
+    if long_in_play(waited, startup_active()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -2298,7 +2298,7 @@ fn note_hold_ended() {
 
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
-    PHASES_HOOKED.store(true, Ordering::Relaxed);
+    PHASES_HOOKED.store(true, Ordering::Release);
 }
 
 /// Whether a creation now falls in the world's load: the render-phase
@@ -2449,17 +2449,23 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
+/// Whether startup compilation is still in its initial burst phase
+/// ([`HOLD`]).
+pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
+}
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
+/// Whether the title gets no input yet: only when startup compilation is
+/// active and no render-phase loading barrier ([`PHASES_HOOKED`]) was
+/// installed. With the barrier in place, keyboard, mouse and controller work
+/// on the first menu while shaders compile, and loading still waits in
+/// [`wait_until_all_made`].
+pub fn holding_input() -> bool {
+    gate_menu_input(startup_active(), PHASES_HOOKED.load(Ordering::Acquire))
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -2630,7 +2636,7 @@ fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
+                        "pipelines: startup queue drained, switching to steady workers"
                     );
                     if quad_prewarm() {
                         tracing::info!(
@@ -3173,19 +3179,25 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
-/// The host driver compiles on these threads: under Wine, vkd3d-proton's
-/// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs (taken from the Darner fork, `0a7cc751e`).
-/// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
-/// under Wine, the default elsewhere. Reserved, not committed: it costs
-/// address space, not memory.
+/// The host driver compiles on these threads: reserve 8 MiB by default on
+/// native Windows (#905) and 64 MiB under Wine (where vkd3d-proton's DXIL
+/// to SPIR-V translation recurses deep enough to pass 2 MiB, taken from
+/// the Darner fork, `0a7cc751e`). `LARP_WORKER_STACK_MB=<n>` sets it
+/// (`0`: Rust's default). Reserved, not committed: it costs address space,
+/// not memory.
 fn worker_stack() -> Option<usize> {
-    let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    match mb {
-        Some(0) => None,
-        Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
-    }
+    let mb = worker_stack_mb(
+        crate::host::on_wine(),
+        std::env::var("LARP_WORKER_STACK_MB").ok().as_deref(),
+    );
+    (mb != 0).then_some(mb << 20)
+}
+
+fn worker_stack_mb(wine: bool, asked: Option<&str>) -> usize {
+    asked
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(if wine { 64 } else { 8 })
+        .min(1024)
 }
 
 /// Whether pipeline worker `index` should offload onto overflow cores
@@ -3245,7 +3257,7 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
             // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
             crate::cpus::bulk_thread("pipeline makers");
             loop {
-                if leaves(i, steady, holding_input()) {
+                if leaves(i, steady, startup_active()) {
                     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                     WORKERS.fetch_sub(1, Ordering::Relaxed);
                     return;
@@ -3264,7 +3276,7 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
                 if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
                     BOOSTS.fetch_add(1, Ordering::Relaxed);
                     super::drivercomp::waited();
-                } else if !holding_input() && !AT_PHASES.load(Ordering::Relaxed) {
+                } else if !startup_active() && !AT_PHASES.load(Ordering::Relaxed) {
                     // In the world: the driver's compiler threads below
                     // normal (`LARP_THROTTLE_NV_COMPILER`, re-looked at every 5 s).
                     super::drivercomp::sync(false);
@@ -3273,7 +3285,7 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
                 // but not while it is held at its menu, where it has
                 // little to do ([`raise_in_hold`]); not over a raise
                 // a waiter made meanwhile ([`set_own_priority`]).
-                let want = raised_now(holding_input(), raise_in_hold());
+                let want = raised_now(startup_active(), raise_in_hold());
                 raised = set_own_priority(lock, mark, raised, want, |normal| {
                     set_own_thread_priority(normal);
                 });
@@ -4373,6 +4385,33 @@ mod tests {
         assert!(!leaves(12, 12, true));
         assert!(leaves(12, 12, false));
         assert!(leaves(15, 12, false));
+    }
+
+    #[test]
+    fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+        assert!(gate_menu_input(true, false));
+        assert!(!gate_menu_input(true, true));
+        for installed in [false, true] {
+            assert!(!gate_menu_input(false, installed));
+        }
+    }
+
+    #[test]
+    fn worker_stack_defaults_for_native_and_wine() {
+        for asked in [None, Some(""), Some("invalid"), Some("-1")] {
+            assert_eq!(worker_stack_mb(false, asked), 8);
+            assert_eq!(worker_stack_mb(true, asked), 64);
+        }
+    }
+
+    #[test]
+    fn worker_stack_override_preserves_zero_and_caps_large_requests() {
+        for wine in [false, true] {
+            assert_eq!(worker_stack_mb(wine, Some("0")), 0);
+            assert_eq!(worker_stack_mb(wine, Some("1")), 1);
+            assert_eq!(worker_stack_mb(wine, Some(" 32 ")), 32);
+            assert_eq!(worker_stack_mb(wine, Some("4096")), 1024);
+        }
     }
 
     #[test]

@@ -5,11 +5,10 @@
 //! Ported from SAN-AMD v1.1.0 (`crates/larp-gpu/src/antilag.rs`), itself from
 //! `eikkapine/jaxe` snapshot `amd` `09023980` via RedHex `9ef8e0d3`.
 //!
-//! Wiring outside this crate (not in this port): the settings option that
-//! calls [`set`] (`larp-game` `Target::AntiLag2` with its `larp-hle` arms)
-//! and the call to [`tick_start`] at the start of the title's game tick,
-//! before `reflex::tick_begin` (`apps/larp` `hooks::ingame_ticking`).
-//! Until both are in, nothing here runs.
+//! Wired through `larp_game::settings::Target::AntiLag2` (`larp_hle::settings`
+//! and the F10 menu) calling [`set`], and [`tick_start`] at the start of the
+//! title's game tick, before `reflex::tick_begin` (`apps/larp`
+//! `hooks::ingame_ticking`).
 //!
 //! The SDK asks for its `Update` immediately before the application reads
 //! the frame's input, which for this title is the start of a game tick on
