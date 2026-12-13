@@ -345,6 +345,7 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 /// and pool together before changing the mapped image or starting title threads.
 pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    larp_game::settings::validate_output_size(output.0, output.1).map_err(anyhow::Error::msg)?;
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -458,6 +459,18 @@ mod ui_pool_tests {
         let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
         let next = base + SETTINGS_CAVE as usize + load + 7;
         assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
+    }
+
+    #[test]
+    fn a_free_form_size_reaches_the_cave_and_the_pool() {
+        let base = 0x1_4000_0000usize;
+        for (w, h) in [(1920u32, 1080u32), (3000, 1250), (3440, 1440), (5120, 1440), (7680, 4320)] {
+            let cave = settings_cave_bytes(base, (w, h), (3840, 2160), None).unwrap();
+            let pair = (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+            assert!(cave.windows(8).any(|bytes| bytes == pair), "{w}x{h}");
+            assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (w, h)) % (2 << 20), 0);
+        }
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3000, 1250)), 94 << 20);
     }
 
     #[test]

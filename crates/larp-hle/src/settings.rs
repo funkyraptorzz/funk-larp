@@ -30,7 +30,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Choice, Kind, SETTINGS, Setting, Target, When, parse_output_size, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, UPSCALE, from_pad,
@@ -247,6 +249,34 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// `value` as a pick of `s`, as [`parse`] takes it. An output size may also
+/// be any valid `WxH`: one that is no preset is added after the presets of
+/// the returned setting, so the menu and the file handle it as any choice.
+/// The addition is leaked; this runs only while the file is loaded.
+fn parse_or_add(s: &'static Setting, value: &str) -> Result<(&'static Setting, Pick), Option<String>> {
+    if let Some(pick) = parse(s, value) {
+        return Ok((s, pick));
+    }
+    if !matches!(s.target, Target::OutputSize { .. }) {
+        return Err(None);
+    }
+    let (width, height) = parse_output_size(value).map_err(Some)?;
+    let v = size(width, height);
+    if let Some(i) = s.choices.iter().position(|c| c.value == v) {
+        return Ok((s, Some(i)));
+    }
+    let mut choices = s.choices.to_vec();
+    choices.push(Choice {
+        text: Box::leak(format!("{width}x{height}").into_boxed_str()),
+        value: v,
+    });
+    let added = Box::leak(Box::new(Setting {
+        choices: Box::leak(choices.into_boxed_slice()),
+        ..*s
+    }));
+    Ok((added, Some(added.choices.len() - 1)))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -325,10 +355,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+        // A preset by its text (`2560x1440`) or shorthand (`1440p`), else any
+        // valid `WxH`.
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(key))
+                .map(|c| c.value)
+                .or_else(|| match parse_output_size(key) {
+                    Ok((width, height)) => Some(size(width, height)),
+                    Err(why) => {
+                        tracing::warn!("settings: resolution from the environment: {why}");
+                        None
+                    }
+                })
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
@@ -731,9 +772,15 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
+        match parse_or_add(o.def, e.value) {
+            Ok((def, pick)) => (o.def, o.wanted) = (def, pick),
+            Err(Some(why)) => tracing::warn!(
+                "settings: {} line {}: {}: {why}, ignored",
+                path.display(),
+                e.line,
+                e.key
+            ),
+            Err(None) => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
                 e.line,
@@ -1555,6 +1602,38 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn output_size_takes_any_valid_wxh_and_keeps_the_presets() {
+        let res: &'static Setting = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        for (raw, dims) in [
+            ("1920x1080", (1920, 1080)),
+            ("3000x1250", (3000, 1250)),
+            ("3440x1440", (3440, 1440)),
+            ("5120x1440", (5120, 1440)),
+            (" 3000 X 1250 ", (3000, 1250)),
+        ] {
+            let (def, pick) = super::parse_or_add(res, raw).expect(raw);
+            let choice = def.choices[pick.expect("not default")];
+            assert_eq!(size_of(choice.value), dims, "{raw}");
+            assert_eq!(choice.text, format!("{}x{}", dims.0, dims.1));
+            // Only a size that is no preset adds a choice, after the presets.
+            let added = usize::from(dims == (3000, 1250));
+            assert_eq!(def.choices.len(), res.choices.len() + added, "{raw}");
+            assert_eq!(&def.choices[..res.choices.len()], res.choices);
+            // The added choice reads back by its text, as the menu saves it.
+            assert_eq!(super::parse(def, choice.text), Some(pick));
+        }
+        assert_eq!(super::parse_or_add(res, "default").unwrap().1, None);
+        for raw in ["0x0", "-1920x1080", "1920x-1080", "800x600", "1279x720", "7681x4320",
+            "7680x4321", "99999999999x1080", "1920", "1920x", "x1080", "+1920x1080", "1920x1080x60"]
+        {
+            assert!(super::parse_or_add(res, raw).is_err(), "{raw} is rejected");
+        }
     }
 
     #[test]
