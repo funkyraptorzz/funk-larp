@@ -457,6 +457,7 @@ mod sampler {
             Pool::Bind => [80, 214, 214],
             Pool::FrameGen => [244, 124, 206],
             Pool::Sharpen => [140, 232, 176],
+            Pool::RayReconstruction => [130, 140, 248],
             Pool::Upload => [168, 196, 92],
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],

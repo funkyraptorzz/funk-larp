@@ -46,6 +46,7 @@ $opt = @{
     cores               = 'fast'
     fg_backend          = 'streamline'
     dlss_preset         = 'default'
+    ray_reconstruction  = 'default'
     descriptor_stripes  = '1'
     pipeline_wait_ms    = '0'
     pipeline_drop_ms    = '0'
@@ -152,6 +153,7 @@ if (Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_loader_dx12.dll')
 $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace'
 
 if ($opt['dlss_preset'] -and $opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
+if ($opt['ray_reconstruction'] -eq 'on') { $env:LARP_RR = '1' } elseif ($opt['ray_reconstruction'] -eq 'off') { $env:LARP_RR = '0' } elseif ($opt['ray_reconstruction'] -ne 'default') { throw "${ini}: ray_reconstruction must be default, on or off" }
 if ($opt['descriptor_stripes'] -and $opt['descriptor_stripes'] -ne 'default') { $env:LARP_DESCRIPTOR_STRIPES = $opt['descriptor_stripes'] }
 if ($opt['frame_rate'] -and $opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 if ($opt['resolution'] -and $opt['resolution'] -ne 'default') { $env:LARP_RESOLUTION = $opt['resolution'] }
