@@ -208,6 +208,13 @@ static DEVICE_OK: AtomicBool = AtomicBool::new(false);
 /// Whether every ray-query pipeline is made with
 /// [`d3d12::PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69`] ([`set_pipelines_allow`]).
 static PIPELINES_ALLOW: AtomicBool = AtomicBool::new(false);
+/// Whether D3D12 refused that flag on a ray-query pipeline (old or missing
+/// Agility SDK). Once refused, no BLAS may be built with micromaps linked: an
+/// OMM that a pipeline without the flag meets is undefined. Unlike
+/// [`PIPELINES_ALLOW`], linkage does not wait for the first flagged pipeline:
+/// bottom-level BLASes are usually (re)built before any ray-query pipeline is
+/// made, and a BLAS built without OMMs would never get them.
+static PIPELINES_REFUSED: AtomicBool = AtomicBool::new(false);
 /// Total OMM arrays linked onto BLAS geometries since process start.
 static LINKED: AtomicU64 = AtomicU64::new(0);
 
@@ -310,8 +317,12 @@ pub(crate) fn active() -> bool {
 
 /// Said by the pipeline side once every ray-query pipeline it makes carries
 /// [`d3d12::PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69`] (and false again if the
-/// runtime refused the flag and pipelines are made without it).
+/// runtime refused the flag and pipelines are made without it). A refusal is
+/// remembered ([`PIPELINES_REFUSED`]) so BLAS linkage stops for good.
 pub(crate) fn set_pipelines_allow(on: bool) {
+    if !on {
+        PIPELINES_REFUSED.store(true, Ordering::Relaxed);
+    }
     let prev = PIPELINES_ALLOW.swap(on, Ordering::Relaxed);
     if on && !prev {
         static SAID: OnceLock<()> = OnceLock::new();
@@ -324,15 +335,17 @@ pub(crate) fn set_pipelines_allow(on: bool) {
 }
 
 /// Whether a BLAS may be built with micromaps linked: the device takes them
-/// and every pipeline that traces through `RayQuery` sees them. False until
-/// the pipeline side says so ([`set_pipelines_allow`]): an OMM that a pipeline
-/// without the flag meets is undefined.
+/// and D3D12 has not refused the pre-SM 6.9 micromap pipeline flag. True as
+/// soon as the device takes micromaps — a BLAS is often built before the first
+/// ray-query pipeline is made, and a BLAS built without OMMs would never get
+/// them — and only turned off when the runtime actually refuses the flag
+/// ([`set_pipelines_allow(false)`]).
 pub(crate) fn linkable() -> bool {
-    linkable_with(bake_enabled(), PIPELINES_ALLOW.load(Ordering::Relaxed))
+    linkable_with(bake_enabled(), PIPELINES_REFUSED.load(Ordering::Relaxed))
 }
 
-fn linkable_with(device: bool, pipelines: bool) -> bool {
-    device && pipelines
+fn linkable_with(device: bool, refused: bool) -> bool {
+    device && !refused
 }
 
 /// GPU opacity-micromap (OMM) alpha-slice bake shader generator (`cs_6_6`).
@@ -2964,10 +2977,17 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_linked_until_the_pipelines_allow_it() {
-        assert!(!linkable_with(true, false));
+    fn blases_link_before_pipelines_confirm_but_not_once_the_flag_is_refused() {
+        // A BLAS may be built with OMMs linked before any ray-query pipeline
+        // has been made (the flag is not yet confirmed), so the first BLAS
+        // build of a level still bakes and links OMMs.
+        assert!(linkable_with(true, false));
+        // A device that does not take micromaps links nothing.
+        assert!(!linkable_with(false, false));
+        // Once D3D12 refuses the pre-SM 6.9 flag, no BLAS may be linked: an
+        // OMM that a pipeline without the flag meets is undefined.
+        assert!(!linkable_with(true, true));
         assert!(!linkable_with(false, true));
-        assert!(linkable_with(true, true));
     }
 
     #[test]
