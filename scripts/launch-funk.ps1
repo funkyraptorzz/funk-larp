@@ -124,7 +124,7 @@ if ($opt['cache_dir'] -in @('portable', 'local')) {
     $env:LARP_CACHE_DIR = $localCache
 } elseif ($opt['cache_dir'] -and $opt['cache_dir'] -ne 'default') {
     $env:LARP_CACHE_DIR = $opt['cache_dir']
-} elseif (Test-Path -LiteralPath $localCache -PathType Container) {
+} elseif ((Test-Path -LiteralPath $localCache -PathType Container) -and (Get-ChildItem -LiteralPath $localCache -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
     $env:LARP_CACHE_DIR = $localCache
 } else {
     $env:LARP_CACHE_DIR = Join-Path $funkRoot 'cache'
@@ -133,7 +133,7 @@ if ($opt['data_dir'] -in @('portable', 'local')) {
     $env:LARP_DATA_DIR = $localData
 } elseif ($opt['data_dir'] -and $opt['data_dir'] -ne 'default') {
     $env:LARP_DATA_DIR = $opt['data_dir']
-} elseif (Test-Path -LiteralPath $localData -PathType Container) {
+} elseif ((Test-Path -LiteralPath $localData -PathType Container) -and (Get-ChildItem -LiteralPath $localData -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
     $env:LARP_DATA_DIR = $localData
 } else {
     $env:LARP_DATA_DIR = Join-Path $env:APPDATA 'funk-larp\data'

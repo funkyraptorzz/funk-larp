@@ -3113,17 +3113,17 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let windows_amd_rdna4 = is_windows_amd_rdna4();
+    let windows_amd_non_rdna4 = is_windows_amd_non_rdna4();
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
         None => {
-            // RDNA 4 keeps its crash-avoiding 4-worker cap; elsewhere the
-            // startup cap raises [`memory_cap`] where headroom allows.
-            let cap = if windows_amd_rdna4 {
-                WIN_AMD_BUSY_CAP
-            } else {
-                startup_memory_cap(logical, ram_gib, avail_memory_headroom())
-            };
+            // Match san-amd: RDNA 2/3 (non-RDNA 4 AMD) caps at 8 to avoid
+            // amdxc64 multi-thread crashes (larp #208), while RDNA 4 (RX 9000)
+            // and NVIDIA/Intel use the full headroom-based startup cap (12-14).
+            let mut cap = startup_memory_cap(logical, ram_gib, avail_memory_headroom());
+            if windows_amd_non_rdna4 {
+                cap = cap.min(WIN_AMD_NON_RDNA4_CAP);
+            }
             (default_workers_for(logical, cap), hold_workers_for(logical, cap))
         }
     };
@@ -3132,21 +3132,22 @@ fn worker_count() -> (usize, usize) {
         while_held,
         logical,
         ram_gib = ?ram_gib,
-        windows_amd_rdna4,
+        windows_amd_non_rdna4,
         "host pipeline workers: started"
     );
     (workers, while_held)
 }
 
-/// Maximum default warmup workers on native Windows AMD RDNA 4 (`0x1002:0x75xx` /
-/// RX 9000 series), avoiding `amdxc64.dll` parallel compiler crashes/hangs unless
-/// overridden via `LARP_PRELOAD_THREADS`.
-const WIN_AMD_BUSY_CAP: usize = 4;
+/// Maximum default warmup workers on native Windows non-RDNA 4 AMD (RX 6000/7000),
+/// matching san-amd (`larp #208`); RDNA 4 (RX 9000) uses full headroom-based concurrency
+/// (up to 12-14) protected by `LARP_COMPILER_GUARD` and `#1723`/`NO_LIVE_QUADS`.
+const WIN_AMD_NON_RDNA4_CAP: usize = 8;
 
-fn is_windows_amd_rdna4() -> bool {
-    static IS_WINDOWS_AMD_RDNA4: OnceLock<bool> = OnceLock::new();
-    *IS_WINDOWS_AMD_RDNA4.get_or_init(|| {
-        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd_rdna4())
+fn is_windows_amd_non_rdna4() -> bool {
+    static IS_WINDOWS_AMD_NON_RDNA4: OnceLock<bool> = OnceLock::new();
+    *IS_WINDOWS_AMD_NON_RDNA4.get_or_init(|| {
+        !crate::host::on_wine()
+            && crate::host::host().is_some_and(|h| h.is_amd() && !h.is_amd_rdna4())
     })
 }
 
