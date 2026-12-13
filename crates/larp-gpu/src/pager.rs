@@ -337,6 +337,7 @@ fn lower_budget() {
     if asked == 0 {
         OWN.store(0, Relaxed);
         LOWERED.store(0, Relaxed);
+        ELASTIC_BASE.store(0, Relaxed);
         BUDGET_FROM.store(BUDGET_TITLES, Relaxed);
         EFFECTIVE_BUDGET.store(own, Ordering::Release);
         return;
@@ -350,6 +351,7 @@ fn lower_budget() {
         );
         OWN.store(0, Relaxed);
         LOWERED.store(0, Relaxed);
+        ELASTIC_BASE.store(0, Relaxed);
         BUDGET_FROM.store(BUDGET_TITLES, Relaxed);
         EFFECTIVE_BUDGET.store(own, Ordering::Release);
         return;
@@ -371,6 +373,13 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
+    if from == BUDGET_AUTO {
+        let arena = (ARENA[1].load(Relaxed) as u64) & !0xFFFF;
+        ELASTIC_MOST.store(own.min(arena).max(asked), Relaxed);
+        ELASTIC_BASE.store(asked, Relaxed);
+    } else {
+        ELASTIC_BASE.store(0, Relaxed);
+    }
     EFFECTIVE_BUDGET.store(asked, Ordering::Release);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
@@ -1538,6 +1547,9 @@ fn add(i: usize, n: u64) {
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
     REFUSED_TOTAL.fetch_add(1, Relaxed);
+    if i == REFUSED_BUDGET {
+        REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
+    }
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
 
@@ -1554,6 +1566,97 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
     }
     let (used, budget) = title_use();
     Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+}
+
+/// Hand-outs refused for the title's budget since the start (of
+/// [`REFUSED_TOTAL`]).
+static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// The elastic budget (from amer's tree, `59235df`).
+//
+// The budget lowered for a small card ([`lower_budget`]) is what the title's
+// streaming holds as it runs; a new scene asks for more at once, while the
+// old one's memory is still held. At the budget the title's pager refuses,
+// and the title retries until its own fit has let the old scene go: seconds
+// of models and textures not there (roads, faces), with the card's memory
+// under its target all the while. So while the title is refused for the
+// budget and the card has room under its target, the budget rises by
+// [`ELASTIC_STEP`] a frame, up to the title's own budget and the arena; once
+// the refusals have stopped for [`ELASTIC_CALM`] frames, or the card is past
+// its target, it goes back down by a step toward the lowered one, never under
+// what the pool holds then. Only for the budget set automatically for this
+// card (under 10 GiB): one the launch asked for stands.
+//
+// The elastic value is what [`LOWERED`] is raised to, so a streaming-pause
+// loan is repaid to it and not below; while a loan is open nothing moves here.
+
+/// The budget set for this card, and the most the elastic one rises to (the
+/// title's own, within the arena); base 0: none set, nothing moves.
+static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
+/// Refusals for the budget at the last step, and frames since one.
+static ELASTIC_SEEN: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_SHRINK_COOL: AtomicU64 = AtomicU64::new(0);
+const ELASTIC_STEP: u64 = 32 << 20;
+const ELASTIC_CALM: u64 = 1800;
+/// Shrink steps are taken at most once per this many frames, so the budget
+/// does not sawtooth while the card hovers at its target.
+const ELASTIC_SHRINK_EVERY: u64 = 15;
+
+/// The elastic budget's next value: `budget` now, `base` and `most` its
+/// bounds, the pool's use `used`, refusals for the budget this frame,
+/// `calm` frames without any, and the card's use against its target.
+#[allow(clippy::too_many_arguments)]
+fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm: u64, card: u64, target: u64) -> u64 {
+    if refused > 0 && card + ELASTIC_STEP <= target && budget < most {
+        return (budget + ELASTIC_STEP).min(most);
+    }
+    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+        // Never under the pool's use, rounded up to a step.
+        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
+    }
+    budget
+}
+
+/// One frame's step of the elastic budget (comment above), with the card's
+/// use and target: the new budget if it moved.
+pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
+    let base = ELASTIC_BASE.load(Relaxed);
+    if base == 0 || ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let total = REFUSED_FOR_BUDGET.load(Relaxed);
+    let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
+    let calm = if refused > 0 {
+        ELASTIC_CALM_FRAMES.store(0, Relaxed);
+        0
+    } else {
+        ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
+    };
+    let t = Locked::take();
+    if CEILING.load(Relaxed) != 0 || t.streaming_pause() {
+        return None;
+    }
+    let budget = t.budget();
+    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), t.used(), refused, calm, card, target);
+    if next == budget {
+        return None;
+    }
+    if next > budget {
+        ELASTIC_SHRINK_COOL.store(0, Relaxed);
+        LOWERED.store(next, Relaxed);
+    } else {
+        if !ELASTIC_SHRINK_COOL.fetch_add(1, Relaxed).is_multiple_of(ELASTIC_SHRINK_EVERY) {
+            return None;
+        }
+        LOWERED.fetch_min(next, Relaxed);
+    }
+    t.set_budget(next);
+    EFFECTIVE_BUDGET.store(next, Ordering::Release);
+    Some(next)
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1788,6 +1891,53 @@ mod tests {
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
+    }
+
+    #[test]
+    fn the_elastic_budget_rises_for_a_scene_while_the_card_has_room_and_never_drops_under_the_use() {
+        const MB: u64 = 1 << 20;
+        let (base, most) = (2400 * MB, 3968 * MB);
+        let target = 4899 * MB;
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, 2700 * MB, target), base + ELASTIC_STEP);
+        assert_eq!(elastic_next(most, base, most, most, 500, 0, 2700 * MB, target), most);
+        // The card at its target: refused as before, no rise.
+        assert_eq!(elastic_next(base, base, most, base, 500, 0, target, target), base);
+        let raised = 3008 * MB;
+        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, ELASTIC_CALM, 4000 * MB, target), raised - ELASTIC_STEP);
+        // Never under the pool's use (rounded up to a step).
+        assert_eq!(elastic_next(raised, base, most, 2990 * MB, 0, ELASTIC_CALM, 4000 * MB, target), raised);
+        // The card past its target lowers it without the calm.
+        assert_eq!(elastic_next(raised, base, most, 2500 * MB, 0, 1, 5000 * MB, target), raised - ELASTIC_STEP);
+        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, target), raised);
+        assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, target), base);
+    }
+
+    #[test]
+    fn a_raised_elastic_budget_survives_repayment_and_waits_out_a_loan() {
+        const MIB: u64 = 1 << 20;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(2, 2000 * MIB);
+        TEST_USED.store(2000 * MIB, Relaxed);
+        OWN.store(3968 * MIB, Relaxed);
+        LOWERED.store(2000 * MIB, Relaxed);
+        CEILING.store(0, Relaxed);
+        ELASTIC_BASE.store(2000 * MIB, Relaxed);
+        ELASTIC_MOST.store(3968 * MIB, Relaxed);
+        ELASTIC_SEEN.store(REFUSED_FOR_BUDGET.load(Relaxed), Relaxed);
+
+        refuse(REFUSED_BUDGET, 4096);
+        assert_eq!(elastic_tick(1000 * MIB, 4000 * MIB), Some(2000 * MIB + ELASTIC_STEP));
+        Locked::take().repay();
+        assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MIB + ELASTIC_STEP, "repayment keeps the elastic budget");
+
+        CEILING.store(3968 * MIB, Relaxed);
+        refuse(REFUSED_BUDGET, 4096);
+        assert_eq!(elastic_tick(1000 * MIB, 4000 * MIB), None, "a loan is open");
+
+        ELASTIC_BASE.store(0, Relaxed);
+        OWN.store(0, Relaxed);
+        LOWERED.store(0, Relaxed);
+        CEILING.store(0, Relaxed);
     }
 
     #[test]

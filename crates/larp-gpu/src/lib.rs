@@ -104,6 +104,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod keptagain;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
