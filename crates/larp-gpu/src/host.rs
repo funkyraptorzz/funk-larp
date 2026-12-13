@@ -1849,6 +1849,42 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     }
 }
 
+/// Upload buffers a submission's copies read, retired once each until it
+/// has finished (larp #5399): a burst's thousands of uploads name a few
+/// arena buffers, which went into [`RETIRED`] once per upload and were
+/// dropped on the submitting thread. Each buffer counts its width once
+/// toward the reaper's budget.
+fn retire_uploads(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = once_each(
+        buffers,
+        |buffer| buffer.as_raw() as usize,
+        // SAFETY: a live buffer.
+        |buffer| usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX),
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+/// `items` without repeats by `key`, in first-seen order, and the sum of
+/// `bytes` over those kept.
+fn once_each<T>(
+    items: impl IntoIterator<Item = T>,
+    mut key: impl FnMut(&T) -> usize,
+    mut bytes: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for item in items {
+        if seen.insert(key(&item)) {
+            total = total.saturating_add(bytes(&item));
+            kept.push(item);
+        }
+    }
+    (kept, total)
+}
+
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
@@ -9452,12 +9488,9 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
         }
-        // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        // Until this submission has finished (it is counted started). Many
+        // uploads share one arena buffer: each buffer is retired once.
+        retire_uploads(drained.uploads.into_iter().filter_map(|upload| upload.buffer()));
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -9629,9 +9662,7 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_uploads(buffers);
         drop(seen);
         drop(ops);
         drop(shows);
@@ -21450,5 +21481,22 @@ mod card_wait_tests {
 
         let out_removed = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || true);
         assert_eq!(out_removed, CardWaitOutcome::DeviceRemoved);
+    }
+}
+
+#[cfg(test)]
+mod retire_uploads_tests {
+    use super::once_each;
+
+    #[test]
+    fn each_upload_buffer_is_kept_and_counted_once() {
+        // (key, bytes): two arenas named again and again, one buffer of its own.
+        let input = [(0x1000, 32 << 20), (0x1000, 32 << 20), (0x2000, 12 << 20), (0x1000, 32 << 20), (0x3000, 32 << 20), (0x2000, 12 << 20)];
+        let (kept, bytes) = once_each(input, |b| b.0, |b| b.1);
+        assert_eq!(kept, vec![(0x1000, 32 << 20), (0x2000, 12 << 20), (0x3000, 32 << 20)]);
+        assert_eq!(bytes, (32 + 12 + 32) << 20);
+        let (none, zero) = once_each(Vec::<(usize, usize)>::new(), |b| b.0, |b| b.1);
+        assert!(none.is_empty());
+        assert_eq!(zero, 0);
     }
 }

@@ -1,5 +1,5 @@
-//! `LARP_RECSET_GUARD=report|1` (off by default; read at start): a guard on
-//! the title's own 16-bit record-set overflow. Ported from the earlier
+//! `LARP_RECSET_GUARD=report|0` (on by default, as `1`; read at start): a guard
+//! on the title's own 16-bit record-set overflow. Ported from the earlier
 //! layer's `recguard.rs` (it passed a 2,000 s proof flight there at 0.05 ms
 //! a frame [measured, that layer]).
 //!
@@ -107,11 +107,12 @@ pub(crate) enum Mode {
     Act,
 }
 
+/// Unset (or anything else) is `Act`; `None` only when turned off.
 pub(crate) fn parse(v: Option<&str>) -> Option<Mode> {
-    match v.map(str::trim).unwrap_or("") {
-        "report" => Some(Mode::Report),
-        "1" | "on" => Some(Mode::Act),
-        _ => None,
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => None,
+        Some("report") => Some(Mode::Report),
+        _ => Some(Mode::Act),
     }
 }
 
@@ -494,7 +495,7 @@ pub(crate) fn differences(base: usize, size: usize, checks: &[(usize, &[u8], &st
     bad
 }
 
-/// Places the hook if `LARP_RECSET_GUARD` is set; nothing otherwise. Only
+/// Places the hook unless `LARP_RECSET_GUARD` turns it off. Only
 /// for the build the base's hook tables know (`known_build`), and only if
 /// every byte relied on is as expected. Install it after every other hook
 /// of the title's code (its byte checks then see what they leave) and
@@ -537,7 +538,7 @@ pub unsafe fn install(base: usize, size: usize, known_build: bool) {
     }
     PLACED.store(true, Relaxed);
     tracing::info!(
-        "recset guard (LARP_RECSET_GUARD={}): image bytes as expected ({} places); entry hook at the type-0x1a pusher 0x144e4e010; {}; a `recset guard:` line every 5 s",
+        "recset guard (LARP_RECSET_GUARD={}): image bytes as expected ({} places); entry hook at the type-0x1a pusher 0x144e4e010; {}; `recset guard:` lines follow",
         if mode == Mode::Act { "1" } else { "report" },
         CHECKS.len(),
         if mode == Mode::Act {
@@ -583,10 +584,15 @@ fn text(pushes_per_s: f64, ms_per_frame: f64) -> String {
     )
 }
 
+/// `report`: a line every 5 s. `1`, on in every run: looked at every 30 s,
+/// with a line only when the guard has something new to tell.
 fn line_loop() {
+    let act = ACT.load(Relaxed);
+    let every = Duration::from_secs(if act { 30 } else { 5 });
+    let mut told = 0;
     let (mut p0, mut k0, mut f0, mut t) = (PUSHES.load(Relaxed), TICKS.load(Relaxed), frames_begun(), Instant::now());
     loop {
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(every);
         let (p1, k1, f1) = (PUSHES.load(Relaxed), TICKS.load(Relaxed), frames_begun());
         let s = t.elapsed().as_secs_f64().max(1e-3);
         t = Instant::now();
@@ -594,7 +600,11 @@ fn line_loop() {
         let ms = k1.wrapping_sub(k0) as f64 / TSC_PER_US.load(Relaxed).max(1) as f64 / 1e3 / frames;
         let pushes = p1.wrapping_sub(p0) as f64 / s;
         (p0, k0, f0) = (p1, k1, f1);
-        tracing::info!("recset guard: {s:.1} s: {}", text(pushes, ms));
+        let news = REFUSED.load(Relaxed) + BROKEN.load(Relaxed) + AFTER_BAD.load(Relaxed);
+        if !act || news != told {
+            told = news;
+            tracing::info!("recset guard: {s:.1} s: {}", text(pushes, ms));
+        }
     }
 }
 
@@ -618,8 +628,10 @@ mod tests {
 
     #[test]
     fn modes() {
-        assert_eq!(parse(None), None);
+        assert_eq!(parse(None), Some(Mode::Act));
+        assert_eq!(parse(Some("")), Some(Mode::Act));
         assert_eq!(parse(Some("0")), None);
+        assert_eq!(parse(Some(" OFF ")), None);
         assert_eq!(parse(Some("report")), Some(Mode::Report));
         assert_eq!(parse(Some(" 1 ")), Some(Mode::Act));
     }
