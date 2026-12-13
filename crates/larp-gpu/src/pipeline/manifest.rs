@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 44] = [
+const RUNTIME_ONLY: [&str; 64] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -116,6 +116,32 @@ const RUNTIME_ONLY: [&str; 44] = [
     "LARP_RAY_RECONSTRUCTION",
     "LARP_DLSS_KEEP_SR",
     "LARP_TITLE_DENOISERS",
+    // Startup scheduling, residency and presentation knobs: they choose how
+    // much is compiled or kept and how frames are paced, never what a
+    // pipeline's description is.
+    "LARP_WARM",
+    "LARP_PIPELINE_DROP_MS",
+    "LARP_HOT_PIPELINES",
+    "LARP_PIPELINE_BANNER",
+    "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_FIRST_DRAW",
+    "LARP_BULK_CORES",
+    "LARP_CORES",
+    "LARP_CORES_BG",
+    "LARP_THREADS_AUTO",
+    "LARP_FRAME_RATE",
+    "LARP_DISPLAY_MODE",
+    "LARP_VSYNC",
+    "LARP_REFLEX_SLEEP",
+    "LARP_PIPELINE_WAIT",
+    // Crash handling and the audio path (`larp-hle`): a compiler crash guard
+    // and the DSP/controller gains and lock, none of which reaches a
+    // pipeline's description.
+    "LARP_COMPILER_GUARD",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_DSP_GAIN",
+    "LARP_DSP_CONVOLVE",
+    "LARP_AUDIO_LOCK",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
@@ -235,13 +261,19 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+}
+
+/// Whether the manifest has entries changed since it was last written, so
+/// [`super::blobs::save_soon`] schedules a save for a manifest-only update.
+pub(crate) fn dirty() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -775,6 +807,47 @@ mod tests {
                 !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| switch.starts_with(prefix)),
                 "{switch} falls under a runtime-only prefix"
             );
+        }
+    }
+
+    /// Startup scheduling, residency, presentation, audio and compiler-guard
+    /// knobs change how much is compiled or kept and how frames are paced,
+    /// never a pipeline's description: switching any of them keeps the warm
+    /// manifest's identity.
+    #[test]
+    fn scheduling_presentation_audio_and_guard_knobs_keep_the_warm_manifest() {
+        let base = parts();
+        let identity = base.identity();
+        let bytes = encode(&identity, vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_WARM", "all"),
+            ("LARP_WARM", "used"),
+            ("LARP_PIPELINE_DROP_MS", "500"),
+            ("LARP_HOT_PIPELINES", "0"),
+            ("LARP_COMPILER_GUARD", "0"),
+            ("LARP_PIPELINE_BANNER", "startup"),
+            ("LARP_HIDE_PIPELINE_BANNER", "1"),
+            ("LARP_FIRST_DRAW", "verify"),
+            ("LARP_BULK_CORES", "fast"),
+            ("LARP_CORES", "fast"),
+            ("LARP_CORES_BG", "0"),
+            ("LARP_THREADS_AUTO", "0"),
+            ("LARP_HAPTICS_GAIN_DB", "3"),
+            ("LARP_DSP_GAIN", "-3"),
+            ("LARP_DSP_CONVOLVE", "0"),
+            ("LARP_AUDIO_LOCK", "1"),
+            ("LARP_FRAME_RATE", "30"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_VSYNC", "0"),
+            ("LARP_REFLEX_SLEEP", "1"),
+            ("LARP_PIPELINE_WAIT", "0"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), identity, "{key}={value} changed the identity hash");
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
     }
 

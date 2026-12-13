@@ -51,26 +51,22 @@ const TIER_NO_DEPTH_OTHER: u8 = 3;
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
-    /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs,
-    /// stopping unseen preloads if RAM/commit headroom drops below 4 GiB.
+    /// Preload previously drawn/bake/cull pipelines plus all `rts == 0`
+    /// depth-only shadow-caster `graphics_no_depth` PSOs.
     Auto,
-    /// Preload `drawn` + all `graphics_no_depth` guarded by the 4 GiB RAM floor.
+    /// Preload `drawn` + all `graphics_no_depth` guarded by the unified RAM floor.
     All,
     /// Preload `drawn` + all `graphics_no_depth` down to an emergency 1.5 GiB floor.
     Force,
-    /// Preload only previously drawn, bake, and cull pipelines (default on Wine).
+    /// Preload only previously drawn, bake, and cull pipelines (the default
+    /// on every platform).
     Drawn,
     /// Disable `graphics_no_depth` startup preloading.
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
-        PreloadNoDepthMode::Drawn
-    } else {
-        PreloadNoDepthMode::Auto
-    };
+fn parse_preload_no_depth_mode(val: Option<&str>) -> PreloadNoDepthMode {
+    let default = PreloadNoDepthMode::Drawn;
     let Some(raw) = val else {
         return default;
     };
@@ -100,81 +96,46 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let mode = parse_preload_no_depth_mode(env.as_deref());
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
 }
 
-/// Minimum free physical RAM and Windows commit headroom required to keep
-/// unseen `graphics_no_depth` PSOs resident in RAM (4 GiB in `Auto`/`All`,
-/// 1.5 GiB in `Force`; `drawn`/bake/cull use 2 GiB).
-const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
-const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
-const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
-
-fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
+/// Whether a startup preload tier is eligible at all under the current
+/// `LARP_PRELOAD_NO_DEPTH` mode, before the unified optional-residency memory
+/// guard ([`OPTIONAL_RETENTION_LOW`]) is applied.
+fn preload_eligible(mode: PreloadNoDepthMode, tier: u8) -> bool {
     match (mode, tier) {
-        (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
-        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Drawn, _) => None,
-        (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, _) => None,
-        (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
-            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
-        }
-        (PreloadNoDepthMode::Force, TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
-            Some(PRELOAD_ALL_FLOOR_BYTES)
-        }
-        _ => None,
+        (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => false,
+        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => true,
+        (PreloadNoDepthMode::Drawn, _) => false,
+        (PreloadNoDepthMode::Auto, TIER_DRAWN | TIER_NO_DEPTH_SHADOW) => true,
+        (PreloadNoDepthMode::Auto, _) => false,
+        (PreloadNoDepthMode::All, TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => true,
+        (PreloadNoDepthMode::Force, TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => true,
+        _ => false,
     }
 }
 
-fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
-    match headroom {
-        Some((commit, phys)) => commit >= floor && phys >= floor,
-        None => true,
-    }
-}
-
-static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
-static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
-static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the preload tier may keep a pipeline of `tier` resident: its mode
+/// preloads that tier, the drawn-retention decision is not overridden, and the
+/// unified optional-residency guard has not paused retention.
 fn preload_allowed_for(tier: u8) -> bool {
     let mode = preload_no_depth_mode();
-    let Some(floor) = preload_floor_for(mode, tier) else {
-        return false;
-    };
-    let exhausted = if tier == TIER_DRAWN {
-        &PRELOAD_DRAWN_EXHAUSTED
-    } else {
-        &PRELOAD_UNSEEN_EXHAUSTED
-    };
-    if exhausted.load(Ordering::Relaxed) {
-        PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if !preload_eligible(mode, tier) {
         return false;
     }
-    const SAMPLE_STRIDE: u64 = 32;
-    if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
-            if !exhausted.swap(true, Ordering::Relaxed) {
-                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
-                tracing::info!(
-                    tier,
-                    floor_mb = floor >> 20,
-                    avail_commit_mb = commit_mb,
-                    avail_phys_mb = phys_mb,
-                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
-                );
-            }
-            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
+    // A previously drawn pipeline's retention is the drawn-pipeline decision
+    // (`LARP_KEEP_DRAWN_PIPELINES`): the preload tier must not keep it anyway.
+    if tier == TIER_DRAWN && !keep_drawn_pipelines_enabled() {
+        return false;
+    }
+    if OPTIONAL_RETENTION_LOW.load(Ordering::Relaxed) {
+        PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
     true
 }
@@ -405,29 +366,29 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // Keep pipelines resident besides compute/already-asked when:
-        // 1. Resident mode or previously drawn (`drawn-pipelines.txt`) with commit headroom.
-        // 2. Gameplay hot-set pipelines (`hot-pipelines.txt`).
-        // 3. Dynamic pipelines the title creates during gameplay after startup
+        // 1. Resident mode, or previously drawn (`drawn-pipelines.txt`), the
+        //    gameplay hot set, quad mask variants and the preload tiers,
+        //    all under the unified optional-residency memory guard.
+        // 2. Dynamic pipelines the title creates during gameplay after startup
         //    has settled (`late` — Claude's S2 fix).
         let compute = self.computes();
         let late = !HOLD.load(Ordering::Relaxed)
             && LISTED_QUEUED.load(Ordering::Relaxed)
             && !AT_PHASES.load(Ordering::Relaxed)
             && WAITING.load(Ordering::Relaxed) < 256;
-        let hot = !compute && (is_hot(&self.key) || late || revived);
+        let retention_low = OPTIONAL_RETENTION_LOW.load(Ordering::Relaxed);
+        let hot = !compute && !retention_low && (is_hot(&self.key) || late || revived);
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        // A quad mask variant is kept once made, under the same commit
-        // guard as the drawn ones: the runs list a few hundred
-        // (`super::created::note_quad`) and make them while the title is
-        // held; released there, each was made again at its first draw, and
-        // drawn whole with its base pipeline until then ([`ready`]), which
-        // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // A quad mask variant is kept once made, under the same guard as the
+        // drawn ones: the runs list a few hundred (`super::created::note_quad`)
+        // and make them while the title is held; released there, each was made
+        // again at its first draw, and drawn whole with its base pipeline until
+        // then ([`ready`]), which shows (dithered clouds flickering).
+        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), retention_low);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
-        // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // guard as the drawn ones and the quad mask variants.
+        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), retention_low);
         let keep_preload = self.should_preload_keep();
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || hot || world || keep_preload;
         // With the driver's own cache cold, one drawn in an earlier run is
@@ -505,8 +466,11 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-                refresh_drawn_commit_guard();
+            if (keep_drawn || keep_quad || world || hot || keep_preload)
+                && made.is_some()
+                && (prev + 1).is_multiple_of(OPTIONAL_RETENTION_CHECK_STRIDE)
+            {
+                refresh_optional_retention_guard();
             }
             let _ = self.made.set(made);
         } else {
@@ -729,16 +693,19 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 // Warn about comparable workloads at startup without imposing a hard limit.
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
-/// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM, and resume
-/// once Windows expands the pagefile / frees commit back above 6 GiB.
-const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
-const DRAWN_RECOVER_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
-const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+/// Stop retaining optional graphics pipelines (previously drawn, the gameplay
+/// hot set, quad mask variants, and the preload tiers) once free physical RAM
+/// or Windows commit headroom falls below 4 GiB so 16-32 GiB PCs cannot OOM,
+/// and resume once both recover above 6 GiB (hysteresis).
+const OPTIONAL_LOW_PHYS_BYTES: u64 = 4 << 30;
+const OPTIONAL_LOW_COMMIT_BYTES: u64 = 4 << 30;
+const OPTIONAL_RESUME_PHYS_BYTES: u64 = 6 << 30;
+const OPTIONAL_RESUME_COMMIT_BYTES: u64 = 6 << 30;
+/// Every this many optional keeps, the memory guard is sampled again.
+const OPTIONAL_RETENTION_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
-static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
-static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static OPTIONAL_RETENTION_LOW: AtomicBool = AtomicBool::new(false);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -756,48 +723,44 @@ fn keep_drawn_pipelines_enabled() -> bool {
     })
 }
 
-fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
-    headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+fn optional_retention_low(commit: u64, phys: u64) -> bool {
+    commit < OPTIONAL_LOW_COMMIT_BYTES || phys < OPTIONAL_LOW_PHYS_BYTES
 }
 
-fn next_drawn_commit_low(was_low: bool, headroom_bytes: u64) -> bool {
+fn next_optional_retention_low(was_low: bool, commit: u64, phys: u64) -> bool {
     if was_low {
-        headroom_bytes < DRAWN_RECOVER_COMMIT_HEADROOM_BYTES
+        !(commit >= OPTIONAL_RESUME_COMMIT_BYTES && phys >= OPTIONAL_RESUME_PHYS_BYTES)
     } else {
-        drawn_commit_headroom_low(headroom_bytes)
+        optional_retention_low(commit, phys)
     }
 }
 
-fn refresh_drawn_commit_guard_with(commit: SystemCommit) {
-    let was_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-    let now_low = next_drawn_commit_low(was_low, commit.headroom());
+fn refresh_optional_retention_guard_with(commit: u64, phys: u64) {
+    let was_low = OPTIONAL_RETENTION_LOW.load(Ordering::Relaxed);
+    let now_low = next_optional_retention_low(was_low, commit, phys);
     if now_low == was_low {
         return;
     }
-    DRAWN_COMMIT_LOW.store(now_low, Ordering::Relaxed);
+    OPTIONAL_RETENTION_LOW.store(now_low, Ordering::Relaxed);
     if now_low {
-        DRAWN_COMMIT_WARNED.store(true, Ordering::Relaxed);
         tracing::warn!(
-            used_mib = commit.used >> 20,
-            limit_mib = commit.limit >> 20,
-            headroom_mib = commit.headroom() >> 20,
-            floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-            "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+            avail_commit_mb = commit >> 20,
+            avail_phys_mb = phys >> 20,
+            "pipelines: memory headroom fell below 4 GiB; pausing optional graphics pipeline retention \
+             (drawn, hot, quad mask variants and preload) to avoid OOM"
         );
     } else {
         tracing::info!(
-            used_mib = commit.used >> 20,
-            limit_mib = commit.limit >> 20,
-            headroom_mib = commit.headroom() >> 20,
-            recover_mib = DRAWN_RECOVER_COMMIT_HEADROOM_BYTES >> 20,
-            "pipelines: Windows commit headroom recovered above 6 GiB; resuming drawn-pipeline and quad mask variant retention"
+            avail_commit_mb = commit >> 20,
+            avail_phys_mb = phys >> 20,
+            "pipelines: memory headroom recovered above 6 GiB; resuming optional graphics pipeline retention"
         );
     }
 }
 
-fn refresh_drawn_commit_guard() {
-    if let Some(commit) = SystemCommit::sample() {
-        refresh_drawn_commit_guard_with(commit);
+fn refresh_optional_retention_guard() {
+    if let Some((commit, phys)) = avail_memory_headroom() {
+        refresh_optional_retention_guard_with(commit, phys);
     }
 }
 
@@ -810,9 +773,9 @@ fn refresh_drawn_commit_guard() {
 /// a warm/upgrading user is not made to re-create drawn pipelines at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColdDriver {
-    /// `off`: passed over as when warm.
+    /// `off`, the default: passed over as when warm.
     Off,
-    /// `drawn`, the default: every graphics pipeline drawn in an earlier run
+    /// `drawn`: every graphics pipeline drawn in an earlier run
     /// (`drawn-pipelines.txt`, not only the [`keep_drawn_pipelines_limit`]
     /// kept resident) is made at the start and released, which leaves the
     /// driver's cache warm for play and the process's memory as it was.
@@ -824,9 +787,16 @@ enum ColdDriver {
 
 fn parse_cold_driver(value: Option<&str>) -> ColdDriver {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => ColdDriver::Off,
+        Some("0" | "off" | "false" | "no" | "") | None => ColdDriver::Off,
         Some("all") => ColdDriver::All,
-        _ => ColdDriver::Drawn,
+        Some("drawn" | "used") => ColdDriver::Drawn,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "LARP_PRELOAD_COLD: unrecognized value (expected off, drawn, or all); using off"
+            );
+            ColdDriver::Off
+        }
     }
 }
 
@@ -859,33 +829,11 @@ fn warms_driver_for(mode: ColdDriver, compute: bool, cold: bool, drawn: impl FnO
 /// Whether draws asked for this graphics pipeline in an earlier run: the
 /// whole list, uncapped ([`drawn_before`] is the part kept resident).
 fn drawn_ever(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: with the driver's own cache cold, the graphics pipelines drawn in earlier runs are made \
-                 at the start and released (LARP_PRELOAD_COLD=off: not)"
-            );
-            drawn
-        })
-        .contains(key)
+    prior_draws().contains(key)
 }
 
 fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    prior_draws().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -932,24 +880,22 @@ fn forget_described() {
 }
 
 /// Whether a quad mask variant is kept resident once made: yes, unless the
-/// Windows commit headroom fell below the drawn-pipeline floor
-/// ([`refresh_drawn_commit_guard`]), which pauses this retention as it does
-/// the drawn pipelines'.
-fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
-    kept_under_commit_guard(is_quad_variant, commit_low)
+/// unified optional-residency guard ([`refresh_optional_retention_guard`]) is
+/// low, which pauses this retention as it does the drawn, hot and preload ones.
+fn keeps_quad_variant(is_quad_variant: bool, retention_low: bool) -> bool {
+    kept_under_commit_guard(is_quad_variant, retention_low)
 }
 
-/// Whether a pipeline `wanted` resident is kept: not while the Windows
-/// commit headroom is below the drawn-pipeline floor
-/// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
-/// ([`keeps_quad_variant`]) and of the world's load (`LARP_KEEP_WORLD_LOAD`,
-/// [`world_load_may_mark`]).
-fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
-    wanted && !commit_low
+/// Whether a pipeline `wanted` resident is kept: not while the unified
+/// optional-residency guard ([`refresh_optional_retention_guard`]) is low.
+/// The one guard of the quad mask variants ([`keeps_quad_variant`]) and of
+/// the world's load (`LARP_KEEP_WORLD_LOAD`, [`world_load_may_mark`]).
+fn kept_under_commit_guard(wanted: bool, retention_low: bool) -> bool {
+    wanted && !retention_low
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled() && !OPTIONAL_RETENTION_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -2015,6 +1961,13 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    // A graphics pipeline on native Windows AMD with the driver's compiler
+    // guard active is made by a guarded worker, never by the title thread
+    // that waited for it: `amdxc64.dll` crashes on whichever thread calls
+    // `Create*PipelineState`, and the guard parks only workers.
+    if !p.computes() && guarded_title_wait() {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -2022,6 +1975,20 @@ fn claim(p: &Pending) -> bool {
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
     true
+}
+
+/// Whether a title thread leaves a graphics pipeline's compile to a worker
+/// ([`claim`] refuses) so the driver's compiler guard covers it.
+fn guarded_title_wait() -> bool {
+    is_windows_amd() && GUARD_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Whether the host is a native Windows AMD device (any generation).
+fn is_windows_amd() -> bool {
+    static IS_WINDOWS_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_WINDOWS_AMD.get_or_init(|| {
+        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd())
+    })
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -2187,13 +2154,20 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
+/// Hands `p` to the workers unless it is queued or made, one of its
+/// shaders is skipped (`LARP_SKIP_PIPELINES`), or a startup admission filter
+/// defers an unseen ordinary graphics or mesh pipeline to its first draw.
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+        return;
+    }
+    // Deferred pipelines stay `NOT_QUEUED` and are not marked `warmed`: their
+    // first draw queues them (`ready` -> `start(p, REQUESTED)`), and catalog
+    // recording and `SHARED` registration are untouched.
+    if !startup_admits(p) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -2207,12 +2181,87 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+/// `LARP_WARM`: whether startup compiles the whole catalog (`all`) or only
+/// the pipelines a draw is known to need (`used`, the default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmMode {
+    Used,
+    All,
+}
+
+fn parse_warm_mode(value: Option<&str>) -> WarmMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("all" | "everything" | "full") => WarmMode::All,
+        Some("used" | "drawn" | "") | None => WarmMode::Used,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "LARP_WARM: unrecognized value (expected used or all); using used"
+            );
+            WarmMode::Used
+        }
+    }
+}
+
+fn warm_mode() -> WarmMode {
+    static MODE: OnceLock<WarmMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_warm_mode(std::env::var("LARP_WARM").ok().as_deref());
+        tracing::info!(?mode, "pipelines: startup warm mode");
+        mode
+    })
+}
+
+/// Whether this run is an explicit `LARP_PRELOAD=1` run, which compiles and
+/// persists the whole catalog before leaving.
+fn preload_run() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
+}
+
+/// Whether startup (the loading period, before the render phases are built)
+/// should compile `p` now, rather than leave it to its first draw. Compute,
+/// culling-critical, lasting bake, previously drawn, hot, and known quad
+/// mask pipelines are always admitted; an unseen ordinary graphics or mesh
+/// pipeline is deferred. Once the world is in play every creation is queued
+/// as before, so its draw finds a worker already making it.
+fn startup_admits(p: &Pending) -> bool {
+    if PHASES_DONE.load(Ordering::Relaxed) || p.computes() || keep_graphics_pipelines() || preload_run() {
+        return true;
+    }
+    if warm_mode() == WarmMode::All {
+        return true;
+    }
+    if p.revived.load(Ordering::Relaxed) || p.world.load(Ordering::Relaxed) {
+        return true;
+    }
+    if p.shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())) {
+        return true;
+    }
+    let key = p.key();
+    if prior_draws().contains(key) || is_hot(key) {
+        return true;
+    }
+    p.base.as_ref().is_some_and(|base| quad_prewarm() || prior_quads().contains(&base.key))
+}
+
 /// The keys draws asked for in earlier runs (`super::created::drawn`), one
-/// snapshot shared by the list reader ([`listed`]) and the title's own
-/// creations ([`created`]) (vodka 3db3d95).
+/// snapshot shared by the list reader ([`listed`]), the title's own
+/// creations ([`created`]) and the residency decisions (vodka 3db3d95).
 fn prior_draws() -> &'static HashSet<String> {
     static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+    DRAWN.get_or_init(|| {
+        refresh_optional_retention_guard();
+        super::created::drawn()
+    })
+}
+
+/// The base pipelines whose quad mask variant a draw of some run asked for
+/// (`super::created::quads`), one snapshot shared by the list reader and the
+/// startup admission predicate.
+fn prior_quads() -> &'static HashSet<String> {
+    static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
+    QUADS.get_or_init(super::created::quads)
 }
 
 /// Whether a creation is marked as drawn in an earlier run before it is
@@ -2327,25 +2376,25 @@ const WORLD_LOAD_MAX: u64 = 256;
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
-/// same 4 GiB floor that pauses drawn-pipeline retention).
+/// past [`WORLD_LOAD_MAX`], and not once the unified optional-residency guard
+/// is low.
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-        refresh_drawn_commit_guard();
+    if marked.is_multiple_of(OPTIONAL_RETENTION_CHECK_STRIDE) {
+        refresh_optional_retention_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, OPTIONAL_RETENTION_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// [`world_load_admits`] for `marked` creations so far and the retention guard.
+fn world_load_may_mark(marked: u64, retention_low: bool) -> bool {
+    kept_under_commit_guard(marked < WORLD_LOAD_MAX, retention_low)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
@@ -2413,7 +2462,7 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
-        let with_variant = super::created::quads();
+        let with_variant = prior_quads();
         let drawn_keys = prior_draws();
         let bg_mode = bg_prewarm_mode();
         let mut bg_quads = Vec::new();
@@ -2602,6 +2651,9 @@ pub fn wait_until_all_made() {
             "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+    // The render phases are built: persist the catalog and the warm manifest
+    // made during the loading period.
+    super::blobs::checkpoint();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -2664,21 +2716,17 @@ fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
+            if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
-                        }
-                        commit_warning_active = low;
+                refresh_optional_retention_guard();
+                if keep_graphics_pipelines()
+                    && let Some(commit) = SystemCommit::sample()
+                {
+                    let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                    if low && !commit_warning_active {
+                        commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
                     }
-                    if keep_drawn_pipelines_enabled() {
-                        refresh_drawn_commit_guard_with(commit);
-                    }
+                    commit_warning_active = low;
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -2731,6 +2779,10 @@ fn progress() {
                             "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
                         );
                     }
+                    // The startup burst has settled: persist the catalog and
+                    // the warm manifest now, so a crash soon after does not
+                    // lose them.
+                    super::blobs::checkpoint();
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     } else {
@@ -3197,7 +3249,7 @@ fn wait_for_commit_headroom(worker: usize) {
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
-    static WARNED: AtomicBool = AtomicBool::new(false);
+    static BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
 
     if worker < THROTTLED_WORKERS {
         return;
@@ -3212,13 +3264,16 @@ fn wait_for_commit_headroom(worker: usize) {
     if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
         return;
     }
-    THROTTLED.store(true, Ordering::Relaxed);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            avail_commit_mb = commit >> 20,
-            avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
-        );
+    {
+        let mut began = BEGAN.lock().unwrap_or_else(|e| e.into_inner());
+        if !THROTTLED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                avail_commit_mb = commit >> 20,
+                avail_phys_mb = phys >> 20,
+                "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory recovers"
+            );
+            *began = Some(Instant::now());
+        }
     }
     while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
@@ -3230,7 +3285,28 @@ fn wait_for_commit_headroom(worker: usize) {
             None => break,
         }
     }
+    // One worker says how long the throttle held and where memory stands, and
+    // clears the episode; the others find none and say nothing.
+    let mut began = BEGAN.lock().unwrap_or_else(|e| e.into_inner());
     THROTTLED.store(false, Ordering::Relaxed);
+    if let Some(held) = began.take() {
+        let recovered = commit >= RESUME_BYTES && phys >= RESUME_BYTES;
+        if recovered {
+            tracing::info!(
+                held_ms = held.elapsed().as_millis() as u64,
+                avail_commit_mb = commit >> 20,
+                avail_phys_mb = phys >> 20,
+                "host pipeline workers: memory headroom recovered; resuming bulk compile"
+            );
+        } else {
+            tracing::info!(
+                held_ms = held.elapsed().as_millis() as u64,
+                avail_commit_mb = commit >> 20,
+                avail_phys_mb = phys >> 20,
+                "host pipeline workers: bulk compile ended; releasing the memory throttle"
+            );
+        }
+    }
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
@@ -3241,6 +3317,38 @@ fn wait_for_commit_headroom(worker: usize) {
 fn default_workers_for(logical: usize, cap: usize) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
     cpu_target.min(cap).max(2)
+}
+
+/// The disk-backed writer's pending blob bytes beyond which a bulk worker
+/// pauses before taking another pipeline, so compilation cannot outpace the
+/// single below-normal writer enough to exhaust memory: 256 MiB on 16 GiB
+/// systems, 512 MiB on larger ones, resuming below half.
+fn writer_backlog_limit() -> u64 {
+    writer_backlog_limit_for(total_ram_gib())
+}
+
+/// [`writer_backlog_limit`] for an installed RAM report, `None` when unknown.
+fn writer_backlog_limit_for(ram_gib: Option<u64>) -> u64 {
+    if ram_gib.is_some_and(|gb| gb <= 16) {
+        256 << 20
+    } else {
+        512 << 20
+    }
+}
+
+/// Waits, without holding any queue or writer lock, while the disk-backed
+/// writer's pending blobs exceed the bulk-worker backlog limit; resumes once
+/// the writer drains it below half. Blobs are never discarded: the writer
+/// simply catches up.
+fn wait_for_writer_backlog() {
+    let limit = writer_backlog_limit();
+    if super::blobs::queued_bytes() <= limit {
+        return;
+    }
+    let resume = limit / 2;
+    while super::blobs::queued_bytes() > resume {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The most workers a PC's memory lets compile at once (32 GiB capped at 8 so
@@ -3270,6 +3378,18 @@ const STARTUP_RAISE_COMMIT_BYTES: u64 = 8 << 30;
 /// goes to 14 workers rather than 12.
 const STARTUP_RAISE_HIGH_LOGICAL: usize = 16;
 const STARTUP_RAISE_COMFORT_COMMIT_BYTES: u64 = 16 << 30;
+/// A 24 GiB PC reports ~23: from there the startup cap raises 6 -> 8 with
+/// healthy headroom.
+const STARTUP_RAISE_24_TOTAL_GIB: u64 = 23;
+const STARTUP_RAISE_24_PHYS_BYTES: u64 = 8 << 30;
+const STARTUP_RAISE_24_COMMIT_BYTES: u64 = 10 << 30;
+const STARTUP_RAISE_24_LOGICAL: usize = 8;
+/// A 16 GiB PC reports ~15: from there the startup cap raises 4 -> 6 with
+/// healthy headroom (a candidate requiring hardware validation).
+const STARTUP_RAISE_16_TOTAL_GIB: u64 = 15;
+const STARTUP_RAISE_16_PHYS_BYTES: u64 = 6 << 30;
+const STARTUP_RAISE_16_COMMIT_BYTES: u64 = 8 << 30;
+const STARTUP_RAISE_16_LOGICAL: usize = 8;
 
 /// The startup worker cap: [`memory_cap`], raised on a non-RDNA4 PC with
 /// healthy headroom ([`startup_raise`]). The low-memory throttle
@@ -3281,23 +3401,42 @@ fn startup_memory_cap(logical: usize, ram_gib: Option<u64>, headroom: Option<(u6
 
 /// Extra startup workers over [`memory_cap`]: 12 on a 32 GiB PC (reported
 /// >= [`STARTUP_RAISE_TOTAL_GIB`] GiB) with free RAM and commit, 14 on
-/// 16+ logical-core PCs when commit headroom is comfortable. `None` headroom
+/// 16+ logical-core PCs when commit headroom is comfortable; 6 on a 16 GiB PC
+/// and 8 on a 24 GiB PC when their headroom floors hold. `None` headroom
 /// (or total RAM) leaves the base cap, as does any headroom short of the
 /// floors.
 fn startup_raise(logical: usize, ram_gib: Option<u64>, headroom: Option<(u64, u64)>) -> usize {
     let Some(gb) = ram_gib else { return 0 };
     let Some((commit, phys)) = headroom else { return 0 };
-    if gb < STARTUP_RAISE_TOTAL_GIB
-        || phys < STARTUP_RAISE_PHYS_BYTES
-        || commit < STARTUP_RAISE_COMMIT_BYTES
-    {
-        return 0;
+    if gb >= STARTUP_RAISE_TOTAL_GIB {
+        if phys < STARTUP_RAISE_PHYS_BYTES || commit < STARTUP_RAISE_COMMIT_BYTES {
+            return 0;
+        }
+        return if logical >= STARTUP_RAISE_HIGH_LOGICAL && commit >= STARTUP_RAISE_COMFORT_COMMIT_BYTES {
+            14
+        } else {
+            12
+        };
     }
-    if logical >= STARTUP_RAISE_HIGH_LOGICAL && commit >= STARTUP_RAISE_COMFORT_COMMIT_BYTES {
-        14
-    } else {
-        12
+    if gb >= STARTUP_RAISE_24_TOTAL_GIB {
+        if logical < STARTUP_RAISE_24_LOGICAL
+            || phys < STARTUP_RAISE_24_PHYS_BYTES
+            || commit < STARTUP_RAISE_24_COMMIT_BYTES
+        {
+            return 0;
+        }
+        return 8;
     }
+    if gb >= STARTUP_RAISE_16_TOTAL_GIB {
+        if logical < STARTUP_RAISE_16_LOGICAL
+            || phys < STARTUP_RAISE_16_PHYS_BYTES
+            || commit < STARTUP_RAISE_16_COMMIT_BYTES
+        {
+            return 0;
+        }
+        return 6;
+    }
+    0
 }
 
 /// How many workers make pipelines while the title is held at its menu
@@ -3401,6 +3540,7 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
                 }
                 if bulk_building() {
                     wait_for_commit_headroom(i);
+                    wait_for_writer_backlog();
                 }
                 let asked = Instant::now();
                 let p = next(i);
@@ -4251,13 +4391,16 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_cold_driver_makes_the_drawn_pipelines_by_default() {
+    fn a_cold_driver_makes_only_the_opted_in_pipelines() {
         use super::{ColdDriver, parse_cold_driver, warms_driver_for};
-        assert_eq!(parse_cold_driver(None), ColdDriver::Drawn);
-        assert_eq!(parse_cold_driver(Some("")), ColdDriver::Drawn);
+        // Off is the default; `drawn` and `all` are explicit opt-ins.
+        assert_eq!(parse_cold_driver(None), ColdDriver::Off);
+        assert_eq!(parse_cold_driver(Some("")), ColdDriver::Off);
         assert_eq!(parse_cold_driver(Some(" OFF ")), ColdDriver::Off);
         assert_eq!(parse_cold_driver(Some("0")), ColdDriver::Off);
         assert_eq!(parse_cold_driver(Some("all")), ColdDriver::All);
+        assert_eq!(parse_cold_driver(Some(" drawn ")), ColdDriver::Drawn);
+        assert_eq!(parse_cold_driver(Some("used")), ColdDriver::Drawn);
         // Drawn: only one drawn before, only while the cache may be cold.
         assert!(warms_driver_for(ColdDriver::Drawn, false, true, || true));
         assert!(!warms_driver_for(ColdDriver::Drawn, false, true, || false));
@@ -4286,6 +4429,36 @@ mod tests {
         assert!(!queue_skips_warmed(false, true));
         assert!(queue_skips_warmed(true, false));
         assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn startup_admission_defers_only_unseen_ordinary_graphics() {
+        assert_eq!(parse_warm_mode(None), WarmMode::Used);
+        assert_eq!(parse_warm_mode(Some("")), WarmMode::Used);
+        assert_eq!(parse_warm_mode(Some(" used ")), WarmMode::Used);
+        assert_eq!(parse_warm_mode(Some("drawn")), WarmMode::Used);
+        assert_eq!(parse_warm_mode(Some("all")), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some(" full ")), WarmMode::All);
+
+        // Compute is always admitted at startup.
+        assert!(startup_admits(&pending("compute", "c0")));
+
+        // A lasting bake pixel shader is admitted.
+        let bake = shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0]);
+        assert!(startup_admits(&Arc::new(Pending::new(vec![bake], None))));
+
+        // An unseen ordinary graphics or mesh pipeline is deferred to its
+        // first draw.
+        assert!(!startup_admits(&pending("vertex", "v0")));
+        assert!(!startup_admits(&pending("pixel", "p0")));
+        assert!(!startup_admits(&pending("mesh", "m0")));
+        assert!(!startup_admits(&pending("amplification", "a0")));
+
+        // A quad mask variant no draw asked for is deferred too (the quads
+        // list is empty with no blobs directory in tests).
+        let base = pending("vertex", "v1");
+        let quad = Arc::new(Pending::quad_of(&base));
+        assert!(!startup_admits(&quad));
     }
 
     #[test]
@@ -4325,14 +4498,22 @@ mod tests {
     }
 
     #[test]
-    fn drawn_commit_guard_uses_hysteresis_and_recovers() {
-        // Trips below 4 GiB headroom.
-        assert!(!next_drawn_commit_low(false, 4 << 30));
-        assert!(next_drawn_commit_low(false, (4 << 30) - 1));
-        // Stays low between 4 GiB and 6 GiB, then recovers at >= 6 GiB.
-        assert!(next_drawn_commit_low(true, 4 << 30));
-        assert!(next_drawn_commit_low(true, 5 << 30));
-        assert!(!next_drawn_commit_low(true, 6 << 30));
+    fn the_optional_retention_guard_uses_hysteresis_and_recovers() {
+        const GIB: u64 = 1 << 30;
+        // Trips below 4 GiB of commit or physical RAM.
+        assert!(!optional_retention_low(4 * GIB, 4 * GIB));
+        assert!(optional_retention_low((4 * GIB) - 1, 8 * GIB));
+        assert!(optional_retention_low(8 * GIB, (4 * GIB) - 1));
+        assert!(!next_optional_retention_low(false, 4 * GIB, 4 * GIB));
+        assert!(next_optional_retention_low(false, 3 * GIB, 8 * GIB));
+        assert!(next_optional_retention_low(false, 8 * GIB, 3 * GIB));
+        // Stays low between 4 GiB and 6 GiB, then recovers only once both
+        // reach 6 GiB.
+        assert!(next_optional_retention_low(true, 4 * GIB, 8 * GIB));
+        assert!(next_optional_retention_low(true, 5 * GIB, 5 * GIB));
+        assert!(next_optional_retention_low(true, 6 * GIB, 5 * GIB));
+        assert!(!next_optional_retention_low(true, 6 * GIB, 6 * GIB));
+        assert!(!next_optional_retention_low(true, 7 * GIB, 6 * GIB));
     }
 
     #[test]
@@ -4425,7 +4606,7 @@ mod tests {
     }
 
     #[test]
-    fn the_startup_cap_raises_where_32_gib_headroom_allows_and_leaves_the_base_cap_elsewhere() {
+    fn the_startup_cap_raises_with_headroom_and_leaves_the_base_cap_elsewhere() {
         let gib = |n: u64| (n << 30, n << 30);
         // No headroom (or total RAM) read: the base cap stands.
         assert_eq!(startup_memory_cap(12, Some(31), None), 8);
@@ -4436,13 +4617,32 @@ mod tests {
         // 16+ logical cores with comfortable commit headroom raise to 14.
         assert_eq!(startup_memory_cap(16, Some(31), Some(gib(16))), 14);
         assert_eq!(startup_memory_cap(20, Some(31), Some((16 << 30, 8 << 30))), 14);
-        // Short of the commit/phys floors, or under 30 GiB reported, no raise.
+        // Short of the commit/phys floors no raise.
         assert_eq!(startup_memory_cap(20, Some(31), Some(gib(7))), 8);
         assert_eq!(startup_memory_cap(20, Some(31), Some((7 << 30, 8 << 30))), 8);
         assert_eq!(startup_memory_cap(20, Some(31), Some((8 << 30, 7 << 30))), 8);
-        assert_eq!(startup_memory_cap(20, Some(23), Some(gib(16))), 6);
+        // 24 GiB reported (base 6) raises to 8 with healthy headroom.
+        assert_eq!(startup_memory_cap(20, Some(23), Some(gib(16))), 8);
+        assert_eq!(startup_memory_cap(8, Some(23), Some(gib(16))), 8);
+        assert_eq!(startup_memory_cap(7, Some(23), Some(gib(16))), 6);
+        assert_eq!(startup_memory_cap(20, Some(23), Some(gib(7))), 6);
+        assert_eq!(startup_memory_cap(20, Some(23), Some((9 << 30, 9 << 30))), 6);
+        // 16 GiB reported (base 4) raises to 6 with healthy headroom.
+        assert_eq!(startup_memory_cap(12, Some(15), Some(gib(8))), 6);
+        assert_eq!(startup_memory_cap(8, Some(15), Some(gib(8))), 6);
+        assert_eq!(startup_memory_cap(7, Some(15), Some(gib(8))), 4);
+        assert_eq!(startup_memory_cap(12, Some(15), Some(gib(5))), 4);
         // A 64 GiB PC already has 16 from the base cap.
         assert_eq!(startup_memory_cap(20, Some(63), Some(gib(16))), 16);
+    }
+
+    #[test]
+    fn the_writer_backlog_limit_is_larger_on_bigger_pcs() {
+        assert_eq!(writer_backlog_limit_for(Some(15)), 256 << 20);
+        assert_eq!(writer_backlog_limit_for(Some(16)), 256 << 20);
+        assert_eq!(writer_backlog_limit_for(Some(17)), 512 << 20);
+        assert_eq!(writer_backlog_limit_for(Some(32)), 512 << 20);
+        assert_eq!(writer_backlog_limit_for(None), 512 << 20);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -4644,43 +4844,25 @@ mod tests {
     }
 
     #[test]
-    fn preload_no_depth_mode_parsing_and_ram_floors() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
-        assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
-        assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
-        assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
-        assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false), PreloadNoDepthMode::Drawn);
-        assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);
-        assert_eq!(parse_preload_no_depth_mode(Some("off"), false), PreloadNoDepthMode::Off);
+    fn preload_no_depth_mode_parsing_and_eligibility() {
+        assert_eq!(parse_preload_no_depth_mode(None), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("")), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("all")), PreloadNoDepthMode::All);
+        assert_eq!(parse_preload_no_depth_mode(Some("force")), PreloadNoDepthMode::Force);
+        assert_eq!(parse_preload_no_depth_mode(Some("shadows")), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(Some("drawn")), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("0")), PreloadNoDepthMode::Off);
+        assert_eq!(parse_preload_no_depth_mode(Some("off")), PreloadNoDepthMode::Off);
 
-        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NONE), None);
-        assert_eq!(
-            preload_floor_for(PreloadNoDepthMode::Auto, TIER_DRAWN),
-            Some(PRELOAD_DRAWN_FLOOR_BYTES)
-        );
-        assert_eq!(
-            preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW),
-            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
-        );
-        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER), None);
-        assert_eq!(
-            preload_floor_for(PreloadNoDepthMode::All, TIER_NO_DEPTH_OTHER),
-            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
-        );
-        assert_eq!(
-            preload_floor_for(PreloadNoDepthMode::Force, TIER_NO_DEPTH_OTHER),
-            Some(PRELOAD_ALL_FLOOR_BYTES)
-        );
-        assert_eq!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_NO_DEPTH_SHADOW), None);
-        assert!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_DRAWN).is_some());
-        assert_eq!(preload_floor_for(PreloadNoDepthMode::Off, TIER_DRAWN), None);
-
-        assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
-        assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(!preload_eligible(PreloadNoDepthMode::Auto, TIER_NONE));
+        assert!(preload_eligible(PreloadNoDepthMode::Auto, TIER_DRAWN));
+        assert!(preload_eligible(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW));
+        assert!(!preload_eligible(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER));
+        assert!(preload_eligible(PreloadNoDepthMode::All, TIER_NO_DEPTH_OTHER));
+        assert!(preload_eligible(PreloadNoDepthMode::Force, TIER_NO_DEPTH_OTHER));
+        assert!(!preload_eligible(PreloadNoDepthMode::Drawn, TIER_NO_DEPTH_SHADOW));
+        assert!(preload_eligible(PreloadNoDepthMode::Drawn, TIER_DRAWN));
+        assert!(!preload_eligible(PreloadNoDepthMode::Off, TIER_DRAWN));
     }
 
     #[test]
@@ -4781,9 +4963,10 @@ mod tests {
         assert!(!parse_keep_drawn_pipelines(Some("FALSE")));
         assert!(!parse_keep_drawn_pipelines(Some(" no ")));
 
-        assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
-        assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
-        assert!(!drawn_commit_headroom_low(16 << 30));
+        assert!(optional_retention_low(OPTIONAL_LOW_COMMIT_BYTES - 1, 16 << 30));
+        assert!(optional_retention_low(16 << 30, OPTIONAL_LOW_PHYS_BYTES - 1));
+        assert!(!optional_retention_low(OPTIONAL_LOW_COMMIT_BYTES, OPTIONAL_LOW_PHYS_BYTES));
+        assert!(!optional_retention_low(16 << 30, 16 << 30));
     }
 
     #[test]
