@@ -1616,4 +1616,16 @@ mod dialog_cap_tests {
             assert!(s.menu.dialog_release.is_none());
         }
     }
+
+    #[test]
+    fn heat_haze_and_antilag2_help_fit_the_panel() {
+        let heat = larp_game::settings::SETTINGS.iter().find(|s| s.key == "heat_haze").expect("heat_haze");
+        let about = wrap(heat.about, (COLUMNS - 2) as usize);
+        assert!(about.len() <= ABOUT_ROWS, "heat_haze: {about:?}");
+        assert!(heat.about.starts_with("Experimental"));
+        for key in ["heat_haze", "antilag2"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
 }
