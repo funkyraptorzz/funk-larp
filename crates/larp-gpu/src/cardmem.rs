@@ -87,6 +87,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -244,6 +245,17 @@ fn refresh_look(l: &mut Look) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// Sample after a large allocation without resetting this frame's placement accounting.
+pub(crate) fn fresh_figures() -> Option<Figures> {
+    let host = crate::host::host_if_initialized()?;
+    let asked = ASKED.load(Relaxed);
+    host.video_memory().map(|[system, used, ..]| Figures {
+        budget: if asked == 0 { system } else { system.min(asked) },
+        system,
+        used,
+    })
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the

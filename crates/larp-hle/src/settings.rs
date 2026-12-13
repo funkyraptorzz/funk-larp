@@ -254,6 +254,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
+    } else if s.target == Target::RayReconstruction {
+        [var, "LARP_RAY_RECONSTRUCTION"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
     } else {
         std::env::var(var).ok()?
     };
@@ -338,7 +342,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameCap | Target::FramePacing => {
             Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value))
         }
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -380,6 +384,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(f64::from(larp_gpu::dlss::DEFAULT_SCALE))),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::ColorPreset => larp_gpu::planes::ask_color_preset(value.unwrap_or(0.0) as u32),
         Target::ColorTemperature => larp_gpu::planes::ask_color_temperature(value.unwrap_or(0.0)),
@@ -449,6 +454,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::ColorPreset
         | Target::ColorTemperature
@@ -1031,6 +1037,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1086,6 +1093,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1328,8 +1336,9 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env, file,
-        get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state, test_globals,
+        CONFIRM, LEFT, LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, RIGHT, State, TOGGLE,
+        applying, asking, env, file, get, input_with_state, legacy_ui_size, lod_hold, lod_say, menu,
+        ours, parse, put, state, test_globals,
     };
 
     fn lod_setting() -> &'static Setting {
@@ -1672,5 +1681,49 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
+        let _globals = test_globals();
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
+        let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\nray_reconstruction = off\n";
+        let off = parse(def, "off").unwrap();
+        let on = parse(def, "on").unwrap();
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(contents),
+            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+        ours(def.target, Some(0.0));
+
+        let press = |action| {
+            assert!(input_with_state(action, 0, &[]));
+            input_with_state(0, 0, &[]);
+        };
+        press(TOGGLE);
+        press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        assert!(larp_gpu::rr::asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, on);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
+
+        press(CONFIRM);
+        press(LEFT);
+        press(CONFIRM);
+        assert!(!larp_gpu::rr::asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, off);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
+
+        press(TOGGLE);
+        *state() = None;
+        larp_gpu::rr::ask(None);
+        std::fs::remove_file(path).unwrap();
     }
 }

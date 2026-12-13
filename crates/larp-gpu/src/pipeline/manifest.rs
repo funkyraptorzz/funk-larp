@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 40] = [
+const RUNTIME_ONLY: [&str; 44] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -110,12 +110,17 @@ const RUNTIME_ONLY: [&str; 40] = [
     // The performance overlay: drawn with its own pipeline
     // (`crate::overlay::perf`), made outside the blob cache.
     "LARP_PERF_OVERLAY",
+    // Ray Reconstruction runtime switches (`crate::rr`, `crate::dlss`, `apps/larp`).
+    "LARP_RR",
+    "LARP_RAY_RECONSTRUCTION",
+    "LARP_DLSS_KEEP_SR",
+    "LARP_TITLE_DENOISERS",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
-/// controller's haptics, triggers, lightbar and touchpad (`gameinput`), and
-/// the overlay panels' look (`crate::overlay`), none of which reaches a
-/// pipeline's description.
-const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_"];
+/// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
+/// the overlay panels' look (`crate::overlay`), and Ray Reconstruction
+/// tuning (`crate::rr`), none of which reaches a pipeline's description.
+const RUNTIME_ONLY_PREFIXES: [&str; 5] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_", "LARP_RR_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,6 +723,12 @@ mod tests {
             ("LARP_STACKS", "1"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_RR", "1"),
+            ("LARP_RAY_RECONSTRUCTION", "1"),
+            ("LARP_RR_FRESH_FRAMES", "2"),
+            ("LARP_RR_PREWARM_SR", "0"),
+            ("LARP_DLSS_KEEP_SR", "0"),
+            ("LARP_TITLE_DENOISERS", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
