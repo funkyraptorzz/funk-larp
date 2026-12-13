@@ -4984,7 +4984,17 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
         }
     }
 
-    // Worst case, full search has to be done
+    // Worst case, full search has to be done.
+    // LARP (Clancy 8ae3a24): from the list a block of allocSize falls in, not from list 0.
+    // A list below it holds only blocks smaller than allocSize, which CheckBlock refuses;
+    // where no larger list had a free block, nextListIndex was left at 0, and a full
+    // heap (a card at its budget) walked every small free block of it on every
+    // allocation. The blocks that could fit are the same, so the result is too.
+    {
+        const UINT32 fitFrom = GetListIndex(allocSize);
+        if (fitFrom > 0 && nextListIndex < fitFrom - 1)
+            nextListIndex = fitFrom - 1;
+    }
     while (++nextListIndex < m_ListsCount)
     {
         nextListBlock = m_FreeList[nextListIndex];

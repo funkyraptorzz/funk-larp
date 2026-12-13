@@ -1172,8 +1172,15 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+        // Released while it was read: the bytes may be anything. The release
+        // found it reading and gave back nothing for it: its bytes are given
+        // back here, or the queue would count them until the next drain and
+        // send the texture thread's uploads to the drain meanwhile (Clancy
+        // da609f0).
         add(READ_RELEASED, 1);
+        if counted != 0 {
+            with_queue(|q| q.bytes = q.bytes.saturating_sub(counted));
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]

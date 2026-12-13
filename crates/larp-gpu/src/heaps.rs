@@ -479,15 +479,19 @@ pub(crate) fn trim_idle_card_spare() {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
-        let mut pools = pools();
-        pools[Kind::Card as usize]
-            .heaps
-            .iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
+    // The tiles' heaps' spare too (Clancy `SPARE_TRIM`): on a small card a
+    // 4 MiB heap held empty is memory the textures want as well.
+    for kind in [Kind::Card, Kind::CardTilesFixed] {
+        let released = {
+            let mut pools = pools();
+            pools[kind as usize]
+                .heaps
+                .iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
+                .and_then(Option::take)
+        };
+        release(kind, released);
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
