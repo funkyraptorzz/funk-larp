@@ -224,6 +224,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Whether the console pixel program can discard/kill pixels (`DB_SHADER_CONTROL` bit 6).
+    pub(crate) kills: bool,
     /// The host DXIL (`host.dxil` moved here once final, [`Translated::store_dxil`]):
     /// let go after warm-up ([`shed_dxil`]) and read again on demand
     /// ([`Shader::dxil_bytes`]).
@@ -250,6 +252,7 @@ impl Translated {
             stores_images: false,
             threads: None,
             replaced,
+            kills: false,
             dxil: Mutex::new(None),
         };
         t.store_dxil();
@@ -683,6 +686,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         stores_images: false,
         threads: None,
         replaced: false,
+        kills: false,
         dxil: Mutex::new(None),
     };
     // (no container: never let go, [`Shader::shed_dxil_if_safe_for`])
@@ -755,6 +759,9 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let kills = programs.iter().any(|p| {
+        matches!(p.io, larp_shader::native::StageIo::Ps { db_shader_control, .. } if db_shader_control & (1 << 6) != 0)
+    });
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -769,7 +776,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None) }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, kills, dxil: Mutex::new(None) }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
