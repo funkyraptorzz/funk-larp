@@ -280,6 +280,9 @@ impl Source for Scripted {
         self.advance();
         Some(self.over(host.unwrap_or_default()))
     }
+    fn pad_kind(&self, slot: usize) -> super::PadKind {
+        self.host.pad_kind(slot)
+    }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
