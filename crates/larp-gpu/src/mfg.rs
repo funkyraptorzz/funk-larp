@@ -191,6 +191,83 @@ fn detect_arch_dxgi() -> Arch {
     fallback.unwrap_or(Arch::Other)
 }
 
+/// What DXGI says about the adapter the game is likely to run on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub name: String,
+    /// PCI vendor id (`0x10DE` NVIDIA, `0x1002` AMD, `0x8086` Intel).
+    pub vendor_id: u32,
+    /// `DedicatedVideoMemory` in bytes; 0 when the adapter reports none.
+    pub dedicated_vram_bytes: u64,
+}
+
+fn adapter_info(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> Option<AdapterInfo> {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE};
+
+    let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    if (desc.Flags & skip_flags) != 0 {
+        return None;
+    }
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    Some(AdapterInfo {
+        name: String::from_utf16_lossy(&desc.Description[..len]),
+        vendor_id: desc.VendorId,
+        dedicated_vram_bytes: desc.DedicatedVideoMemory as u64,
+    })
+}
+
+/// The first hardware adapter in DXGI's high-performance order (the order the
+/// host device is chosen in), without creating a D3D12 device. `None` if DXGI
+/// cannot say.
+pub fn probe_adapter() -> Option<AdapterInfo> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+    };
+
+    // SAFETY: standard DXGI factory creation and high-performance GPU enumeration.
+    if let Ok(factory6) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        for index in 0..32 {
+            // SAFETY: enumerating adapter indices sequentially on a live factory.
+            let Ok(adapter) = (unsafe {
+                factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            }) else {
+                break;
+            };
+            // SAFETY: querying the adapter descriptor on a live adapter.
+            if let Some(info) = unsafe { adapter.GetDesc1() }.ok().and_then(|d| adapter_info(&d)) {
+                return Some(info);
+            }
+        }
+    }
+
+    // SAFETY: standard DXGI factory creation and adapter enumeration.
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    for index in 0..32 {
+        // SAFETY: enumerating adapter indices sequentially on a live factory.
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        // SAFETY: querying the adapter descriptor on a live adapter.
+        if let Some(info) = unsafe { adapter.GetDesc1() }.ok().and_then(|d| adapter_info(&d)) {
+            return Some(info);
+        }
+    }
+    None
+}
+
+/// Whether the process runs under Wine/Proton.
+pub fn under_wine() -> bool {
+    crate::host::on_wine()
+}
+
 /// Records the host D3D12 device adapter's architecture, overriding earlier DXGI enumeration.
 pub fn set_device_adapter(luid: windows::Win32::Foundation::LUID) {
     use windows::Win32::Graphics::Dxgi::{
