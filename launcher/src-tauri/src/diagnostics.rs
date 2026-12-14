@@ -113,7 +113,7 @@ fn mask_after(text: &str, find: &str, keep: usize) -> String {
 }
 
 /// The end of a file, however large it is.
-fn tail_bytes(path: &Path, max: u64) -> Option<String> {
+pub fn tail_bytes(path: &Path, max: u64) -> Option<String> {
     let mut file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(max))).ok()?;

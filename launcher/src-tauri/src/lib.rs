@@ -1,12 +1,19 @@
 //! The Funk Launcher's commands. The page only names things (a setting, a
 //! fork, a listed backup); paths and process arguments are decided here.
 
+mod advanced;
 mod config;
+mod controls;
+mod crash;
 mod diagnostics;
 mod launch;
+mod mods;
 mod paths;
+mod pcsetup;
 mod preflight;
 mod process;
+mod release;
+mod runtimes;
 mod saves;
 #[cfg(test)]
 mod testutil;
@@ -60,6 +67,10 @@ struct App {
     work: Mutex<Option<Undo>>,
     /// The game was started and its script has not ended.
     launched: AtomicBool,
+    /// How the last run ended, until the page dismisses it.
+    last_exit: Mutex<Option<crash::Diagnosis>>,
+    /// A runtime download or a release install is running.
+    installing: AtomicBool,
 }
 
 impl App {
@@ -140,6 +151,8 @@ fn apply(app: &App, changes: &[(String, String)], console: Option<&str>) -> Resu
 #[derive(Serialize)]
 struct Settings {
     fields: &'static [config::Field],
+    /// Where a build may not know a setting: its `larp.exe` does not name it.
+    engine_unknown: Vec<&'static str>,
     presets: &'static [config::Preset],
     values: BTreeMap<String, String>,
     unsupported: Vec<&'static str>,
@@ -165,11 +178,18 @@ struct Snapshot {
     commands: Vec<String>,
     settings: Settings,
     error: Option<String>,
+    /// Startup progress of a running game.
+    progress: Option<crash::Progress>,
+    /// How the last run ended, if it did not end cleanly.
+    last_exit: Option<crash::Diagnosis>,
+    installed_release: Option<String>,
+    installing: bool,
 }
 
 fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String>) {
     let mut settings = Settings {
-        fields: config::FIELDS,
+        fields: config::all_fields(),
+        engine_unknown: Vec::new(),
         presets: config::PRESETS,
         values: BTreeMap::new(),
         unsupported: Vec::new(),
@@ -184,7 +204,7 @@ fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String
     let defaults = script_defaults(install);
     let files = install.files();
     if !defaults.is_empty() {
-        settings.unsupported = config::FIELDS
+        settings.unsupported = config::all_fields()
             .iter()
             .filter(|f| f.file == FileKind::Options && !defaults.contains_key(f.key))
             .map(|f| f.key)
@@ -197,6 +217,12 @@ fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String
                 .collect();
         }
     }
+    // A setting only newer builds have: the key must be in this build's own table.
+    let exe = install.bin().join("larp.exe");
+    settings.engine_unknown = ["frame_warp"]
+        .into_iter()
+        .filter(|k| advanced::exe_knows_key(&exe, k) == Some(false))
+        .collect();
     let error = match files.values(&defaults) {
         Ok(values) => {
             settings.preset = config::detect_preset(&values, settings.console);
@@ -244,7 +270,20 @@ fn snapshot(app: State<'_, App>) -> Snapshot {
             .unwrap_or_default(),
         settings,
         error: error.or(settings_error),
+        progress: app.running().then(|| current_progress(&app.env)),
+        last_exit: app
+            .last_exit
+            .lock()
+            .ok()
+            .and_then(|e| e.clone()),
+        installed_release: install.as_ref().and_then(|i| release::installed_version(&i.root)),
+        installing: app.installing.load(Ordering::SeqCst),
     }
+}
+
+fn current_progress(env: &Env) -> crash::Progress {
+    let text = diagnostics::tail_bytes(&env.log_file(), 256 * 1024).unwrap_or_default();
+    crash::progress_from(&text)
 }
 
 #[derive(Serialize)]
@@ -327,8 +366,10 @@ fn apply_preset(app: State<'_, App>, id: String) -> Result<(), String> {
 #[tauri::command(async)]
 fn reset_settings(app: State<'_, App>) -> Result<(), String> {
     let defaults = script_defaults(&app.install()?);
-    let changes: Vec<(String, String)> = config::FIELDS
+    // Folder settings are left alone: resetting them would point the game away from saves.
+    let changes: Vec<(String, String)> = config::all_fields()
         .iter()
+        .filter(|f| !f.free)
         .filter(|f| {
             f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key)
         })
@@ -490,12 +531,25 @@ struct GameState {
     exit_code: Option<i32>,
 }
 
+/// Remembers how the game ended, so the page can explain it.
+fn record_exit(app: &App, code: i32) {
+    let log = diagnostics::tail_bytes(&app.env.log_file(), 256 * 1024).unwrap_or_default();
+    let log = diagnostics::redact(&log, &app.env.user_profile);
+    let diagnosis = crash::diagnose(code, &log);
+    if let Ok(mut last) = app.last_exit.lock() {
+        *last = (!diagnosis.clean).then_some(diagnosis);
+    }
+}
+
 /// Waits for a started script and tells the page how it ended.
 fn watch_child(handle: AppHandle, mut child: Child) {
     std::thread::spawn(move || {
         let exit_code = child.wait().ok().and_then(|s| s.code());
         let app = handle.state::<App>();
         app.launched.store(false, Ordering::SeqCst);
+        if let Some(code) = exit_code {
+            record_exit(&app, code);
+        }
         let _ = handle.emit(
             "game-state",
             GameState {
@@ -749,11 +803,362 @@ fn open_folder(app: State<'_, App>, which: String) -> Result<(), String> {
                 "saves" => install.saves(),
                 "cache" => install.cache,
                 "backups" => install.save_backups(),
+                "controls" => controls::find(&install.root, &install.saves())
+                    .0
+                    .parent()
+                    .map(PathBuf::from)
+                    .ok_or("No controls folder")?,
                 _ => return Err("Unknown folder".into()),
             }
         }
     };
     process::open_folder(&path)
+}
+
+
+// ---------------------------------------------------------------------------
+// Settings folders, Controls, Mods
+// ---------------------------------------------------------------------------
+
+#[tauri::command(async)]
+fn choose_setting_folder(handle: AppHandle, app: State<'_, App>, key: String) -> Result<bool, String> {
+    if !config::field(&key).is_some_and(|f| f.free) {
+        return Err("That setting is not a folder".into());
+    }
+    let Some(dir) = pick_folder(&handle, "Choose a folder") else {
+        return Ok(false);
+    };
+    apply(&app, &[(key, dir.to_string_lossy().into_owned())], None)?;
+    Ok(true)
+}
+
+#[tauri::command(async)]
+fn dismiss_exit(app: State<'_, App>) {
+    if let Ok(mut last) = app.last_exit.lock() {
+        *last = None;
+    }
+}
+
+fn controls_file(app: &App) -> Result<(PathBuf, PathBuf), String> {
+    let install = app.install()?;
+    let (path, _) = controls::find(&install.root, &install.saves());
+    let backups = install.root.join("launcher-backups").join("controls");
+    Ok((path, backups))
+}
+
+#[tauri::command(async)]
+fn controls_state(app: State<'_, App>) -> Result<controls::State, String> {
+    let (path, _) = controls_file(&app)?;
+    controls::state(&path)
+}
+
+#[tauri::command(async)]
+fn controls_apply(
+    app: State<'_, App>,
+    changes: Vec<(String, String)>,
+    profile: Option<String>,
+) -> Result<controls::State, String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing controls".into());
+    }
+    let (path, backups) = controls_file(&app)?;
+    controls::apply(&path, &backups, &changes, profile.as_deref())?;
+    controls::state(&path)
+}
+
+#[tauri::command(async)]
+fn controls_preset(app: State<'_, App>, id: String) -> Result<controls::State, String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing controls".into());
+    }
+    let (path, backups) = controls_file(&app)?;
+    let changes = controls::preset(&id)?;
+    controls::apply(&path, &backups, &changes, Some(&id))?;
+    controls::state(&path)
+}
+
+#[tauri::command(async)]
+fn mods_list(app: State<'_, App>) -> Result<mods::List, String> {
+    let install = app.install()?;
+    Ok(mods::list(&install.root, &app.env.local_appdata))
+}
+
+#[tauri::command(async)]
+fn mod_toggle(app: State<'_, App>, path: PathBuf, enabled: bool) -> Result<mods::List, String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing mods".into());
+    }
+    let install = app.install()?;
+    mods::set_enabled(&install.root, &app.env.local_appdata, &path, enabled)?;
+    Ok(mods::list(&install.root, &app.env.local_appdata))
+}
+
+#[tauri::command(async)]
+fn mod_remove(app: State<'_, App>, path: PathBuf) -> Result<mods::List, String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing mods".into());
+    }
+    let install = app.install()?;
+    mods::remove(&install.root, &app.env.local_appdata, &path)?;
+    Ok(mods::list(&install.root, &app.env.local_appdata))
+}
+
+#[tauri::command(async)]
+fn mod_install(handle: AppHandle, app: State<'_, App>) -> Result<Option<mods::List>, String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing mods".into());
+    }
+    let install = app.install()?;
+    let Some(file) = handle
+        .dialog()
+        .file()
+        .set_title("Choose a mod (.dll or .asi)")
+        .add_filter("Mods", &["dll", "asi"])
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+    else {
+        return Ok(None);
+    };
+    mods::install(&install.root, &file)?;
+    Ok(Some(mods::list(&install.root, &app.env.local_appdata)))
+}
+
+#[tauri::command(async)]
+fn open_mods_folder(app: State<'_, App>) -> Result<(), String> {
+    let install = app.install()?;
+    let dir = install.root.join("mods");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    process::open_folder(&dir)
+}
+
+// ---------------------------------------------------------------------------
+// PC Setup
+// ---------------------------------------------------------------------------
+
+fn pc_context<R>(app: &App, f: impl FnOnce(&pcsetup::Context) -> R) -> Result<R, String> {
+    let install = app.install()?;
+    let console = app.prefs().console();
+    let values = install.files().values(&script_defaults(&install)).unwrap_or_default();
+    let texture = values.get("texture_quality").cloned().unwrap_or_default();
+    let cx = pcsetup::Context {
+        root: &install.root,
+        cache: &install.cache,
+        game_dir: paths::read_game_dir(&install.root).map(|g| install.root.join(g)),
+        console,
+        texture: &texture,
+        running: app.running(),
+    };
+    Ok(f(&cx))
+}
+
+#[tauri::command(async)]
+fn pc_checks(app: State<'_, App>) -> Result<Vec<pcsetup::Check>, String> {
+    pc_context(&app, pcsetup::run_checks)
+}
+
+#[tauri::command(async)]
+fn pc_fix(app: State<'_, App>, id: String) -> Result<String, String> {
+    pc_context(&app, |cx| pcsetup::apply(&id, cx))?
+}
+
+// ---------------------------------------------------------------------------
+// Runtimes and releases
+// ---------------------------------------------------------------------------
+
+/// Marks a long download so two never run together.
+struct Busy<'a>(&'a AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn take(flag: &'a AtomicBool) -> Result<Busy<'a>, String> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "A download or an update is already running".to_owned())?;
+        Ok(Busy(flag))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command(async)]
+fn runtime_status(app: State<'_, App>) -> Vec<runtimes::Status> {
+    runtimes::list(app.install().ok().map(|i| i.bin()).as_deref())
+}
+
+#[tauri::command(async)]
+fn runtime_install(
+    handle: AppHandle,
+    app: State<'_, App>,
+    id: Option<String>,
+) -> Result<Vec<runtimes::Status>, String> {
+    let _busy = Busy::take(&app.installing)?;
+    let bin = app.install()?.bin();
+    let mut report = |p: runtimes::Progress| {
+        let _ = handle.emit("runtime-progress", p);
+    };
+    runtimes::install(&bin, id.as_deref(), &mut report)?;
+    Ok(runtimes::list(Some(&bin)))
+}
+
+#[tauri::command(async)]
+fn runtime_import(
+    handle: AppHandle,
+    app: State<'_, App>,
+    id: String,
+) -> Result<Option<Vec<runtimes::Status>>, String> {
+    let _busy = Busy::take(&app.installing)?;
+    let bin = app.install()?.bin();
+    let Some(files) = handle
+        .dialog()
+        .file()
+        .set_title("Choose the downloaded files")
+        .blocking_pick_files()
+    else {
+        return Ok(None);
+    };
+    let files: Vec<PathBuf> = files.into_iter().filter_map(|f| f.into_path().ok()).collect();
+    let mut report = |p: runtimes::Progress| {
+        let _ = handle.emit("runtime-progress", p);
+    };
+    runtimes::import(&bin, &id, &files, &mut report)?;
+    Ok(Some(runtimes::list(Some(&bin))))
+}
+
+#[tauri::command(async)]
+fn runtime_import_latewarp(
+    handle: AppHandle,
+    app: State<'_, App>,
+) -> Result<Option<String>, String> {
+    let _busy = Busy::take(&app.installing)?;
+    let bin = app.install()?.bin();
+    let Some(file) = handle
+        .dialog()
+        .file()
+        .set_title("Choose nvngx_latewarp.dll")
+        .add_filter("DLL", &["dll"])
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+    else {
+        return Ok(None);
+    };
+    let mut report = |p: runtimes::Progress| {
+        let _ = handle.emit("runtime-progress", p);
+    };
+    runtimes::import_latewarp(&bin, &file, &mut report).map(Some)
+}
+
+#[derive(Serialize)]
+struct Releases {
+    installed: Option<String>,
+    /// The newest release when it is newer than the installed one.
+    update: Option<String>,
+    list: Vec<release::Release>,
+    history: release::History,
+    rollback: Option<release::HistoryEntry>,
+    error: Option<String>,
+}
+
+fn releases_of(app: &App, list: Result<Vec<release::Release>, String>) -> Result<Releases, String> {
+    let install = app.install()?;
+    let (list, error) = match list {
+        Ok(l) => (l, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let installed = release::installed_version(&install.root);
+    let update = list
+        .iter()
+        .find(|r| !r.prerelease)
+        .filter(|r| installed.as_deref().is_some_and(|i| release::is_newer(i, &r.tag)))
+        .map(|r| r.tag.clone());
+    Ok(Releases {
+        installed,
+        update,
+        list,
+        history: release::history(&install.root),
+        rollback: release::rollback_target(&install.root),
+        error,
+    })
+}
+
+#[tauri::command(async)]
+fn release_check(app: State<'_, App>) -> Result<Releases, String> {
+    releases_of(&app, release::fetch())
+}
+
+/// Installs, updates or repairs from a release: download, verify, apply.
+#[tauri::command(async)]
+fn release_install(
+    handle: AppHandle,
+    app: State<'_, App>,
+    tag: String,
+    action: String,
+) -> Result<Releases, String> {
+    let action = match action.as_str() {
+        "install" | "update" | "repair" => action,
+        _ => return Err("Unknown action".into()),
+    };
+    let _busy = Busy::take(&app.installing)?;
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing the install".into());
+    }
+    let install = app.install()?;
+    let list = release::fetch()?;
+    let chosen = list
+        .iter()
+        .find(|r| r.tag == tag)
+        .ok_or("That release is not in the list")?;
+    let dir = app.env.funk_local().join("downloads").join(format!(
+        "{}-{}",
+        chosen.tag.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_"),
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut report = |p: release::Progress| {
+        let _ = handle.emit("release-progress", p);
+    };
+    let result = release::download(chosen, &dir, &mut report).and_then(|zip| {
+        let _ = handle.emit(
+            "release-progress",
+            release::Progress {
+                stage: "apply",
+                message: "Installing".into(),
+                bytes: 0,
+                total: None,
+            },
+        );
+        let launcher_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(PathBuf::from));
+        release::apply_zip(&install.root, &zip, &chosen.tag, &action, launcher_dir.as_deref())
+    });
+    let _ = fs::remove_dir_all(&dir);
+    result?;
+    releases_of(&app, Ok(list))
+}
+
+#[tauri::command(async)]
+fn release_rollback(app: State<'_, App>) -> Result<Releases, String> {
+    let _busy = Busy::take(&app.installing)?;
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game before changing the install".into());
+    }
+    let install = app.install()?;
+    release::rollback(&install.root)?;
+    releases_of(&app, release::fetch())
+}
+
+#[tauri::command(async)]
+fn release_history(app: State<'_, App>) -> Result<release::History, String> {
+    Ok(release::history(&app.install()?.root))
 }
 
 #[tauri::command(async)]
@@ -768,6 +1173,9 @@ fn watch_processes(handle: AppHandle) {
         loop {
             let app = handle.state::<App>();
             let now = app.running();
+            if now {
+                let _ = handle.emit("launch-progress", current_progress(&app.env));
+            }
             if now != was {
                 was = now;
                 let _ = handle.emit(
@@ -778,9 +1186,41 @@ fn watch_processes(handle: AppHandle) {
                     },
                 );
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(if now { 1 } else { 2 }));
         }
     });
+}
+
+/// A second copy asks the first one to show itself and ends. True when this is the second.
+#[cfg(windows)]
+fn single_instance_taken() -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::w;
+    // SAFETY: plain Win32 calls with constant names; the mutex handle is kept for the process lifetime.
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\FunkLauncherSingleInstance")) else {
+            return false;
+        };
+        // Never closed: the mutex lives as long as the process.
+        let _ = handle;
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        if let Ok(hwnd) = FindWindowW(None, w!("Funk Launcher")) {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn single_instance_taken() -> bool {
+    false
 }
 
 pub fn run() {
@@ -796,8 +1236,26 @@ pub fn run() {
             prefs: Mutex::new(prefs),
             work: Mutex::new(None),
             launched: AtomicBool::new(false),
+            last_exit: Mutex::new(None),
+            installing: AtomicBool::new(false),
         })
         .setup(|app| {
+            if let Ok(exe) = std::env::current_exe() {
+                release::finish_launcher_swap(&exe);
+            }
+            // One window per user, and a profile folder of its own so a fast relaunch
+            // never meets a WebView2 still holding the old one.
+            if single_instance_taken() {
+                std::process::exit(0);
+            }
+            let data = app.state::<App>().env.funk_local().join("webview2");
+            let _ = fs::create_dir_all(&data);
+            let config = app.config().app.windows.first().cloned();
+            if let Some(config) = config {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                    .data_directory(data)
+                    .build()?;
+            }
             watch_processes(app.handle().clone());
             Ok(())
         })
@@ -831,6 +1289,26 @@ pub fn run() {
             open_release,
             open_folder,
             set_motion_paused,
+            choose_setting_folder,
+            dismiss_exit,
+            controls_state,
+            controls_apply,
+            controls_preset,
+            mods_list,
+            mod_toggle,
+            mod_remove,
+            mod_install,
+            open_mods_folder,
+            pc_checks,
+            pc_fix,
+            runtime_status,
+            runtime_install,
+            runtime_import,
+            runtime_import_latewarp,
+            release_check,
+            release_install,
+            release_rollback,
+            release_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Funk Launcher");

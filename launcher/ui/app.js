@@ -29,8 +29,8 @@ function render(){
  $('nav').innerHTML=screens.map((s,i)=>`<button data-do="go:${s}" aria-label="${labels[i]}" title="${labels[i]} (Alt+${i+1})" ${s===S.page?'aria-current="page"':''}>${icon(s==='home'?'play':s)}${labels[i]}</button>`).join('');
  $('#footlinks').innerHTML=btn('open:root','Open folder','folder','link',false,'Open folder')+btn('classic','Classic .cmd','cmd','link',false,'Classic .cmd mode')+btn('about','About','info','preview',false,'About and shortcuts');
  $('#build').innerHTML=`<button class="link mono" data-do="copybuild" title="Copy build folder name"><span class="buildname">${esc(S.snap.build)}</span>${icon('copy')}</button>`;
- $('#launchinfo').innerHTML=launchInfo();
- view.innerHTML=({home,settings,saves,benchmarks,updates})[S.page]();
+ $('#launchinfo').innerHTML=launchInfo()+(S.snap.running?progressBar():'');
+ view.innerHTML=({home,settings,controls,mods:modsView,saves,benchmarks,updates})[S.page]();
  if(S.page==='settings'){
   const tabs=view.querySelector('.tabs'),active=tabs.querySelector('.active');
   tabs.scrollLeft=active.offsetLeft-tabs.offsetLeft-(tabs.clientWidth-active.offsetWidth)/2
@@ -54,10 +54,13 @@ function recheck(){
 async function load(page){
  const put=async(key,cmd)=>{const r=await call(cmd);if(r.ok){S[key]=r.value;render()}};
  if(page==='saves'&&S.snap.root)await put('saves','scan_saves');
+ if(page==='controls'&&S.snap.root)await put('controls','controls_state');
+ if(page==='mods'&&S.snap.root)await put('mods','mods_list');
  if(page==='benchmarks'||page==='updates')await put('diag','diagnostics_report');
+ if(page==='benchmarks'&&S.snap.root)await put('pc','pc_checks');
  if(page==='updates'){
-  if(S.snap.root)await put('builds','local_builds');
-  if(!S.releases||S.releases.error)await put('releases','check_updates')
+  if(S.snap.root){await put('builds','local_builds');await put('rt','runtime_status')}
+  if(!S.rel||S.rel.error)await put('rel','release_check')
  }
 }
 function go(page){S.page=page;if(dlg.open)dlg.close();render();scrollTo(0,0);load(page)}
@@ -113,7 +116,7 @@ async function saveAction(cmd,args,done){
 async function copyText(text){try{await navigator.clipboard.writeText(text);toast('Copied to clipboard')}catch{modal('Copy text','<pre>'+esc(text)+'</pre>')}}
 function about(){
  modal('Funk Launcher '+(S.snap?.version||''),`<p>Starts FUNK through its own launch script, edits options.ini and settings.ini, and backs up saves before it changes them.</p>
- <div class="stack"><div class="spread">Play<kbd>Enter</kbd></div><div class="spread">Switch view<kbd>Alt + 1–5</kbd></div><div class="spread">Pause or resume motion<kbd>M</kbd></div><div class="spread">Shortcuts<kbd>?</kbd></div></div>`)
+ <div class="stack"><div class="spread">Play<kbd>Enter</kbd></div><div class="spread">Switch view<kbd>Alt + 1–7</kbd></div><div class="spread">Pause or resume motion<kbd>M</kbd></div><div class="spread">Shortcuts<kbd>?</kbd></div></div>`)
 }
 
 document.addEventListener('click',async e=>{
@@ -145,6 +148,29 @@ document.addEventListener('click',async e=>{
  case 'dorestore':saveAction('restore_saves',{id:arg},b=>b?'Restored · Previous set kept in backup '+b:'Restored');break;
  case 'repair':runFile('setup-runtime.cmd','Setup is running in its own window.');break;
  case 'fixheap':runFile('fix-nvidia-crash.cmd','Follow the fix window, then choose Check again.');break;
+ case 'bind':capture(arg,'replace');break;
+ case 'bindadd':capture(arg,'add');break;
+ case 'bindclear':bindWrite(arg,'none');break;
+ case 'bindreset':{const b=S.controls.binds.find(x=>x.key===arg);bindWrite(arg,S.controls.profile==='classic'?b.classic:b.modern);break}
+ case 'ctlpreset':{const r=await call('controls_preset',{id:arg});if(r.ok){S.controls=r.value;render();toast(arg[0].toUpperCase()+arg.slice(1)+' layout applied · Backup kept')}break}
+ case 'modfolder':call('open_mods_folder');break;
+ case 'modinstall':{const r=await call('mod_install');if(r.ok&&r.value){S.mods=r.value;render();toast('Mod added, turned off · Turn it on when you trust it')}break}
+ case 'modtoggle':{const x=S.mods.mods[Number(arg)],r=await call('mod_toggle',{path:x.path,enabled:!x.enabled});if(r.ok){S.mods=r.value;render()}break}
+ case 'modask':{const x=S.mods.mods[Number(arg)];modal('Remove '+x.name+'?','<p>The file moves to a <code>.removed</code> folder beside it. Nothing is deleted.</p>',btn('modremove:'+arg,'Remove','close','primary'),'Cancel');break}
+ case 'modremove':{const x=S.mods.mods[Number(arg)];dlg.close();const r=await call('mod_remove',{path:x.path});if(r.ok){S.mods=r.value;render();toast('Removed '+x.name)}break}
+ case 'pcrefresh':S.pc=null;render();load('benchmarks');break;
+ case 'pcask':askFix(arg);break;
+ case 'pcfix':{dlg.close();S.busy=true;render();const r=await call('pc_fix',{id:arg});S.busy=false;if(r.ok)toast(r.value||'Done');S.check=null;await refresh();recheck();S.pc=null;load('benchmarks');break}
+ case 'rt':case 'rtall':{S.rbusy=true;S.rprog={message:'Starting',bytes:0};render();const r=await call('runtime_install',{id:act==='rt'?arg:null});S.rbusy=false;S.rprog=null;if(r.ok){S.rt=r.value;toast('Runtime libraries verified')}S.check=null;await refresh();recheck();break}
+ case 'rtlate':{const r=await call('runtime_import_latewarp');if(r.ok&&r.value){modal('nvngx_latewarp.dll imported',`<p>NVIDIA-signed file placed in bin\\. SHA-256:</p><pre>${esc(r.value)}</pre>`);load('updates')}break}
+ case 'relcheck':S.rel=null;render();load('updates');break;
+ case 'relnotes':{const r=S.rel.list[Number(arg)];modal(r.name||r.tag,`<pre>${esc(r.notes||'No notes.')}</pre>`,btn('release:'+arg,'Open page','arrow'));break}
+ case 'relask':{const [i,a]=arg.split(':');relAsk(Number(i),a);break}
+ case 'reldo':{const [i,a]=arg.split(':');dlg.close();S.relbusy=true;S.relprog={message:'Starting',bytes:0};render();const r=await call('release_install',{tag:S.rel.list[Number(i)].tag,action:a});S.relbusy=false;S.relprog=null;if(r.ok){S.rel=r.value;toast('Done · Your saves and settings were not touched')}S.check=null;await refresh();recheck();break}
+ case 'rollask':modal('Roll back?','<p>Puts back the files the last change replaced and removes the ones it added. Your saves and settings are not touched.</p>',btn('rolldo','Roll back','clock','primary'),'Cancel');break;
+ case 'rolldo':{dlg.close();S.relbusy=true;render();const r=await call('release_rollback');S.relbusy=false;if(r.ok){S.rel=r.value;toast('Rolled back')}await refresh();recheck();break}
+ case 'pickfolder':{const r=await call('choose_setting_folder',{key:arg});if(r.ok&&r.value)refresh();break}
+ case 'setdefault':change('set_setting',{key:arg,value:'default'});break;
  case 'recheck':S.check=null;render();recheck();break;
  case 'log':showLog();break;
  case 'support':{S.busy=true;render();const r=await call('export_support_zip');S.busy=false;render();if(r.ok)modal('Support ZIP created',`<p>Review it before sharing. File names and other details may remain.</p><pre>${esc(r.value)}</pre>`);break}
@@ -152,7 +178,7 @@ document.addEventListener('click',async e=>{
  case 'pickkit':{const r=await call('choose_bench_kit');if(r.ok&&r.value){S.cmd=null;load('benchmarks')}break}
  case 'runbench':{const r=await call('run_benchmark',{path:S.cmd});if(r.ok)toast('Benchmark started in its own window.');break}
  case 'releases':S.releases=null;render();load('updates');break;
- case 'release':call('open_release',{url:S.releases.releases[Number(arg)].html_url});break;
+ case 'release':call('open_release',{url:(S.rel?.list||[])[Number(arg)]?.html_url});break;
  case 'use':{const r=await call('use_build',{path:S.builds[Number(arg)].path});if(r.ok){S.check=null;await refresh();recheck();load('updates');toast('Build switched · Saves stay where they are')}break}
  case 'classic':modal('Classic .cmd mode','<p>Run one of the install folder’s command files in its own console.</p>'+S.snap.commands.map((n,i)=>row('<code>'+esc(n)+'</code>','',btn('cmdfile:'+i,'Run','','link',false,'',S.snap.running))).join('')+(S.snap.commands.length?'':'<p>No .cmd files in the install folder.</p>'),btn('open:root','Open folder','folder'));break;
  case 'cmdfile':runFile(S.snap.commands[Number(arg)],'Started '+S.snap.commands[Number(arg)]);break;
@@ -163,21 +189,38 @@ document.addEventListener('click',async e=>{
   break}
  }
 });
+document.addEventListener('input',e=>{
+ if(!('find' in e.target.dataset))return;
+ S.q=e.target.value;const at=e.target.selectionStart;render();
+ const f=document.querySelector('[data-find]');f?.focus();f?.setSelectionRange(at,at)
+});
 document.addEventListener('change',e=>{
+ if(e.target.dataset.ctl){
+  const o=S.controls.options.find(x=>x.key===e.target.dataset.ctl),v=Number(e.target.value);
+  if(!Number.isFinite(v)||v<o.min||v>o.max){toast(`${o.label}: use ${o.min} to ${o.max}`);e.target.value=o.value;return}
+  return void bindWrite(o.key,String(v))
+ }
  const key=e.target.dataset.key,value=e.target.value;if(!key)return;
  if(key==='resolution'&&value==='custom'){
   render();modal('Custom resolution',`<p>Enter width × height from 1280×720 to 7680×4320.</p><label>Output size<input id="size" value="${esc(S.snap.settings.values.resolution)}" maxlength="11"></label><p class="bad" role="alert" id="invalid"></p>`,btn('size','Apply','','primary'),'Cancel');$('#size').select();return
  }
  if(key==='cmd'){S.cmd=value;return}
+ if(key.startsWith('ctl:'))return void bindWrite(key.slice(4),value);
  if(key==='console')change('set_console',{console:value});
  else if(key==='preset')value==='custom'?go('settings'):change('apply_preset',{id:value},'Preset applied');
  else change('set_setting',{key,value})
 });
 document.addEventListener('keydown',e=>{
+ if(cap.key&&dlg.open){
+  if(e.key==='Escape')return;
+  e.preventDefault();e.stopPropagation();
+  if(!e.repeat)takeBinding(tokenOf(e));
+  return
+ }
  if(e.repeat)return;
  if(dlg.open){if(e.key==='Enter'&&e.target.id==='size'){e.preventDefault();dlg.querySelector('[data-do="size"]').click()}return}
  if(e.target.matches?.('input,select,textarea'))return;
- if(e.altKey&&/^[1-5]$/.test(e.key)){e.preventDefault();go(screens[+e.key-1]);return}
+ if(e.altKey&&/^[1-7]$/.test(e.key)){e.preventDefault();go(screens[+e.key-1]);return}
  if(e.ctrlKey||e.altKey||e.metaKey)return;
  if(e.key==='?')about();
  if(e.key==='Enter'&&S.page==='home'&&!e.target.closest?.('button')){e.preventDefault();play()}
@@ -202,9 +245,13 @@ reduced.addEventListener('change',e=>{if(e.matches){paused=true;motion()}});
  await window.__TAURI__.event.listen('game-state',async({payload})=>{
   if(S.snap){S.snap.running=payload.running;render()}
   await refresh();
-  if(payload.exit_code!=null&&payload.exit_code!==0)modal('The game did not exit cleanly',`<p>Exit code ${esc(payload.exit_code)}. The log usually says why.</p>`,btn('log','View log','cmd','primary'));
+  if(payload.exit_code!=null&&S.snap?.last_exit)crashModal(S.snap.last_exit);
   if(!payload.running&&S.page!=='home')load(S.page)
  });
+ const on=(n,f)=>window.__TAURI__.event.listen(n,({payload})=>f(payload));
+ await on('launch-progress',p=>{if(S.snap?.running){S.snap.progress=p;$('#launchinfo').innerHTML=launchInfo()+progressBar()}});
+ await on('runtime-progress',p=>{S.rprog=p;if(S.page==='updates')render()});
+ await on('release-progress',p=>{S.relprog=p;if(S.page==='updates')render()});
  await window.__TAURI__.event.listen('checks-changed',async()=>{await refresh();recheck()});
  await refresh();
  if(!S.snap)return;

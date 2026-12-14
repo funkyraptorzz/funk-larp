@@ -1,8 +1,8 @@
 'use strict';
 // Markup for each view, from the state the Rust commands returned.
-const S={snap:null,check:null,saves:null,diag:null,builds:null,releases:null,page:'home',tab:0,busy:false};
-const screens=['home','settings','saves','benchmarks','updates'];
-const labels=['Play','Settings','Saves','Benchmarks','Updates & Cache'];
+const S={controls:null,mods:null,pc:null,rt:null,rel:null,q:'',snap:null,check:null,saves:null,diag:null,builds:null,releases:null,page:'home',tab:0,busy:false};
+const screens=['home','settings','controls','mods','saves','benchmarks','updates'];
+const labels=['Play','Settings','Controls','Mods','Saves','Diagnostics','Updates & Cache'];
 const groups=['Display & HDR','Performance & Scaling','Graphics & RT','Audio & Input','Advanced'];
 const fmt={dlss:'DLSS',fsr:'FSR',dittosr:'DittoSR',ditto:'DittoSR',ngx:'NGX',streamline:'Streamline',mvfg:'MVFG','2x':'2×','3x':'3×','4x':'4×','5x':'5×','6x':'6×',k:'K',l:'L',j:'J',e:'E',default:'Default',custom:'Custom size…','series-x':'Series X','series-s':'Series S'};
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
@@ -90,7 +90,7 @@ function settings(){
  const set=S.snap.settings,off=S.snap.running||!S.snap.root;
  return `<section class="page"><div class="spread"><h1>Settings</h1><div class="tools">${set.can_undo?btn('undo','Undo','','',false,'',off):''}${btn('import','Load INI','upload','',false,'',off)}${btn('ini:options','View & export','download','',false,'',!S.snap.root)}${btn('defaults','Reset','','',false,'',off)}</div></div>
  <div class="tabs">${groups.map((g,i)=>btn('tab:'+i,g,'',i===S.tab?'active':'')).join('')}</div>
- <div class="settings">${set.fields.filter(f=>f.group===S.tab).map(f=>row(`<span title="${esc(f.note+' · '+f.file+'.ini / '+f.key+' · '+f.when)}">${esc(f.name)}</span>`,esc(lockReason(f.key)||f.hint),control(f.key))).join('')}</div>
+ ${S.tab===4?advancedRows():`<div class="settings">${set.fields.filter(f=>f.group===S.tab).map(f=>row(`<span title="${esc(f.note+' · '+f.file+'.ini / '+f.key+' · '+f.when)}">${esc(f.name)}</span>`,esc(lockReason(f.key)||f.hint+(f.key==='frame_warp'?' Needs nvngx_latewarp.dll.':'')),f.free?folderControl(f):control(f.key))).join('')}</div>`}
  <p class="sub">${off?(S.snap.running?'The game is running. Close it to make changes.':'Choose the install folder to edit settings.'):'Written to options.ini and settings.ini, with a backup of each · Changes apply on next launch.'}</p></section>`
 }
 function saves(){
@@ -128,10 +128,11 @@ function benchmarks(){
  const file=p=>p.split(/[\\/]/).pop().replace(/\.cmd$/i,'');
  const chosen=cmds.includes(S.cmd)?S.cmd:d?.bench_cmd||cmds[0]||'';
  S.cmd=chosen;
- return `<section class="page"><div class="spread"><h1>Benchmarks & diagnostics</h1>${btn('support','Export Support ZIP','download','',false,'',!S.snap.root||S.busy)}</div>
+ return `<section class="page"><div class="spread"><h1>Diagnostics & benchmarks</h1>${btn('support','Export Support ZIP','download','',false,'',!S.snap.root||S.busy)}</div>
  <div class="panel"><div class="group"><div><h2>Benchmark runs</h2><p class="sub">${b?.kit?esc(b.kit):'No activity-bench-kit results found.'}</p></div>
  <div class="tools">${cmds.length?select('cmd','Benchmark command',cmds,chosen,file,'benchcmd')+btn('runbench','Run benchmark','play','primary',false,'',S.snap.running):''}${btn('pickcmd','Choose .cmd','cmd')}${btn('pickkit','Kit folder','folder')}</div></div>
  ${b?.runs.length?`<div class="table runs"><table><thead><tr><th>Run</th><th>Scene</th><th>Avg FPS</th><th>1% Low</th><th>Prep ms</th></tr></thead><tbody>${b.runs.map(r=>`<tr><td>${esc(r.run)}</td><td>${esc(r.scene)}${r.crashed?' <span class="error">crashed</span>':''}</td><td>${esc(r.avg_fps)}</td><td>${esc(r.low1_fps)}</td><td>${esc(r.prep_ms)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="entry muted">${d?'No runs to show.':'Loading…'}</div>`}</div>
+ ${pcSetup()}
  <div class="grid"><section class="panel"><div class="group"><h2>Hardware preflight</h2>${btn('recheck','Check again','updates','link')}</div>
  <div class="entry">${icon('gpu')}<div><b>${esc(c?.gpu?.name||(c?'Unknown GPU':'Checking…'))}</b><div class="sub">${c?.gpu?'Driver '+esc(c.gpu.driver||'unknown'):''}</div></div></div>
  ${(c?.dlls||[]).map(d=>row(esc(d.path),esc(d.feature)+(d.required?' · required':' · optional'),`<span class="${d.present?'ok':d.required?'error':'muted'}">${d.present?'Present':'Missing'}</span>`,d.present?'ok':d.required?'bad':'warn')).join('')}</section>
@@ -145,9 +146,8 @@ function updates(){
  <div class="split"><div><section class="panel" style="margin-top:0"><div class="group"><h2>Installed builds</h2>${btn('root','Choose folder','folder','link',false,'',busy)}</div>
  ${(builds||[]).map(b=>row(esc(b.name),`<code>${esc(b.path)}</code>${b.portable_saves?' · <span class="warn">has its own saves in data\\</span>':''}`,b.current?'<span class="row ok">'+icon('ok')+'Current</span>':btn('use:'+builds.indexOf(b),'Use this build','','',false,'',busy),'box',`<time>${date(b.modified)}</time>`)).join('')||'<div class="entry muted">No install folder chosen.</div>'}
  <p class="sub">Switching only changes which folder the launcher starts. A different build can recompile shaders.</p></section>
- <section class="panel"><div class="group"><h2>Releases on GitHub</h2>${btn('releases','Check again','updates','link')}</div>
- ${!rel?'<div class="entry muted">Checking…</div>':rel.error?`<div class="entry muted">${esc(rel.error)}</div>`:rel.releases.map((r,i)=>row(esc(r.name||r.tag_name),`<code>${esc(r.tag_name)}</code>${r.prerelease?' · pre-release':''}`,btn('release:'+i,'Open page','arrow'),'',`<time>${r.published_at?date(Date.parse(r.published_at)):''}</time>`)).join('')||'<div class="entry muted">No releases published.</div>'}</section>
- <section class="panel">${row('Runtime DLLs','setup-runtime.cmd · D3D12, SDL3 and graphics libraries',btn('repair','Setup / repair','updates','',false,'',busy||!S.snap.root),'layers')}</section></div>
+ ${releasesPanel()}
+ ${runtimes()}</div>
  <div><section class="panel" style="margin-top:0"><div class="group"><h2>Cache</h2><small>${d?(d.total_bytes?'On disk':'Empty'):''}</small></div>
  ${d?row('Translated shaders',d.shader_bytes?'Kept between launches':'Compiled on next launch',`<code>${size(d.shader_bytes)}</code>`,'layers')+row('Pipelines','Per adapter and driver',`<code>${size(d.pipeline_bytes)}</code>`,'gpu')+row('Warm manifest',d.warm_manifest?'Present · startup pipelines are prepared':'Not yet recorded','','clock')+row('Total','',`<code>${size(d.total_bytes)}</code>`,'box'):'<div class="entry muted">Measuring…</div>'}
  <div class="entry"><code class="muted grow">${esc(S.snap.cache_dir||'')}</code>${btn('open:cache','Open cache folder','folder','ghost',true,'',!S.snap.root)}</div></section>

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -239,6 +240,8 @@ pub struct Field {
     pub file: FileKind,
     pub section: Option<&'static str>,
     pub when: &'static str,
+    /// Any text is accepted (a folder), not only one of `values`.
+    pub free: bool,
 }
 
 const fn opt(
@@ -260,7 +263,20 @@ const fn opt(
         file: FileKind::Options,
         section: None,
         when: "Restart",
+        free: false,
     }
+}
+
+/// An `options.ini` key that takes a folder or a word such as `portable`.
+const fn path_opt(
+    group: u8,
+    key: &'static str,
+    name: &'static str,
+    note: &'static str,
+) -> Field {
+    let mut f = opt(group, key, name, note, &["default", "portable"], "default");
+    f.free = true;
+    f
 }
 
 const fn set(
@@ -282,6 +298,7 @@ const fn set(
         file: FileKind::Settings,
         section: Some(section),
         when: "Live in F10",
+        free: false,
     }
 }
 
@@ -341,10 +358,63 @@ pub const FIELDS: &[Field] = &[
     opt(4, "quad_fallback", "Quad fallback", "Draw the base pipeline while a fade variant compiles.", TOGGLE, "on"),
     hint(opt(4, "patch_zen2", "Zen 2 compatibility", "Patch missing instructions on Intel CPUs. Ryzen skips this step.", TOGGLE, "on"), "Skipped on Ryzen CPUs."),
     opt(4, "memory_saver", "Memory saver", "Release idle copies in system memory sooner.", TOGGLE, "on"),
+    // Engine tuning of the launch script: the rest of its option table.
+    opt(4, "descriptor_stripes", "Descriptor lock stripes", "1 gives 1024 cache-line locks, which removes contention between recording threads.", &["default", "1"], "1"),
+    opt(4, "pipeline_wait_ms", "Pipeline compile budget", "Per-frame time to wait for pipelines in ms. 0 waits cleanly for every pipeline.", &["0", "default"], "0"),
+    opt(4, "pipeline_drop_ms", "Pipeline drop window", "Time after which a late pipeline is dropped in ms. 0 never drops one.", &["0", "default"], "0"),
+    opt(4, "reflex_sleep", "Pre-tick Reflex sleep", "Off keeps Reflex and Streamline PCL active for frame generation without pre-tick CPU bubbles.", TOGGLE, "off"),
+    opt(4, "nv_fast_float", "NVIDIA fast float", "Shader float optimisation for NVIDIA GPUs.", TOGGLE, "off"),
+    opt(4, "memory_fast_fault", "Fast page faults", "Faster handling of first-touch memory pages.", TOGGLE, "on"),
+    opt(4, "bvh_same_page", "BVH same page", "Keep ray-tracing BVH data in one page (Blackwell 16 B layout).", TOGGLE, "on"),
+    hint(opt(4, "memory_waterfall", "Memory waterfall", "Keep this off on every GPU. On an AMD RX 9000 it can crash amdxc64.dll.", TOGGLE, "off"), "Keep off on all GPUs."),
+    opt(4, "mesh_dynamic_counts", "Mesh dynamic counts", "Use dynamic mesh shader counts.", TOGGLE, "on"),
+    opt(4, "opt_cfg_merge", "Shader CFG merge", "Merge basic blocks in translated shaders.", TOGGLE, "on"),
+    opt(4, "copy_slabs", "Copy slabs", "Serve small host copies from standing heaps.", TOGGLE, "on"),
+    opt(4, "buffer_ahead", "Buffer ahead", "Make host copies of buffer view writes on a worker ahead of the draw.", TOGGLE, "on"),
+    opt(4, "wc_keep", "Write-combined keep", "Keep write-combined mappings between frames.", TOGGLE, "on"),
+    opt(4, "rt_struct_cache", "RT structure cache", "Opt-in cache of ray-tracing structures. Experimental.", TOGGLE, "off"),
+    opt(4, "rt_fast_build", "RT fast build", "Opt-in fast ray-tracing builds. Off keeps the stock flags.", &["off", "tlas", "dynamic", "all"], "off"),
+    opt(4, "f16_native", "Native half floats", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
+    opt(4, "interp_high_half", "Interpolant high half", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
+    opt(4, "trainer", "Trainer controller hold", "Pause pad input while a Z-ROX trainer menu is open.", TOGGLE, "off"),
+    opt(2, "no_aim_vignette", "Remove aim vignette", "Disable the darkening around the picture while aiming.", TOGGLE, "off"),
+    // Overrides: where the launch script keeps data and cache.
+    path_opt(4, "data_dir", "Save and settings folder", "default, portable (.\\data beside the launcher) or a folder path."),
+    path_opt(4, "cache_dir", "Shader and pipeline cache folder", "default, portable (.\\cache beside the launcher) or a folder path."),
+    // Reflex 2 (NVIDIA latency): written to settings.ini, read live by builds that have it.
+    hint(set(1, "frame_warp", "Reflex 2 Frame Warp", "Warp each frame to the latest camera aim just before display. Needs nvngx_latewarp.dll and a build with Reflex 2.", &["default", "off", "on"], "picture"), "Experimental. NVIDIA only."),
 ];
 
+/// Every field the launcher can edit: the hand-written ones, then the
+/// engine's own settings that none of them covers.
+pub fn all_fields() -> &'static [Field] {
+    static ALL: OnceLock<Vec<Field>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let taken: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
+        let mut all = FIELDS.to_vec();
+        all.extend(crate::advanced::engine_fields(&taken));
+        all
+    })
+}
+
 pub fn field(key: &str) -> Option<&'static Field> {
-    FIELDS.iter().find(|f| f.key == key)
+    all_fields().iter().find(|f| f.key == key)
+}
+
+/// A folder setting: a word, or a path with nothing the launch script's line
+/// reader would cut or mangle.
+fn valid_free_text(key: &str, value: &str) -> bool {
+    let v = value.trim();
+    if v != value || v.is_empty() || v.len() > 240 {
+        return false;
+    }
+    if v.chars().any(|c| c.is_control() || matches!(c, ';' | '#' | '"' | '<' | '>' | '|' | '*' | '?')) {
+        return false;
+    }
+    if matches!(key, "data_dir" | "cache_dir") {
+        return matches!(v, "default" | "portable" | "local") || Path::new(v).is_absolute();
+    }
+    false
 }
 
 /// A `WxH` size within what the engine accepts (1280x720 to 7680x4320).
@@ -359,6 +429,26 @@ pub fn valid_resolution(text: &str) -> bool {
         .is_some_and(|(w, h)| (1280..=7680).contains(&w) && (720..=4320).contains(&h))
 }
 
+/// A file's value as the launcher shows it: the spelling of the matching
+/// choice (the engine reads any case and the numbers it stores), else the
+/// text itself.
+fn read_value(field: &Field, raw: &str) -> String {
+    if field.free {
+        return raw.trim().to_owned();
+    }
+    let v = canonical(field.key, raw);
+    if field.file == FileKind::Settings
+        && let Some(text) = crate::advanced::normalize(field.key, &v)
+    {
+        return text.to_owned();
+    }
+    field
+        .values
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case(&v))
+        .map_or(v, |c| (*c).to_owned())
+}
+
 /// Older `settings.ini` level names that the engine still reads.
 fn canonical(key: &str, value: &str) -> String {
     let v = value.trim().to_ascii_lowercase();
@@ -369,7 +459,9 @@ fn canonical(key: &str, value: &str) -> String {
 }
 
 pub fn accepts(field: &Field, value: &str) -> bool {
-    field.values.contains(&value) || (field.key == "resolution" && valid_resolution(value))
+    field.values.contains(&value)
+        || (field.key == "resolution" && valid_resolution(value))
+        || (field.free && valid_free_text(field.key, value))
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -453,7 +545,7 @@ impl Files {
     ) -> Result<BTreeMap<String, String>, String> {
         let options = Ini::load(&self.options)?;
         let settings = Ini::load(&self.settings)?;
-        Ok(FIELDS
+        Ok(all_fields()
             .iter()
             .map(|f| {
                 let ini = match f.file {
@@ -462,7 +554,7 @@ impl Files {
                 };
                 let value = ini
                     .get(f.key)
-                    .map(|v| canonical(f.key, v))
+                    .map(|v| read_value(f, v))
                     .unwrap_or_else(|| default_of(f, defaults));
                 (f.key.to_owned(), value)
             })
@@ -524,7 +616,7 @@ impl Files {
                     continue;
                 };
                 match ini.get(f.key) {
-                    Some(old) if canonical(f.key, old) == *value => {}
+                    Some(old) if read_value(f, old) == *value => {}
                     // A missing key already means its default.
                     None if default_of(f, defaults) == *value => {}
                     _ => ini.set(f.key, value, f.section),

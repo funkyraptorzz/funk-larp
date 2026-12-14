@@ -190,6 +190,25 @@ pub fn gpu() -> Option<Gpu> {
     }
 }
 
+/// How many hardware adapters Windows lists (a laptop with a second GPU has two).
+#[cfg(windows)]
+pub fn adapter_count() -> usize {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // SAFETY: plain DXGI enumeration; every object is released on drop.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return 0;
+        };
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .filter(|a| {
+                a.GetDesc1()
+                    .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            })
+            .count()
+    }
+}
+
 #[cfg(windows)]
 pub fn ram_bytes() -> Option<u64> {
     use windows::Win32::System::SystemInformation::{
@@ -232,6 +251,10 @@ pub fn display() -> Option<Display> {
 #[cfg(not(windows))]
 pub fn gpu() -> Option<Gpu> {
     None
+}
+#[cfg(not(windows))]
+pub fn adapter_count() -> usize {
+    0
 }
 #[cfg(not(windows))]
 pub fn ram_bytes() -> Option<u64> {

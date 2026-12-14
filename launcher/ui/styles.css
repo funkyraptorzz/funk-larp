@@ -229,3 +229,20 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:14p
 .benchcmd{width:clamp(160px,20vw,280px)}
 .page code{overflow-wrap:anywhere}
 @media(max-width:940px){#build button .buildname{display:none}#build button .i{display:block}}
+/* Controls, mods, setup, downloads */
+.keys{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;min-width:90px}
+kbd{background:var(--field);border:1px solid var(--line);border-radius:4px;padding:2px 8px}
+kbd.clash{border-color:#f18a98;color:#f18a98}
+.num{width:110px;text-align:right}
+.order{font:13px var(--mono);color:var(--a)}
+.capture{display:grid;gap:6px;place-items:center;min-height:130px;border:1px dashed var(--a);border-radius:4px;outline:0}
+.capture:focus{background:#182028}
+.bar progress{display:block;margin-top:6px}
+.progress{display:grid;gap:6px;margin-top:12px;max-width:420px}
+.find{width:min(100%,360px)}
+.fold{border-bottom:1px solid var(--line);padding:6px 0}
+.fold>summary{cursor:pointer;padding:10px 0;color:var(--text)}
+.fold>.sub{margin:0 0 6px}
+.folder{display:flex;align-items:center;gap:8px;min-width:0;max-width:clamp(180px,34vw,420px)}
+.folder code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.ok{color:var(--a)}.warn{color:#e0b45c}
