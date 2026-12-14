@@ -17,6 +17,9 @@
 // - Eliminates redundant CBV/raw/texture re-loads (cbMain+32 4x->1x, cbMain+256 5x->1x,
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
+// - Issues loads before the branches that would otherwise serialize them (load placement only): the table
+//   words and tile-mask constants first; the GI flags and tonemap constants with the G-buffer; the previous
+//   exposure with the history gathers (its chain is shift, then data).
 
 #include "view_heap_layout.hlsli"
 
@@ -123,7 +126,26 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint t0Base = (ud[1].x >> 5u) << 2u;
     const uint t1Base = (ud[1].y >> 5u) << 2u;
 
-    // 1. Load main CBV and screen-bounds early-out.
+    // 1. Batch-load tab1 descriptor slots (6 Load4 + 1 Load3 replaces 27 scalar table loads).
+    uint3 tab1_032 = t_tables.Load3(t1Base + 4u);  // +32 prevDepth, +64 gbufNorm, +96 curTrans
+    uint4 tab1_128 = t_tables.Load4(t1Base + 16u); // +128 prevMeta, +160 prevSpec, +192 gbufRough, +224 halfDepthAo
+    uint4 tab1_256 = t_tables.Load4(t1Base + 32u); // +256 giFlags,  +288 prevDiff, +320 prevHalf,  +352 curSpec
+    uint4 tab1_384 = t_tables.Load4(t1Base + 48u); // +384 curHalf,  +416 prevTrans,+448 prevNorm,  +480 curDiff
+    uint4 tab1_512 = t_tables.Load4(t1Base + 64u); // +512 outZ,     +544 outMeta,  +576 outNorm,   +608 outSpec2P
+    uint4 tab1_640 = t_tables.Load4(t1Base + 80u); // +640 outSpecP, +672 outSpecU, +704 outDiffU,  +736 outDiffP
+    uint4 tab1_768 = t_tables.Load4(t1Base + 96u); // +768 outSpecA, +800 outSpec2U,+832 outHalf,   +864 cbPrevVP
+
+    // Every tab0 list word, issued with the tab1 batch so that no later load waits on a list read first.
+    const uint wDepth      = table_word_at(t0Base, 2752u);
+    const uint wCbTile     = table_word_at(t0Base, 3936u);
+    const uint wGbufMat    = table_word_at(t0Base, 1856u);
+    const uint wMv         = table_word_at(t0Base, 2080u);
+    const uint wExp        = table_word_at(t0Base, 736u);
+    const uint wPrevExp    = table_word_at(t0Base, 1216u);
+    const uint wCbTonemap  = table_word_at(t0Base, 3840u);
+    const uint wExpLut     = table_word_at(t0Base, 2560u);
+
+    // 2. Load main CBV and screen-bounds early-out.
     uint cbMainBase;
     ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 896u), cbMainBase);
     float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
@@ -140,15 +162,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint camBase;
     ByteAddressBuffer camBuf = open_raw_word(table_word_at(t1Base, 0u), camBase);
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
-    Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2752u), NULL_VIEW_SLOT)];
+    // 3. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
+    // The tile-mask enable is read beside the depth texel, not after it.
+    uint cbTileBase;
+    ByteAddressBuffer cbTile = open_cbv_word(wCbTile, cbTileBase);
+    uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
+    Texture2D<float4> depthTex = ResourceDescriptorHeap[min(wDepth, NULL_VIEW_SLOT)];
     float depth = depthTex.Load(int3(pix, 0)).x;
     bool doClear = (depth == 0.0f);
     if (!doClear)
     {
-        uint cbTileBase;
-        ByteAddressBuffer cbTile = open_cbv_word(table_word_at(t0Base, 3936u), cbTileBase);
-        uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
             Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
@@ -183,26 +206,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    // 3. Batch-load tab1 descriptor slots (6 Load4 + 1 Load3 replaces 27 scalar table loads).
-    uint3 tab1_032 = t_tables.Load3(t1Base + 4u);  // +32 prevDepth, +64 gbufNorm, +96 curTrans
-    uint4 tab1_128 = t_tables.Load4(t1Base + 16u); // +128 prevMeta, +160 prevSpec, +192 gbufRough, +224 halfDepthAo
-    uint4 tab1_256 = t_tables.Load4(t1Base + 32u); // +256 giFlags,  +288 prevDiff, +320 prevHalf,  +352 curSpec
-    uint4 tab1_384 = t_tables.Load4(t1Base + 48u); // +384 curHalf,  +416 prevTrans,+448 prevNorm,  +480 curDiff
-    uint4 tab1_512 = t_tables.Load4(t1Base + 64u); // +512 outZ,     +544 outMeta,  +576 outNorm,   +608 outSpec2P
-    uint4 tab1_640 = t_tables.Load4(t1Base + 80u); // +640 outSpecP, +672 outSpecU, +704 outDiffU,  +736 outDiffP
-    uint4 tab1_768 = t_tables.Load4(t1Base + 96u); // +768 outSpecA, +800 outSpec2U,+832 outHalf,   +864 cbPrevVP
-
     const float2 uv = saturate((pixF + 0.5f) * screenParams.zw);
 
     // 4. Load current G-buffer, exposure, camera basis, and motion vector.
     Texture2D<float4> gbufNormTex  = ResourceDescriptorHeap[min(tab1_032.y, NULL_VIEW_SLOT)];
     Texture2D<float4> gbufRoughTex = ResourceDescriptorHeap[min(tab1_128.z, NULL_VIEW_SLOT)];
     Texture2D<float4> curDiffTex   = ResourceDescriptorHeap[min(tab1_384.w, NULL_VIEW_SLOT)];
-    Texture2D<float4> gbufMatTex   = ResourceDescriptorHeap[min(table_word_at(t0Base, 1856u), NULL_VIEW_SLOT)];
-    Texture2D<float4> mvTex        = ResourceDescriptorHeap[min(table_word_at(t0Base, 2080u), NULL_VIEW_SLOT)];
+    Texture2D<float4> gbufMatTex   = ResourceDescriptorHeap[min(wGbufMat, NULL_VIEW_SLOT)];
+    Texture2D<float4> mvTex        = ResourceDescriptorHeap[min(wMv, NULL_VIEW_SLOT)];
 
     uint expBase;
-    ByteAddressBuffer expBuf = open_raw_word(table_word_at(t0Base, 736u), expBase);
+    ByteAddressBuffer expBuf = open_raw_word(wExp, expBase);
     float2 expCur = asfloat(expBuf.Load2(raw_off(expBase, 0u)));
 
     float3 normRGB   = gbufNormTex.Load(int3(pix, 0)).xyz;
@@ -210,6 +224,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint   matFlags  = asuint(gbufMatTex.Load(int3(pix, 0)).y);
     float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
+
+    // Needed by every pixel that reaches here, after the reprojection: fetched now, beside the G-buffer.
+    Texture2D<float4> giFlagsTex = ResourceDescriptorHeap[min(tab1_256.x, NULL_VIEW_SLOT)];
+    uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
+    uint cbTonemapBase;
+    ByteAddressBuffer cbTonemap = open_cbv_word(wCbTonemap, cbTonemapBase);
+    uint packSpecFlag = cbTonemap.Load(min(cbTonemapBase + 672u, RAW_MAX_OFFSET));
+    float tonemapExposure = asfloat(cbTonemap.Load(min(cbTonemapBase + 144u, RAW_MAX_OFFSET)));
 
     float4 cam8    = asfloat(camBuf.Load4(raw_off(camBase, 8u)));
     float4 cam24   = asfloat(camBuf.Load4(raw_off(camBase, 24u)));
@@ -270,6 +292,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevDepthTex = ResourceDescriptorHeap[min(tab1_032.x, NULL_VIEW_SLOT)];
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
+
+        // Previous exposure: used only where history survives, but its shift-then-data chain is longer than
+        // one fetch, so it is started here, beside the gathers.
+        uint prevExpBase;
+        ByteAddressBuffer prevExpBuf = open_raw_word(wPrevExp, prevExpBase);
+        const float prevExpHistory = asfloat(prevExpBuf.Load(raw_off(prevExpBase, 0u)));
 
         float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
@@ -363,9 +391,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float reprojConf = dot(reprojW, depthPenalty) * accNormalConf;
 
             // Load previous exposure, previous diffuse history, and half-res bilateral AO.
-            uint prevExpBase;
-            ByteAddressBuffer prevExpBuf = open_raw_word(table_word_at(t0Base, 1216u), prevExpBase);
-            prevExp = asfloat(prevExpBuf.Load(raw_off(prevExpBase, 0u)));
+            prevExp = prevExpHistory;
 
             Texture2D<float4> prevDiffTex = ResourceDescriptorHeap[min(tab1_256.y, NULL_VIEW_SLOT)];
             float4 gDiffR = prevDiffTex.GatherRed(s1, gatherUV);
@@ -430,8 +456,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
     float3 diffFinal = diffOut * expCur.y;
-    Texture2D<float4> giFlagsTex = ResourceDescriptorHeap[min(tab1_256.x, NULL_VIEW_SLOT)];
-    uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
     bool hasSpec  = ((giFlags >> 2u) & 1u) != 0u;
     bool hasTrans = (giFlags & 8u) != 0u;
 
@@ -458,16 +482,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
     outMeta[pix] = asfloat(metaWord).xxxx;
 
     // Lazily compute shared tonemap parameters and view-ray alignment only when needed.
-    uint cbTonemapBase;
-    ByteAddressBuffer cbTonemap = open_cbv_word(table_word_at(t0Base, 3840u), cbTonemapBase);
-    uint packSpecFlag = cbTonemap.Load(min(cbTonemapBase + 672u, RAW_MAX_OFFSET));
-
     float tonemapScale = 0.0f;
     float viewAlign = 0.0f;
     if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
     {
-        Texture2D<float4> expLutTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 2560u), NULL_VIEW_SLOT)];
-        tonemapScale = asfloat(cbTonemap.Load(min(cbTonemapBase + 144u, RAW_MAX_OFFSET))) * expLutTex.Load(int3(0, 0, 0)).x;
+        Texture2D<float4> expLutTex = ResourceDescriptorHeap[min(wExpLut, NULL_VIEW_SLOT)];
+        tonemapScale = tonemapExposure * expLutTex.Load(int3(0, 0, 0)).x;
 
         if (blendFactor > 0.0f)
         {
