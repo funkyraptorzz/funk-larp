@@ -610,6 +610,19 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     }
 }
 
+/// Opt in to matching the list translators on busy CPUs (@marquezinii, #1276).
+/// Unset and unknown values keep the default below-normal worker priority.
+#[cfg(any(windows, test))]
+fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i32 {
+    const BELOW_NORMAL: i32 = -1;
+    let opt_in = ["match", "above", "1", "on"];
+    if asked.map(str::trim).is_some_and(|v| opt_in.iter().any(|s| v.eq_ignore_ascii_case(s))) {
+        translators().max(0)
+    } else {
+        BELOW_NORMAL
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -692,12 +705,18 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        static PRIORITY: OnceLock<i32> = OnceLock::new();
+        let priority = *PRIORITY.get_or_init(|| {
+            let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+            worker_priority(asked.as_deref(), larp_gpu::list::translator_priority)
+        });
+        // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(priority, %error, "dstorage: setting worker priority failed");
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1863,6 +1882,22 @@ mod scratch_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn worker_priority_defaults_below_normal() {
+        for asked in [None, Some("normal"), Some("0"), Some("off"), Some(""), Some("unknown")] {
+            assert_eq!(worker_priority(asked, || panic!("no opt-in")), -1);
+        }
+    }
+
+    #[test]
+    fn worker_priority_opt_in_matches_translators_with_a_normal_floor() {
+        for asked in ["match", "above", "1", "on", " MATCH ", "Above"] {
+            for translators in [-1, 0, 1] {
+                assert_eq!(worker_priority(Some(asked), || translators), translators.max(0));
+            }
+        }
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.

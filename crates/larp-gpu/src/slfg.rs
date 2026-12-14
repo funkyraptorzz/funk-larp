@@ -490,7 +490,36 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The interposer is NVIDIA's, by its Authenticode signature.
 fn verify_signature(path: &Path) -> Result<(), String> {
+    verify(path, None)
+}
+
+/// [`verify_signature`], and that the certificate `path` is signed with is
+/// issued to `signer` (its subject's simple display name, the name Windows
+/// shows under Digital Signatures): a valid signature of anyone else's is
+/// refused.
+pub(crate) fn verify_signed_by(path: &Path, signer: &str) -> Result<(), String> {
+    verify(path, Some(signer))
+}
+
+fn verify(path: &Path, signer: Option<&str>) -> Result<(), String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
     use windows_sys::Win32::Security::WinTrust::*;
+    #[repr(C)]
+    struct ProviderCert {
+        cb_struct: u32,
+        p_cert: *const std::ffi::c_void,
+    }
+    #[link(name = "wintrust")]
+    unsafe extern "system" {
+        fn WTHelperProvDataFromStateData(state: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn WTHelperGetProvSignerFromChain(
+            provider: *mut std::ffi::c_void,
+            signer: u32,
+            counter_signer: i32,
+            counter: u32,
+        ) -> *mut std::ffi::c_void;
+        fn WTHelperGetProvCertFromChain(signer: *mut std::ffi::c_void, cert: u32) -> *mut ProviderCert;
+    }
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -505,23 +534,62 @@ fn verify_signature(path: &Path) -> Result<(), String> {
         dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
         dwStateAction: WTD_STATEACTION_VERIFY,
+        // Keep verification offline when checking a specific signer (NR).
         dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
         ..Default::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: filled structures that live through both calls.
-    let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    // SAFETY: as above; closes the state the first call opened.
-    unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!(
+    let (code, signed_by) = unsafe {
+        let code = WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
+        let signed_by = if code == 0 && signer.is_some() {
+            let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
+            let first = if provider.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvSignerFromChain(provider, 0, 0, 0)
+            };
+            let cert = if first.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvCertFromChain(first, 0)
+            };
+            if cert.is_null() || (*cert).p_cert.is_null() {
+                None
+            } else {
+                let mut name = [0u16; 256];
+                let length = CertGetNameStringW(
+                    (*cert).p_cert.cast(),
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    0,
+                    std::ptr::null(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                );
+                (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1]))
+            }
+        } else {
+            None
+        };
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        // SAFETY: as above; closes the state the first call opened.
+        WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
+        (code, signed_by)
+    };
+    if code != 0 {
+        return Err(format!(
             "{} is not validly signed ({:#x}; LARP_STREAMLINE_VERIFY=0 skips the check)",
             path.display(),
             code as u32
-        ))
+        ));
+    }
+    match (signer, signed_by) {
+        (None, _) => Ok(()),
+        (Some(wanted), Some(name)) if name == wanted => Ok(()),
+        (Some(wanted), Some(name)) => Err(format!("{} is signed by {name}, not {wanted}", path.display())),
+        (Some(wanted), None) => {
+            Err(format!("{}: who signed it could not be read (wanted {wanted})", path.display()))
+        }
     }
 }
 

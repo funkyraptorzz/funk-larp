@@ -62,6 +62,52 @@ pub const RESET_ALL: u32 = 0x800;
 
 static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Closing keys still held after a bounded post-close grace: the title must
+/// not receive the F10/Esc/B that closed the menu until they are released.
+pub(crate) const CLOSING_F10: u32 = 1;
+pub(crate) const CLOSING_ESC: u32 = 2;
+static CLOSING_INPUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CLOSING_PAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const PAD_B_BIT: u32 = 0x8;
+const PAD_VIEW_MENU_BITS: u32 = 0x3;
+
+pub(crate) fn closing_inputs() -> u32 {
+    CLOSING_INPUTS.load(Ordering::Acquire)
+}
+
+pub(crate) fn closing_pad_buttons() -> u32 {
+    CLOSING_PAD.load(Ordering::Acquire)
+}
+
+fn record_closing(actions: u32, pad_buttons: u32, raw_vks: &[u8]) {
+    let mut flags = 0;
+    if raw_vks.contains(&0x79) {
+        flags |= CLOSING_F10;
+    }
+    if raw_vks.contains(&0x1b) {
+        flags |= CLOSING_ESC;
+    }
+    let mut pad = pad_buttons & PAD_B_BIT;
+    if actions & TOGGLE != 0 && pad_buttons & PAD_VIEW_MENU_BITS != 0 {
+        pad |= pad_buttons & PAD_VIEW_MENU_BITS;
+    }
+    CLOSING_INPUTS.store(flags, Ordering::Release);
+    CLOSING_PAD.store(pad, Ordering::Release);
+}
+
+fn update_closing(raw_vks: &[u8], pad_buttons: u32) {
+    let mut flags = CLOSING_INPUTS.load(Ordering::Acquire);
+    if flags & CLOSING_F10 != 0 && !raw_vks.contains(&0x79) {
+        flags &= !CLOSING_F10;
+    }
+    if flags & CLOSING_ESC != 0 && !raw_vks.contains(&0x1b) {
+        flags &= !CLOSING_ESC;
+    }
+    CLOSING_INPUTS.store(flags, Ordering::Release);
+    let pad = CLOSING_PAD.load(Ordering::Acquire) & pad_buttons;
+    CLOSING_PAD.store(pad, Ordering::Release);
+}
+
 /// Schedules an open on the input poll so the activating press is consumed.
 pub(super) fn request_open() {
     OPEN_REQUESTED.store(true, Ordering::Release);
@@ -554,6 +600,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            CLOSING_INPUTS.store(0, Ordering::Release);
+            CLOSING_PAD.store(0, Ordering::Release);
             show(s);
         } else if !open_requested {
             close(s);
@@ -561,6 +609,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return true;
     }
     if !s.menu.open {
+        update_closing(raw_vks, pad_buttons);
         let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
         let (block, expired_while_held) = post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
         if expired_while_held && let Some((actions, sw_pad)) = snapshot {
@@ -606,6 +655,7 @@ pub(super) fn close(s: &mut State) {
     mouse::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
+    record_closing(s.menu.held, s.menu.last_pad_buttons, &s.menu.last_vks);
     s.menu.swallow = Some(Swallow::start(
         s.menu.held,
         s.menu.last_pad_buttons,

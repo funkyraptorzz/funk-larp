@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 67] = [
+const RUNTIME_ONLY: [&str; 69] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -76,6 +76,8 @@ const RUNTIME_ONLY: [&str; 67] = [
     // pipeline runs on direct and compute lists alike).
     "LARP_ASYNC_COMPUTE",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_ADAPTIVE_MIP_LIMITS",
+    "LARP_DSTORAGE_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     // The card memory reservation and kept-texture trim

@@ -46,6 +46,12 @@ pub enum Target {
     Sharpening,
     /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// DLSS 5 neural rendering on the finished picture
+    /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
+    NeuralRendering,
+    /// The size its model works at, each side as a part of the picture's
+    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75 or 0.5.
+    NeuralRenderingScale,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// Live color grading preset (`larp_gpu::planes`): 0 off, 1 neutral, 2 crisp natural, 3 cool, 4 vivid.
@@ -106,6 +112,8 @@ impl Target {
             Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("off"),
             Target::RayReconstruction => Some("off"),
+            Target::NeuralRendering => Some("off"),
+            Target::NeuralRenderingScale => Some("100%"),
             Target::Exposure => Some("0.0 EV"),
             Target::ColorPreset => Some("off"),
             Target::ColorTemperature => Some("0.0"),
@@ -142,6 +150,8 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::NeuralRendering
+            | Target::NeuralRenderingScale
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -573,6 +583,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural Rendering (DLSS 5)",
+        about: "Experimental. Needs RTX 50 and DLSS, FSR or XeSS upscaling. Supply NVIDIA's signed nvngx_dlssnr.dll in the dlss folder. Costs FPS and VRAM.",
+        target: Target::NeuralRendering,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_scale",
+        page: Page::Picture,
+        label: "Neural Rendering resolution",
+        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
+        target: Target::NeuralRenderingScale,
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "hud_placement",
