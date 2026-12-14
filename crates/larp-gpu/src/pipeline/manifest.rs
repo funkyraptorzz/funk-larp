@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 64] = [
+const RUNTIME_ONLY: [&str; 65] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -116,6 +116,8 @@ const RUNTIME_ONLY: [&str; 64] = [
     "LARP_RAY_RECONSTRUCTION",
     "LARP_DLSS_KEEP_SR",
     "LARP_TITLE_DENOISERS",
+    // Reflex 2 Frame Warp's DLL search path (`crate::framewarp`).
+    "LARP_LATEWARP_PATH",
     // Startup scheduling, residency and presentation knobs: they choose how
     // much is compiled or kept and how frames are paced, never what a
     // pipeline's description is.
@@ -145,9 +147,10 @@ const RUNTIME_ONLY: [&str; 64] = [
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
-/// the overlay panels' look (`crate::overlay`), and Ray Reconstruction
-/// tuning (`crate::rr`), none of which reaches a pipeline's description.
-const RUNTIME_ONLY_PREFIXES: [&str; 5] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_", "LARP_RR_"];
+/// the overlay panels' look (`crate::overlay`), Ray Reconstruction
+/// tuning (`crate::rr`) and Reflex 2 Frame Warp's tuning (`crate::framewarp`),
+/// none of which reaches a pipeline's description.
+const RUNTIME_ONLY_PREFIXES: [&str; 6] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_", "LARP_RR_", "LARP_FRAME_WARP"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

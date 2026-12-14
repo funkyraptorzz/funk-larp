@@ -54,6 +54,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// Experimental NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`).
+pub mod framewarp;
 pub mod rr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
