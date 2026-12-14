@@ -2125,6 +2125,27 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod try_kept_tests {
+    use super::{MIPS, try_kept, with_mips};
+
+    #[test]
+    fn it_reads_the_kept_side_and_never_waits_for_the_handles() {
+        let expected = with_mips(|m| (m.store.kept_bytes, m.store.kept.len()));
+        // Another test may hold the lock for a moment.
+        let read = loop {
+            if let Some(read) = try_kept() {
+                break read;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(read, expected);
+        let held = MIPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(try_kept(), None);
+        drop(held);
+    }
+}
+
+#[cfg(test)]
 mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
@@ -2161,6 +2182,18 @@ mod kept_cap_tests {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// The kept textures' bytes and number, without waiting for the handles'
+/// lock and without making them (`crate::hostmem::disposable`); `None` while
+/// another holds it.
+pub(crate) fn try_kept() -> Option<(u64, usize)> {
+    let g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(g.as_ref().map_or((0, 0), |m| (m.store.kept_bytes, m.store.kept.len())))
 }
 
 /// The store's look at the card's memory once per title frame
