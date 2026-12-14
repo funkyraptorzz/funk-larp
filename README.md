@@ -110,9 +110,11 @@ rt_local_shadows = low
 
 ---
 
-## Building From Source & Verifying Releases
+## Build It Yourself (From Source) & Verifying Releases
 
-Anyone can inspect the code and compile FUNK from scratch (Rust 1.94+ / MSVC toolchain):
+Anyone can inspect the code and compile FUNK from scratch — see the full step-by-step **[Build It Yourself Tutorial](docs/build-from-source.md)** (covers prerequisites, compiling `larp.exe`, assembling your folder, fetching signed runtimes, and building the upcoming Funk Launcher).
+
+Quick build (Rust + Visual Studio C++ Build Tools):
 
 ```powershell
 git clone https://github.com/funkyraptorzz/funk-larp.git
