@@ -1308,9 +1308,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
-    // A top level the title made in its structure memory and has not built yet: on a card
-    // where a trace over it may not end ([`skip_unbuilt`]) the dispatch is dropped until it is
-    // built. With the driver's cache cold the title's first builds are recorded later than the
+    // A top level the title made in its structure memory and has not built yet: where asked
+    // for ([`skip_unbuilt`]) the dispatch is dropped until it is built. With the driver's cache cold the title's first builds are recorded later than the
     // first dispatches that trace them, by seconds while the driver makes pipelines. An
     // address outside that memory still gets the empty one.
     if let Some(title) = title.filter(|&t| t != 0)
@@ -1334,37 +1333,33 @@ fn in_structure_memory(at: u64) -> bool {
 
 /// Whether a dispatch that would trace structures nothing has built is dropped rather than
 /// run: an unbuilt top level ([`structure`]), or walks of the console's structures
-/// ([`walks_unbuilt`]). On AMD's driver such a trace was seen not to end (the device removed,
-/// 0x887A0006, in the first frames of the world after the driver's cache was made again);
-/// what it would trace is not there, so nothing it would find is lost. Other cards keep the
-/// empty top level. `LARP_SKIP_UNBUILT_RT=1` or `0` overrides it for every card: an A/B
-/// switch for the AMD default, to be removed once that default has soaked on AMD.
+/// ([`walks_unbuilt`]). Off on every card: it runs over the empty top level.
+/// `LARP_SKIP_UNBUILT_RT=1` (or `on`) turns the drop on. On AMD's driver such a trace was
+/// seen not to end (the device removed, 0x887A0006, in the first frames of the world after
+/// the driver's cache was made again), which is what the switch is for.
 fn skip_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let amd = host().is_some_and(|h| h.is_amd());
-        let on = skip_unbuilt_on(amd, std::env::var("LARP_SKIP_UNBUILT_RT").ok().as_deref());
-        tracing::info!(on, amd, "host ray tracing: dispatches over structures not built are dropped (LARP_SKIP_UNBUILT_RT)");
+        let on = skip_unbuilt_on(std::env::var("LARP_SKIP_UNBUILT_RT").ok().as_deref());
+        if on {
+            tracing::info!("host ray tracing: dispatches over structures not built are dropped (LARP_SKIP_UNBUILT_RT)");
+        }
         on
     })
 }
 
-fn skip_unbuilt_on(amd: bool, asked: Option<&str>) -> bool {
-    match asked.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
-        _ => amd,
-    }
+fn skip_unbuilt_on(asked: Option<&str>) -> bool {
+    asked.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
 }
 
 #[test]
-fn unbuilt_structures_are_skipped_on_amd_unless_asked_otherwise() {
-    assert!(skip_unbuilt_on(true, None));
-    assert!(!skip_unbuilt_on(false, None));
-    assert!(!skip_unbuilt_on(true, Some(" OFF ")));
-    assert!(skip_unbuilt_on(false, Some("1")));
-    assert!(skip_unbuilt_on(true, Some("other")));
-    assert!(!skip_unbuilt_on(false, Some("other")));
+fn unbuilt_structures_are_skipped_only_when_asked() {
+    assert!(!skip_unbuilt_on(None));
+    assert!(skip_unbuilt_on(Some("1")));
+    assert!(skip_unbuilt_on(Some(" ON ")));
+    assert!(!skip_unbuilt_on(Some("0")));
+    assert!(!skip_unbuilt_on(Some("off")));
+    assert!(!skip_unbuilt_on(Some("other")));
 }
 
 /// A dispatch of program `hash` dropped by [`skip_unbuilt`]: said once a program.
@@ -1376,7 +1371,7 @@ fn said_skipped(hash: &str, why: &str) {
         tracing::warn!(
             hash,
             why,
-            "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_SKIP_UNBUILT_RT=0 runs it)"
+            "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_SKIP_UNBUILT_RT)"
         );
     }
 }

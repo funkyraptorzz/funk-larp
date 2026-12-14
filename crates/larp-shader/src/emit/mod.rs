@@ -85,8 +85,9 @@
 //!   layout) with the title's pixel shader. The thread group is the
 //!   console's in lanes (`[numthreads]` in the DXIL), the vertex and
 //!   primitive maxima its own, triangles only, no wave size required. The
-//!   console numbers groups in x only: the draw path passes the title's
-//!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
+//!   console numbers groups in x only; the draw path passes the title's
+//!   three counts to `DispatchMesh` (its direct call and its indirect
+//!   records hold `(x, 1, 1)`). Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
@@ -137,27 +138,47 @@ pub use shader::{
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
-/// The loop limit without an override: 2^20.
-pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+/// The loop limit without an override: 0, which is none. A translated loop
+/// runs as long as its data says, as on the console: no iteration count, no
+/// cap and no way out of the program is emitted.
+pub const DEFAULT_LOOP_LIMIT: u32 = 0;
 
 /// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
+/// per entry into the loop; 0 (the default, [`DEFAULT_LOOP_LIMIT`]): never,
+/// and nothing is emitted for it.
 ///
 /// With the `diagnostics` feature, `LARP_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
-/// every lane of a full-screen pass still runs for seconds (2^20 times a
-/// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`larp-gpu`'s does).
+/// `0x` hex, at least 1) sets one, for telling whether a loop that does not
+/// end is what hangs the card. A lane that reaches it leaves the program as
+/// killed (a pixel discards). The value is part of the translation, so the
+/// shader cache must key on it (`larp-gpu`'s does).
 pub fn loop_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_LOOP_LIMIT.get() {
+        return limit;
+    }
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
             parse_loop_limit(std::env::var("LARP_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
-            lower::LOOP_LIMIT
+            DEFAULT_LOOP_LIMIT
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: runs `f` with [`loop_limit`] being `limit` on this thread.
+#[cfg(test)]
+pub(crate) fn with_loop_limit<T>(limit: u32, f: impl FnOnce() -> T) -> T {
+    let before = TEST_LOOP_LIMIT.replace(Some(limit));
+    let out = f();
+    TEST_LOOP_LIMIT.set(before);
+    out
 }
 
 /// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
@@ -278,7 +299,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
-/// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+/// `LARP_SHADER_LOOP_LIMIT`'s value; 0 (no limit) when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
@@ -289,7 +310,7 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
         });
     match parsed {
         Some(n) if n > 0 => n,
-        _ => lower::LOOP_LIMIT,
+        _ => DEFAULT_LOOP_LIMIT,
     }
 }
 

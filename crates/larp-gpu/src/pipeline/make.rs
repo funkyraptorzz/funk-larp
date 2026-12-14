@@ -193,15 +193,6 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
-    /// When ([`now_ms`]) the budgeted wait first dropped a draw with it
-    /// (0: never). Within [`pipeline_drop_window`] of that, later asks drop
-    /// without waiting while a worker makes it, instead of a full wait.
-    dropped_at_ms: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -258,8 +249,6 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
-            dropped_at_ms: AtomicU64::new(0),
             base: None,
         }
     }
@@ -282,8 +271,6 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
-            dropped_at_ms: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -594,7 +581,7 @@ impl Pending {
     }
 
     /// Whether what a draw or dispatch with it would have written can be
-    /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
+    /// lost for good if it did not run (said in the log): a dispatch's
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
@@ -1378,7 +1365,7 @@ pub(crate) struct WindowWaits {
     pub(crate) from_blob: u64,
     pub(crate) compiled: u64,
     pub(crate) revived: u64,
-    /// Draws dropped for a graphics pipeline still being made (budget ran out, or inside the drop window).
+    /// Draws and dispatches dropped for a pipeline still being made (only with `LARP_WAIT_PIPELINES=0`).
     pub(crate) dropped: u64,
 }
 
@@ -1430,9 +1417,6 @@ pub(crate) fn take_window_waits() -> WindowWaits {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
-const WAIT_BUDGET: Duration = Duration::from_millis(500);
-
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -1441,9 +1425,21 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// The host pipeline if it is made (or is made within the frame's budget);
-/// queues it on first use.
+/// The host pipeline, once it is made: queued on first use, and waited for
+/// however long it takes, whatever it is (graphics, mesh, compute, quad mask
+/// variant), so no draw or dispatch is dropped for a pipeline being made.
+/// `None` only for one that cannot be made, or, with `LARP_WAIT_PIPELINES=0`,
+/// while it is being made.
+///
+/// Waiting does not depend on the title's watchdog being fed: it is fed
+/// meanwhile where its heartbeat is known ([`feeder`]).
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_with(p, pipeline_waits())
+}
+
+/// [`ready`], waiting or not as `waits` says. A pipeline with a culling
+/// shader is waited for either way.
+fn ready_with(p: &Arc<Pending>, waits: bool) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -1462,192 +1458,36 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if p.shaders.iter().any(|shader| shader.cull) {
+        if waits || p.shaders.iter().any(|shader| shader.cull) {
             wait_for(p, frame);
         } else {
-        match budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-            }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever
-                    // (unless the drop window, below, is still open).
-                    p.dropped_at_ms.store(now_ms(), Ordering::Relaxed);
-                    p.dropped_once.store(true, Ordering::Relaxed);
-                    WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            BudgetedWait::DefaultPath => {
-                if !p.lasting()
-                    && p.dropped_once.load(Ordering::Relaxed)
-                    && pipeline_wait_budget().is_some()
-                    && drop_window_open(
-                        p.dropped_at_ms.load(Ordering::Relaxed),
-                        now_ms(),
-                        pipeline_drop_window(),
-                    )
-                {
-                    // Inside the drop window (`LARP_PIPELINE_DROP_MS`): a worker is
-                    // making it; skip without waiting so a slow compile shows as a
-                    // late object instead of a frozen frame.
-                    WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
-                } else if waits_for_all() {
-                    wait_for(p, frame);
-                } else {
-                    wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                        wait_lasting(p, frame);
-                    }
-                }
-            }
-        }
+            WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BudgetedWait {
-    SkipQuadVariant,
-    Wait(Duration),
-    DefaultPath,
-}
-
-/// A quad mask variant that is not lasting is never waited for unless
-/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
-/// wait budget: its draw has the base pipeline meanwhile
-/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
-/// into a target kept across frames) keeps the default wait: drawn whole
-/// there, the pixels the mask leaves out would stay.
-fn budgeted_wait(
-    lasting: bool,
-    is_quad_variant: bool,
-    dropped_once: bool,
-    budget: Option<Duration>,
-    quad_variant_waits: bool,
-) -> BudgetedWait {
-    if lasting {
-        return BudgetedWait::DefaultPath;
-    }
-    if is_quad_variant && !quad_variant_waits {
-        return BudgetedWait::SkipQuadVariant;
-    }
-    match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
-        _ => BudgetedWait::DefaultPath,
-    }
-}
-
-/// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
-/// being made, `LARP_QUAD_VARIANT_WAIT=1` (the earlier behaviour). By
-/// default it does not: a variant not made yet is made on the thread that
-/// waits for it, the title's, a graphics compile of up to 2.7 s in one run
-/// at sea with the whole frame held. Drawn with its base pipeline meanwhile,
-/// the draw covers the pixels the mask would leave out, for the frames until
-/// the workers have made the variant.
-fn quad_variant_waits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
-        if on {
-            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
-        }
-        on
+/// `LARP_WAIT_PIPELINES`: on unless an off word.
+fn parse_wait_pipelines(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
 }
 
-fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
-    let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
-}
-
-/// Milliseconds since the first call, never 0 (0 means "never" in
-/// [`Pending::dropped_at_ms`]).
-fn now_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
-
-/// Whether a pipeline first budget-dropped at `dropped_at` (ms, 0: never)
-/// may still be dropped without a wait at `now`.
-fn drop_window_open(dropped_at: u64, now: u64, window: Option<Duration>) -> bool {
-    let Some(window) = window else { return false };
-    dropped_at != 0 && now.saturating_sub(dropped_at) < window.as_millis() as u64
-}
-
-/// Opt-in drop window (`LARP_PIPELINE_DROP_MS=<ms>`, needs
-/// `LARP_PIPELINE_WAIT_MS`): after a non-lasting graphics pipeline's first
-/// budgeted wait runs out, its draws keep being dropped (no wait) for this
-/// long while a worker makes it, and only then does an ask wait in full.
-/// Unset or 0 keeps upstream's drop-once behaviour (#335).
-fn pipeline_drop_window() -> Option<Duration> {
-    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        let window = parse_wait_budget(std::env::var("LARP_PIPELINE_DROP_MS").ok().as_deref());
-        if let Some(d) = window {
-            tracing::info!(
-                window_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines still being made are dropped without a wait for this long \
-                 after their first budget drop (LARP_PIPELINE_DROP_MS)"
-            );
-        }
-        window
-    })
-}
-
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
-fn pipeline_wait_budget() -> Option<Duration> {
-    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
-        if let Some(d) = budget {
-            tracing::info!(
-                budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
-            );
-        }
-        budget
-    })
-}
-
-/// Whether a draw or dispatch whose pipeline is being made waits for it,
-/// however long that takes: nothing is dropped for a pipeline that is
-/// being made. On where the title's watchdog can be fed
-/// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's
-/// budget ([`wait`]) and the waits past it ([`wait_lasting`]).
+/// Whether draws and dispatches wait for their pipelines (the default).
+/// `LARP_WAIT_PIPELINES=0` drops them until the workers have made it.
 ///
-/// Two cold runs dropped the first frames of work the title
-/// sets up once and then carries from frame to frame (hair strands, the
-/// sky's and the lights' caches), and stayed wrong minutes after every
-/// pipeline was made (hair broken, the scene darker); a warm run,
-/// same build, dropped almost nothing and was right. A warm run's late
-/// pipeline is rare (18 first drops in all of it) and costs one load or
-/// compile (a tenth of a second mostly; graphics ones are made on the
-/// waiting thread), so it is waited for too.
-fn waits_for_all() -> bool {
+/// Dropping them is not harmless: two cold runs dropped the first frames of
+/// work the title sets up once and then carries from frame to frame (hair
+/// strands, the sky's and the lights' caches), and stayed wrong minutes after
+/// every pipeline was made (hair broken, the scene darker).
+fn pipeline_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
-        tracing::info!(
-            on,
-            "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
-             watchdog is fed)"
-        );
+        let on = parse_wait_pipelines(std::env::var("LARP_WAIT_PIPELINES").ok().as_deref());
+        if !on {
+            tracing::warn!("pipelines: draws and dispatches are dropped while their pipeline is made (LARP_WAIT_PIPELINES)");
+        }
         on
     })
 }
@@ -1706,7 +1546,7 @@ fn made_so_far() -> u64 {
 static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Every microsecond a title thread spent in a pipeline wait scope, sampled
-/// or not, including time in a compile past the frame's budget. Sequential
+/// or not, including time in a compile on this thread. Sequential
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
@@ -1726,8 +1566,7 @@ fn blocked_ms() -> f64 {
 /// pipeline queued at creation ([`created`]) the workers are all busy, and
 /// a pipeline put at the front waited for one of them to come free; made
 /// here, the title's next need is a compiler of its own beside the
-/// workers. (The budgeted waits leave compute to the workers: a compile
-/// can take many seconds, and those waits can end.)
+/// workers.
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     let _fg = FgWaitGuard::enter();
@@ -1780,6 +1619,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     record_window_wait(p.kind_index(), waited.as_micros() as u64);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, waited.as_micros() as u64);
     if long_in_play(waited, startup_active()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1956,49 +1797,12 @@ fn feeder() {
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
 
-/// The waits past the frame's budget ([`wait_lasting`]) go only to work
-/// the title asks for once (as first made they did not):
-///
-/// - Only in the frame a pipeline is first asked for. A program the title
-///   runs every frame asks again in the next one and loses one frame's
-///   output; one it runs once has no next frame. At world entry in one cold run
-///   753 pipelines' lasting work and 562 others
-///   were dropped in one frame; "made after drops" showed most of them
-///   running every frame (CS_ComputeImposterTransform: 16,294 dispatches
-///   dropped over 54 frames), and 15 of the 17 waits were lost, at
-///   4 s a frame, until the 60 s the run had were gone.
-/// - The pipeline waited for goes to the front of the queue: it waited
-///   behind the 1,145 asked for before it, which a 4 s wait cannot outlast.
-/// - In place of 60 s per run: waits bank a quarter of the time that
-///   passes, up to this, so later once-work (a character baked as it
-///   streams in) still finds some, and frames are held for no more than a
-///   quarter of any long stretch.
-const LASTING_BANK: Duration = Duration::from_secs(8);
-
-/// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
-fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
-}
-
-/// A draw or dispatch keeps what it would write when its pipeline is still
-/// being made:
-///
-/// - A graphics pipeline no worker has taken yet is made by the title's
-///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. In one run the workers were
-///   at the compute programs a change had made new (1,757 queued), and the
-///   decoration bake's first draw (`PS_BakeDecorations`) waited
-///   its 500 ms for one of them to come free and was dropped: its pipeline
-///   was made 0.8 s after its first bind, the driver's part in 11 ms.
-///   Graphics pipelines took a driver at most 2.1 s in those runs
-///   (90% under 0.45 s); compute pipelines up to 14 s (90% under 2.6 s),
-///   and are left to the workers.
-/// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
-///   past the frame's wait ([`wait_lasting`]).
+/// A graphics or compute pipeline no worker has taken yet is made by the
+/// title's thread that waits for it, not behind the queued ones. In one run
+/// the workers were at the compute programs a change had made new (1,757
+/// queued), and the decoration bake's first draw (`PS_BakeDecorations`)
+/// waited 500 ms for one of them to come free, though its pipeline took the
+/// driver 11 ms.
 ///
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
@@ -2078,113 +1882,6 @@ static WORKERS: AtomicU64 = AtomicU64::new(0);
 /// Pipelines being made now, by workers and by title threads.
 pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
-}
-
-/// What all of a frame's waits past its budget may take ([`wait_lasting`]).
-const LASTING_FRAME: Duration = Duration::from_secs(4);
-
-/// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
-/// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
-/// all of a frame's such waits together, and what is banked
-/// ([`LASTING_BANK`]), so no frame is held anywhere near the title's watchdog (about 30 s
-/// without its main thread advancing, `larp-loader` `hooks`). A compute
-/// pipeline is waited for, not made here: one can take a driver many
-/// seconds, and a wait can end.
-fn wait_lasting(p: &Arc<Pending>, frame: u64) {
-    let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
-    let _fg = FgWaitGuard::enter();
-    /// The frame `frame_spent` is of; what was taken of it; what is
-    /// banked ([`LASTING_BANK`]) and when that was last counted.
-    struct Spent {
-        frame: u64,
-        frame_spent: Duration,
-        bank: Option<(Duration, Instant)>,
-    }
-    static SPENT: Mutex<Spent> = Mutex::new(Spent {
-        frame: u64::MAX,
-        frame_spent: Duration::ZERO,
-        bank: None,
-    });
-    let left = {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.frame != frame {
-            (spent.frame, spent.frame_spent) = (frame, Duration::ZERO);
-        }
-        let now = Instant::now();
-        let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
-        let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
-        spent.bank = Some((room, now));
-        let left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
-        spent.frame_spent += left;
-        if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = banked.saturating_sub(left);
-        }
-        left
-    };
-    if left.is_zero() {
-        return;
-    }
-    let started = Instant::now();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
-        until_made(p, left);
-    }
-    let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
-    let waited = whole.min(left);
-    {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.frame == frame {
-            spent.frame_spent = spent.frame_spent.saturating_sub(left - waited);
-        }
-        if let Some((banked, _)) = spent.bank.as_mut() {
-            *banked = (*banked + (left - waited)).min(LASTING_BANK);
-        }
-    }
-    let kept = p.made.get().is_some();
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        tracing::debug!(
-            frame,
-            ms = waited.as_millis() as u64,
-            kept,
-            "pipeline: a draw or dispatch whose loss would last waited for it past the frame's budget (the first)"
-        );
-    });
-    KEPT[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
-    KEPT_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
-}
-
-/// Waits past the frames' budgets ([`wait_lasting`]) that ended with the
-/// pipeline made, and those that did not; and their milliseconds.
-static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static KEPT_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Waits until `p` is made or `left` has passed. At each wake the worker
-/// making it, once one has taken it, is raised to normal priority
-/// ([`boost_maker`]), outside `DONE`'s lock; `made` is looked at under the
-/// lock before each wait, and set before the lock is taken to notify, so no
-/// notification is missed. A pipeline still queued when the wait begins has
-/// no maker to raise, and the next wake may be its own completion: the
-/// worker that takes it raises itself then, the ask being made before
-/// ([`boost_on_pop`]).
-fn until_made(p: &Pending, left: Duration) {
-    let started = Instant::now();
-    let (lock, done) = &DONE;
-    loop {
-        boost_maker(p);
-        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
-            break;
-        }
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
-    }
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
@@ -2955,79 +2652,6 @@ fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
-///
-/// The frame's budget is one for all threads together: a thread that
-/// waits takes what is left of it and gives back what it did not use.
-/// Counted only when a wait had ended, the budget was one per thread: each
-/// of the title's five recording threads began its first wait of a frame
-/// with nothing counted yet and waited the whole half second, 2.5 s of
-/// waiting in every frame in which pipelines were being made (several runs:
-/// "2504 ms waiting for pipelines" in each such frame).
-fn run_with_frame_budget(
-    spent_lock: &Mutex<(u64, Duration)>,
-    budget: Duration,
-    frame: u64,
-    kind: usize,
-    f: impl FnOnce(Duration),
-) {
-    let left = {
-        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
-    };
-    if left.is_zero() {
-        return;
-    }
-    let _fg = FgWaitGuard::enter();
-    let started = Instant::now();
-    f(left);
-    let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
-    let waited = whole.min(left);
-    {
-        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            spent.1 = spent.1.saturating_sub(left - waited);
-        }
-    }
-    let elapsed_us = started.elapsed().as_micros() as u64;
-    record_window_wait(kind, elapsed_us);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
-}
-
-fn wait(p: &Pending, frame: u64) {
-    let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, p.kind_index(), |left| {
-        // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
-        } else {
-            until_made(p, left);
-        }
-    });
-}
-
-/// Waits up to `budget` per title frame (shared across all threads) for a
-/// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
-    let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, p.kind_index(), |left| {
-        until_made(p, left);
-    });
-}
-
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
@@ -3623,7 +3247,7 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
                 // A draw asked for it before this worker took it: a
                 // title thread may be waiting for it since it was
                 // queued, and found no maker to raise then
-                // ([`until_made`] raises at each wake, and the next
+                // ([`wait_for`] raises its maker, and the next
                 // wake may be this pipeline made). Raised from the
                 // start, and set back after it ([`after_made`]).
                 if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
@@ -4337,9 +3961,6 @@ fn say_drained() {
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             compiler_crashes_caught = GUARD_CAUGHT.load(Ordering::Relaxed),
             not_made_compiler_crashed_before = SKIPPED_BAD.load(Ordering::Relaxed),
-            lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
-            lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
-            lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -4666,15 +4287,44 @@ mod tests {
     }
 
     #[test]
-    fn parse_wait_budget_handles_opt_in_values() {
-        assert_eq!(parse_wait_budget(None), None);
-        assert_eq!(parse_wait_budget(Some("")), None);
-        assert_eq!(parse_wait_budget(Some("0")), None);
-        assert_eq!(parse_wait_budget(Some(" 0 ")), None);
-        assert_eq!(parse_wait_budget(Some("-5")), None);
-        assert_eq!(parse_wait_budget(Some("invalid")), None);
-        assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
-        assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    fn pipelines_are_waited_for_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("other")] {
+            assert!(parse_wait_pipelines(on), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!parse_wait_pipelines(Some(off)), "{off:?}");
+        }
+    }
+
+    /// A pipeline a "worker" holds for longer than the old 500 ms frame
+    /// budget is waited for in full, and nothing is dropped: graphics,
+    /// compute and the quad mask variant alike.
+    #[test]
+    fn a_draw_waits_unbounded_for_its_pipeline_and_drops_nothing() {
+        const MAKE: Duration = Duration::from_millis(700);
+        let base = pending("pixel", "waited base");
+        let quad = Arc::new(Pending::quad_of(&base));
+        let compute = pending("compute", "waited compute");
+        let _ = take_window_waits();
+        for p in [pending("pixel", "waited graphics"), compute, quad] {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            let maker = p.clone();
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(MAKE);
+                let _ = maker.made.set(None);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+            });
+            let asked = Instant::now();
+            assert!(ready_with(&p, true).is_none(), "it could not be made");
+            assert!(p.made.get().is_some(), "returned before it was made");
+            assert!(asked.elapsed() >= MAKE - Duration::from_millis(100));
+            worker.join().unwrap();
+        }
+        let waits = take_window_waits();
+        assert_eq!(waits.dropped, 0);
+        assert!(waits.waits >= 3);
     }
 
     #[test]
@@ -5113,71 +4763,12 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
-        let b = Some(Duration::from_millis(8));
-        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
-        for lasting in [false, true] {
-            for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
-                }
-            }
-        }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
-        assert_eq!(
-            budgeted_wait(false, false, false, b, true),
-            BudgetedWait::Wait(Duration::from_millis(8))
-        );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
-    }
-
-    #[test]
     fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
         assert!(keeps_quad_variant(true, false));
         // Low Windows commit headroom pauses their retention, as the drawn pipelines'.
         assert!(!keeps_quad_variant(true, true));
         assert!(!keeps_quad_variant(false, false));
         assert!(!keeps_quad_variant(false, true));
-    }
-
-    #[test]
-    fn quad_mask_variants_are_not_waited_for_by_default() {
-        let b = Some(Duration::from_millis(8));
-        for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
-                // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
-            }
-        }
-        // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(
-            budgeted_wait(false, false, false, b, false),
-            BudgetedWait::Wait(Duration::from_millis(8))
-        );
-    }
-
-    #[test]
-    fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
-        // A title thread making a pipeline itself does not stop at `left`:
-        // the counter keeps the compile past the budget, which the clamped
-        // value used for the give-back would drop.
-        static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-        let before = BLOCKED_US.load(Ordering::Relaxed);
-        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, 0, |left| {
-            assert!(left <= Duration::from_millis(2));
-            std::thread::sleep(Duration::from_millis(20));
-        });
-        let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
-        assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
     }
 
     #[test]
@@ -5507,7 +5098,7 @@ mod tests {
     }
 
     /// A pipeline a draw asked for while it was still queued: a thread that
-    /// waited for it from then (`wait_budgeted`, [`until_made`]) found no
+    /// waited for it from then (a `ready` call) found no
     /// maker to raise, and might not wake again before it is made. The
     /// worker that takes it raises itself, once; the waiter then leaves it.
     #[test]
@@ -5712,22 +5303,6 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
-    }
-
-    #[test]
-    fn drop_window_only_opens_after_a_first_drop_and_closes_on_time() {
-        let w = Some(Duration::from_millis(1000));
-        // No window configured: upstream drop-once behaviour.
-        assert!(!drop_window_open(500, 600, None));
-        // Never dropped yet.
-        assert!(!drop_window_open(0, 600, w));
-        // Inside the window.
-        assert!(drop_window_open(500, 500, w));
-        assert!(drop_window_open(500, 1499, w));
-        // Window over: the next ask waits in full.
-        assert!(!drop_window_open(500, 1500, w));
-        assert!(!drop_window_open(500, 9000, w));
-        assert!(now_ms() >= 1);
     }
 
     #[test]

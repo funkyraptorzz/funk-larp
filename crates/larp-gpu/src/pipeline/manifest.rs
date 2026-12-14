@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 65] = [
+const RUNTIME_ONLY: [&str; 66] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -67,6 +67,7 @@ const RUNTIME_ONLY: [&str; 65] = [
     "LARP_PATCH_INSERTQ",
     "LARP_OPT_FENCE_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_WAIT_PIPELINES",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_THROTTLE_NV_COMPILER",
     // The host's compute queue type and the title's recording threads: they
@@ -826,6 +827,7 @@ mod tests {
             ("LARP_WARM", "all"),
             ("LARP_WARM", "used"),
             ("LARP_PIPELINE_DROP_MS", "500"),
+            ("LARP_WAIT_PIPELINES", "0"),
             ("LARP_HOT_PIPELINES", "0"),
             ("LARP_COMPILER_GUARD", "0"),
             ("LARP_PIPELINE_BANNER", "startup"),

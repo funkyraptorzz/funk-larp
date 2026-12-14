@@ -2812,8 +2812,9 @@ impl State {
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
     /// sample mask leaves out pixels of the quad, with their bits for its
-    /// pixel stage; `p` itself otherwise, and while the variant is being made
-    /// or when it cannot be (drawn whole, as without the mask).
+    /// pixel stage; `p` itself otherwise, and when the variant cannot be made
+    /// (drawn whole, as without the mask; also while it is being made with
+    /// `LARP_WAIT_PIPELINES=0`).
     fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
@@ -5461,27 +5462,18 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a mesh dispatch of `x`, `y`, `z` groups on the host.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         if self.masked_out() {
             return;
         }
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+        let [x, y, z] = mesh_groups([x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true);
         if ran {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            list.note_op(|| self.op_text(format!("mesh {x} {y} {z}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
             #[cfg(feature = "diagnostics")]
@@ -5489,9 +5481,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list.list7().DispatchMesh(x, 1, 1) };
+            unsafe { list.list.list7().DispatchMesh(x, y, z) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7657,6 +7649,23 @@ impl State {
         }
         true
     }
+}
+
+/// A mesh dispatch's group counts, each cut to 65,535: more in a dimension is
+/// undefined on the host (D3D12's limit); said once.
+fn mesh_groups(groups: [u32; 3]) -> [u32; 3] {
+    if groups.iter().any(|&n| n > 65_535) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(?groups, "a mesh dispatch over 65,535 groups in a dimension is cut to 65,535"));
+    }
+    groups.map(|n| n.min(65_535))
+}
+
+#[test]
+fn a_mesh_dispatch_keeps_all_three_group_counts() {
+    assert_eq!(mesh_groups([7, 3, 2]), [7, 3, 2]);
+    assert_eq!(mesh_groups([5, 0, 0]), [5, 0, 0]);
+    assert_eq!(mesh_groups([70_000, 1, 65_536]), [65_535, 1, 65_535]);
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
