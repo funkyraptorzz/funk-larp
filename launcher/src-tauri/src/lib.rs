@@ -1,0 +1,837 @@
+//! The Funk Launcher's commands. The page only names things (a setting, a
+//! fork, a listed backup); paths and process arguments are decided here.
+
+mod config;
+mod diagnostics;
+mod launch;
+mod paths;
+mod preflight;
+mod process;
+mod saves;
+#[cfg(test)]
+mod testutil;
+mod updates;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
+
+use config::{FileKind, Ini};
+use paths::{Env, Install};
+
+/// What the launcher itself remembers, in `%APPDATA%\funk-larp\launcher.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Prefs {
+    root: Option<PathBuf>,
+    console: Option<String>,
+    motion_paused: bool,
+    bench_kit: Option<PathBuf>,
+    bench_cmd: Option<PathBuf>,
+}
+
+impl Prefs {
+    fn console(&self) -> &'static str {
+        match self.console.as_deref() {
+            Some("series-s") => "series-s",
+            _ => "series-x",
+        }
+    }
+}
+
+/// The two files as they were before the last change, for Undo.
+struct Undo {
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+    console: Option<String>,
+}
+
+struct App {
+    env: Env,
+    prefs: Mutex<Prefs>,
+    /// Held while files change or the game starts, so they never overlap.
+    work: Mutex<Option<Undo>>,
+    /// The game was started and its script has not ended.
+    launched: AtomicBool,
+}
+
+impl App {
+    fn prefs(&self) -> Prefs {
+        self.prefs.lock().unwrap().clone()
+    }
+
+    fn update_prefs(&self, change: impl FnOnce(&mut Prefs)) -> Result<(), String> {
+        let mut prefs = self.prefs.lock().unwrap();
+        change(&mut prefs);
+        let text = serde_json::to_vec_pretty(&*prefs).map_err(|e| e.to_string())?;
+        config::write_atomic(&self.env.state_file(), &text)
+    }
+
+    fn install(&self) -> Result<Install, String> {
+        let configured = std::env::var_os("FUNK_LAUNCHER_ROOT")
+            .map(PathBuf::from)
+            .filter(|p| paths::is_root(p))
+            .or_else(|| self.prefs().root);
+        let exe = std::env::current_exe().ok();
+        paths::resolve_root(configured.as_deref(), exe.as_deref())
+            .map(|root| Install::resolve(&root, &self.env))
+            .ok_or_else(|| "Choose the FUNK install folder first".to_owned())
+    }
+
+    fn running(&self) -> bool {
+        self.launched.load(Ordering::SeqCst) || process::game_running()
+    }
+
+    fn work(&self) -> MutexGuard<'_, Option<Undo>> {
+        self.work.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The `options.ini` keys this install's script accepts, with its defaults.
+fn script_defaults(install: &Install) -> BTreeMap<String, String> {
+    fs::read_to_string(install.bin().join("launch-funk.ps1"))
+        .map(|s| config::script_defaults(&s))
+        .unwrap_or_default()
+}
+
+fn config_backups(install: &Install, kind: FileKind) -> PathBuf {
+    match kind {
+        FileKind::Options => install.root.join("launcher-backups"),
+        FileKind::Settings => install.save_backups().join("config"),
+    }
+}
+
+/// Applies changes to both files and remembers how they were.
+fn apply(app: &App, changes: &[(String, String)], console: Option<&str>) -> Result<(), String> {
+    let mut undo = app.work();
+    if app.running() {
+        return Err("Close the game before changing settings".into());
+    }
+    let install = app.install()?;
+    let defaults = script_defaults(&install);
+    for (key, _) in changes {
+        let needs_script = config::field(key).is_some_and(|f| f.file == FileKind::Options);
+        if needs_script && !defaults.is_empty() && !defaults.contains_key(key) {
+            return Err(format!("This build's launcher script does not know {key}"));
+        }
+    }
+    let files = install.files();
+    let before = Undo {
+        files: [&files.options, &files.settings]
+            .map(|p| (p.clone(), fs::read(p).ok()))
+            .into(),
+        console: app.prefs().console,
+    };
+    files.apply(changes, &defaults, |kind| config_backups(&install, kind))?;
+    if let Some(console) = console {
+        app.update_prefs(|p| p.console = Some(console.to_owned()))?;
+    }
+    *undo = Some(before);
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Settings {
+    fields: &'static [config::Field],
+    presets: &'static [config::Preset],
+    values: BTreeMap<String, String>,
+    unsupported: Vec<&'static str>,
+    console: &'static str,
+    preset: &'static str,
+    can_undo: bool,
+    /// Lines that would make the launch script stop.
+    problems: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    version: &'static str,
+    root: Option<PathBuf>,
+    build: String,
+    game_dir: Option<PathBuf>,
+    game_ok: bool,
+    running: bool,
+    motion_paused: bool,
+    data_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    last_save: Option<saves::Item>,
+    commands: Vec<String>,
+    settings: Settings,
+    error: Option<String>,
+}
+
+fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String>) {
+    let mut settings = Settings {
+        fields: config::FIELDS,
+        presets: config::PRESETS,
+        values: BTreeMap::new(),
+        unsupported: Vec::new(),
+        console: app.prefs().console(),
+        preset: "custom",
+        can_undo: app.work().is_some(),
+        problems: Vec::new(),
+    };
+    let Some(install) = install else {
+        return (settings, None);
+    };
+    let defaults = script_defaults(install);
+    let files = install.files();
+    if !defaults.is_empty() {
+        settings.unsupported = config::FIELDS
+            .iter()
+            .filter(|f| f.file == FileKind::Options && !defaults.contains_key(f.key))
+            .map(|f| f.key)
+            .collect();
+        if let Ok(ini) = Ini::load(&files.options) {
+            settings.problems = ini
+                .entries()
+                .filter(|(k, _)| !defaults.contains_key(&k.to_ascii_lowercase()))
+                .map(|(k, _)| format!("options.ini has a key the launch script rejects: {k}"))
+                .collect();
+        }
+    }
+    let error = match files.values(&defaults) {
+        Ok(values) => {
+            settings.preset = config::detect_preset(&values, settings.console);
+            settings.values = values;
+            None
+        }
+        Err(e) => Some(e),
+    };
+    (settings, error)
+}
+
+#[tauri::command(async)]
+fn snapshot(app: State<'_, App>) -> Snapshot {
+    let install = app.install();
+    let error = install.as_ref().err().cloned();
+    let install = install.ok();
+    let (settings, settings_error) = settings_of(&app, install.as_ref());
+    let game_dir = install.as_ref().and_then(|i| paths::read_game_dir(&i.root));
+    let game_ok = install
+        .as_ref()
+        .zip(game_dir.as_ref())
+        .is_some_and(|(i, g)| i.root.join(g).join(paths::GAME_EXE).is_file());
+    Snapshot {
+        version: env!("CARGO_PKG_VERSION"),
+        root: install.as_ref().map(|i| i.root.clone()),
+        build: install
+            .as_ref()
+            .and_then(|i| i.root.file_name())
+            .map_or_else(
+                || "no install".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+        game_dir,
+        game_ok,
+        running: app.running(),
+        motion_paused: app.prefs().motion_paused,
+        data_dir: install.as_ref().map(|i| i.data.clone()),
+        cache_dir: install.as_ref().map(|i| i.cache.clone()),
+        last_save: install
+            .as_ref()
+            .and_then(|i| saves::scan(i, &app.env).entries.into_iter().next()),
+        commands: install
+            .as_ref()
+            .map(|i| launch::classic_commands(&i.root))
+            .unwrap_or_default(),
+        settings,
+        error: error.or(settings_error),
+    }
+}
+
+#[derive(Serialize)]
+struct Preflight {
+    gpu: Option<preflight::Gpu>,
+    ram_bytes: Option<u64>,
+    display: Option<preflight::Display>,
+    dlls: Vec<preflight::Dll>,
+    heap: preflight::ShaderHeap,
+    recommended_heap_mb: Option<u32>,
+    low_vram: bool,
+}
+
+fn run_preflight(app: &App) -> Preflight {
+    let gpu = preflight::gpu();
+    let install = app.install().ok();
+    let vendor = gpu.as_ref().map(|g| g.vendor_id);
+    let dlls = install
+        .as_ref()
+        .map(|i| preflight::check_dlls(&i.bin(), vendor))
+        .unwrap_or_default();
+    let heap = match &install {
+        Some(i) if vendor == Some(preflight::NVIDIA) && !app.running() => {
+            preflight::shader_heap(&i.bin())
+        }
+        _ => preflight::ShaderHeap::default(),
+    };
+    Preflight {
+        recommended_heap_mb: gpu
+            .as_ref()
+            .and_then(|g| preflight::recommended_heap(g, &heap)),
+        low_vram: gpu.as_ref().is_some_and(preflight::low_vram),
+        ram_bytes: preflight::ram_bytes(),
+        display: preflight::display(),
+        dlls,
+        heap,
+        gpu,
+    }
+}
+
+#[tauri::command(async)]
+fn preflight_check(app: State<'_, App>) -> Preflight {
+    run_preflight(&app)
+}
+
+#[tauri::command(async)]
+fn set_setting(app: State<'_, App>, key: String, value: String) -> Result<(), String> {
+    apply(&app, &[(key, value)], None)
+}
+
+#[tauri::command(async)]
+fn set_console(app: State<'_, App>, console: String) -> Result<(), String> {
+    if !matches!(console.as_str(), "series-x" | "series-s") {
+        return Err("Unknown console profile".into());
+    }
+    app.update_prefs(|p| p.console = Some(console))
+}
+
+#[tauri::command(async)]
+fn apply_preset(app: State<'_, App>, id: String) -> Result<(), String> {
+    let preset = config::PRESETS
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or("Unknown preset")?;
+    let supported = script_defaults(&app.install()?);
+    // Older scripts lack some keys; the preset sets the ones they know.
+    let changes: Vec<(String, String)> = preset
+        .values
+        .iter()
+        .filter(|(k, _)| {
+            supported.is_empty()
+                || config::field(k)
+                    .is_none_or(|f| f.file == FileKind::Settings || supported.contains_key(*k))
+        })
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    apply(&app, &changes, Some(preset.console))
+}
+
+#[tauri::command(async)]
+fn reset_settings(app: State<'_, App>) -> Result<(), String> {
+    let defaults = script_defaults(&app.install()?);
+    let changes: Vec<(String, String)> = config::FIELDS
+        .iter()
+        .filter(|f| {
+            f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key)
+        })
+        .map(|f| (f.key.to_owned(), config::default_of(f, &defaults)))
+        .collect();
+    apply(&app, &changes, None)
+}
+
+#[tauri::command(async)]
+fn undo_settings(app: State<'_, App>) -> Result<(), String> {
+    let mut undo = app.work();
+    if app.running() {
+        return Err("Close the game before changing settings".into());
+    }
+    let last = undo.take().ok_or("Nothing to undo")?;
+    for (path, bytes) in last.files {
+        match bytes {
+            Some(bytes) if fs::read(&path).ok().as_ref() != Some(&bytes) => {
+                config::write_atomic(&path, &bytes)?
+            }
+            Some(_) => {}
+            // The change made this file.
+            None if path.is_file() => fs::remove_file(&path).map_err(|e| e.to_string())?,
+            None => {}
+        }
+    }
+    app.update_prefs(|p| p.console = last.console)
+}
+
+fn ini_path(app: &App, file: FileKind) -> Result<PathBuf, String> {
+    Ok(app.install()?.files().path(file).to_path_buf())
+}
+
+fn kind_of(name: &str) -> Result<FileKind, String> {
+    match name {
+        "options" => Ok(FileKind::Options),
+        "settings" => Ok(FileKind::Settings),
+        _ => Err("Unknown file".into()),
+    }
+}
+
+#[tauri::command(async)]
+fn read_ini(app: State<'_, App>, file: String) -> Result<String, String> {
+    Ini::load(&ini_path(&app, kind_of(&file)?)?).map(|i| i.text())
+}
+
+#[tauri::command(async)]
+fn export_ini(
+    handle: AppHandle,
+    app: State<'_, App>,
+    file: String,
+) -> Result<Option<PathBuf>, String> {
+    let kind = kind_of(&file)?;
+    let text = Ini::load(&ini_path(&app, kind)?)?.text();
+    let Some(dest) = handle
+        .dialog()
+        .file()
+        .set_file_name(format!("{file}.ini"))
+        .add_filter("INI", &["ini"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let dest = dest.into_path().map_err(|e| e.to_string())?;
+    config::write_atomic(&dest, text.as_bytes())?;
+    Ok(Some(dest))
+}
+
+/// Takes the values the launcher knows from chosen INI files. Comments, other
+/// keys and paths in them are not taken.
+#[tauri::command(async)]
+fn import_ini(handle: AppHandle, app: State<'_, App>) -> Result<Option<String>, String> {
+    let Some(picked) = handle
+        .dialog()
+        .file()
+        .add_filter("INI", &["ini"])
+        .blocking_pick_files()
+    else {
+        return Ok(None);
+    };
+    let mut changes = Vec::new();
+    let mut skipped = 0;
+    for file in picked {
+        let path = file.into_path().map_err(|e| e.to_string())?;
+        if fs::metadata(&path).map_or(true, |m| m.len() > 1 << 20) {
+            return Err("Choose INI files up to 1 MB".into());
+        }
+        for (key, value) in Ini::load(&path)?.entries() {
+            let key = key.to_ascii_lowercase();
+            let value = value.to_ascii_lowercase();
+            match config::field(&key) {
+                Some(f) if config::accepts(f, &value) => changes.push((key, value)),
+                Some(_) => skipped += 1,
+                None => {}
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Err("No supported values found".into());
+    }
+    let supported = script_defaults(&app.install()?);
+    let count = changes.len();
+    changes.retain(|(k, _)| {
+        supported.is_empty()
+            || config::field(k)
+                .is_none_or(|f| f.file == FileKind::Settings || supported.contains_key(k))
+    });
+    skipped += count - changes.len();
+    apply(&app, &changes, None)?;
+    Ok(Some(format!(
+        "Loaded {} settings, skipped {skipped}",
+        changes.len()
+    )))
+}
+
+fn pick_folder(handle: &AppHandle, title: &str) -> Option<PathBuf> {
+    handle
+        .dialog()
+        .file()
+        .set_title(title)
+        .blocking_pick_folder()?
+        .into_path()
+        .ok()
+}
+
+#[tauri::command(async)]
+fn choose_root(handle: AppHandle, app: State<'_, App>) -> Result<bool, String> {
+    let Some(dir) = pick_folder(&handle, "Choose the FUNK install folder") else {
+        return Ok(false);
+    };
+    let dir = match dir.file_name() {
+        Some(n) if n.eq_ignore_ascii_case("bin") && !paths::is_root(&dir) => {
+            dir.parent().map(PathBuf::from).unwrap_or(dir)
+        }
+        _ => dir,
+    };
+    if !paths::is_root(&dir) {
+        return Err("That folder has no bin\\larp.exe or bin\\launch-funk.ps1".into());
+    }
+    let mut undo = app.work();
+    *undo = None;
+    app.update_prefs(|p| p.root = Some(dir))?;
+    Ok(true)
+}
+
+#[tauri::command(async)]
+fn choose_game_dir(handle: AppHandle, app: State<'_, App>) -> Result<bool, String> {
+    let install = app.install()?;
+    let Some(dir) = pick_folder(&handle, "Choose the game folder") else {
+        return Ok(false);
+    };
+    paths::write_game_dir(&install.root, &dir)?;
+    Ok(true)
+}
+
+#[derive(Clone, Serialize)]
+struct GameState {
+    running: bool,
+    exit_code: Option<i32>,
+}
+
+/// Waits for a started script and tells the page how it ended.
+fn watch_child(handle: AppHandle, mut child: Child) {
+    std::thread::spawn(move || {
+        let exit_code = child.wait().ok().and_then(|s| s.code());
+        let app = handle.state::<App>();
+        app.launched.store(false, Ordering::SeqCst);
+        let _ = handle.emit(
+            "game-state",
+            GameState {
+                running: process::game_running(),
+                exit_code,
+            },
+        );
+    });
+}
+
+#[tauri::command(async)]
+fn launch_game(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("The game is already running".into());
+    }
+    let install = app.install()?;
+    let values = install.files().values(&script_defaults(&install))?;
+    let child = launch::start(&install, app.prefs().console(), &values)?;
+    app.launched.store(true, Ordering::SeqCst);
+    let _ = handle.emit(
+        "game-state",
+        GameState {
+            running: true,
+            exit_code: None,
+        },
+    );
+    watch_child(handle.clone(), child);
+    Ok(())
+}
+
+/// Runs a `.cmd` of the install: a classic launcher, setup or a fix.
+#[tauri::command(async)]
+fn run_command_file(handle: AppHandle, app: State<'_, App>, name: String) -> Result<(), String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game first".into());
+    }
+    let mut child = launch::run_cmd(&app.install()?.root, &name)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = handle.emit("checks-changed", ());
+    });
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn scan_saves(app: State<'_, App>) -> Result<saves::Scan, String> {
+    Ok(saves::scan(&app.install()?, &app.env))
+}
+
+#[tauri::command(async)]
+fn backup_saves(app: State<'_, App>) -> Result<String, String> {
+    let _work = app.work();
+    saves::backup(&app.install()?, app.running())
+}
+
+#[tauri::command(async)]
+fn import_saves(app: State<'_, App>, fork: String) -> Result<Option<String>, String> {
+    let mut undo = app.work();
+    let backup = saves::import(&app.install()?, &app.env, &fork, app.running())?;
+    // Undo would put the old settings.ini into the imported set.
+    *undo = None;
+    Ok(backup)
+}
+
+#[tauri::command(async)]
+fn restore_saves(app: State<'_, App>, id: String) -> Result<Option<String>, String> {
+    let mut undo = app.work();
+    let backup = saves::restore(&app.install()?, &id, app.running())?;
+    *undo = None;
+    Ok(backup)
+}
+
+#[derive(Serialize)]
+struct Diagnostics {
+    cache: diagnostics::Cache,
+    log: String,
+    bench: diagnostics::Bench,
+    bench_cmd: Option<PathBuf>,
+}
+
+#[tauri::command(async)]
+fn diagnostics_report(app: State<'_, App>) -> Diagnostics {
+    let prefs = app.prefs();
+    Diagnostics {
+        cache: app
+            .install()
+            .map(|i| diagnostics::cache(&i.cache))
+            .unwrap_or_default(),
+        log: diagnostics::log_tail(&app.env, 200),
+        bench: diagnostics::bench(prefs.bench_kit.as_deref(), &app.env),
+        bench_cmd: prefs.bench_cmd,
+    }
+}
+
+#[tauri::command(async)]
+fn export_support_zip(app: State<'_, App>) -> Result<PathBuf, String> {
+    let install = app.install()?;
+    let check = run_preflight(&app);
+    let summary = format!(
+        "Funk Launcher {}\nBuild folder: {}\nConsole: {}\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        install
+            .root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        app.prefs().console(),
+        serde_json::to_string_pretty(&check).map_err(|e| e.to_string())?,
+    );
+    let path = diagnostics::support_zip(&install, &app.env, &summary)?;
+    if let Some(dir) = path.parent() {
+        let _ = process::open_folder(dir);
+    }
+    Ok(path)
+}
+
+#[tauri::command(async)]
+fn choose_bench_command(handle: AppHandle, app: State<'_, App>) -> Result<bool, String> {
+    let Some(file) = handle
+        .dialog()
+        .file()
+        .add_filter("Command file", &["cmd"])
+        .blocking_pick_file()
+    else {
+        return Ok(false);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    if !path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("cmd"))
+    {
+        return Err("Choose a .cmd file".into());
+    }
+    app.update_prefs(|p| p.bench_cmd = Some(path))?;
+    Ok(true)
+}
+
+#[tauri::command(async)]
+fn choose_bench_kit(handle: AppHandle, app: State<'_, App>) -> Result<bool, String> {
+    let Some(dir) = pick_folder(&handle, "Choose the activity-bench-kit folder") else {
+        return Ok(false);
+    };
+    if diagnostics::find_kit(Some(&dir), &app.env).as_ref() != Some(&dir) {
+        return Err("That folder has no benchmark results".into());
+    }
+    app.update_prefs(|p| p.bench_kit = Some(dir))?;
+    Ok(true)
+}
+
+/// Runs a listed or previously chosen benchmark `.cmd`, by its path.
+#[tauri::command(async)]
+fn run_benchmark(app: State<'_, App>, path: PathBuf) -> Result<(), String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game first".into());
+    }
+    let prefs = app.prefs();
+    let listed = diagnostics::bench(prefs.bench_kit.as_deref(), &app.env)
+        .commands
+        .contains(&path)
+        || prefs.bench_cmd.as_ref() == Some(&path);
+    if !listed || !path.is_file() {
+        return Err("Choose the benchmark file again".into());
+    }
+    let mut command = std::process::Command::new(&path);
+    command.current_dir(path.parent().ok_or("The file has no folder")?);
+    process::in_new_console(&mut command)
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct Updates {
+    releases: Vec<updates::Release>,
+    error: Option<String>,
+}
+
+#[tauri::command(async)]
+fn check_updates() -> Updates {
+    match updates::releases() {
+        Ok(releases) => Updates {
+            releases,
+            error: None,
+        },
+        Err(e) => Updates {
+            releases: Vec::new(),
+            error: Some(e),
+        },
+    }
+}
+
+#[tauri::command(async)]
+fn local_builds(app: State<'_, App>) -> Result<Vec<updates::Build>, String> {
+    Ok(updates::local_builds(&app.install()?.root))
+}
+
+#[tauri::command(async)]
+fn use_build(app: State<'_, App>, path: PathBuf) -> Result<(), String> {
+    let mut undo = app.work();
+    if app.running() {
+        return Err("Close the game first".into());
+    }
+    let current = app.install()?;
+    let listed = updates::local_builds(&current.root)
+        .iter()
+        .any(|b| b.path == path);
+    if !listed {
+        return Err("Unknown build".into());
+    }
+    // A new folder starts with the same game location.
+    if !path.join("game-dir.txt").exists()
+        && let Some(game) = paths::read_game_dir(&current.root)
+    {
+        paths::write_game_dir(&path, &current.root.join(game))?;
+    }
+    *undo = None;
+    app.update_prefs(|p| p.root = Some(path))
+}
+
+#[tauri::command(async)]
+fn open_release(url: String) -> Result<(), String> {
+    let safe = url.starts_with(updates::REPO_URL)
+        && url
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~:/%+".contains(c));
+    if !safe {
+        return Err("Not a release page of this project".into());
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn open_folder(app: State<'_, App>, which: String) -> Result<(), String> {
+    let logs = app.env.funk_local().join("logs");
+    let path = match which.as_str() {
+        "logs" => logs,
+        "bench" => diagnostics::find_kit(app.prefs().bench_kit.as_deref(), &app.env)
+            .ok_or("No benchmark folder found")?,
+        _ => {
+            let install = app.install()?;
+            match which.as_str() {
+                "root" => install.root,
+                "data" => install.data,
+                "saves" => install.saves(),
+                "cache" => install.cache,
+                "backups" => install.save_backups(),
+                _ => return Err("Unknown folder".into()),
+            }
+        }
+    };
+    process::open_folder(&path)
+}
+
+#[tauri::command(async)]
+fn set_motion_paused(app: State<'_, App>, paused: bool) -> Result<(), String> {
+    app.update_prefs(|p| p.motion_paused = paused)
+}
+
+/// Notices a game started outside the launcher, and its end.
+fn watch_processes(handle: AppHandle) {
+    std::thread::spawn(move || {
+        let mut was = false;
+        loop {
+            let app = handle.state::<App>();
+            let now = app.running();
+            if now != was {
+                was = now;
+                let _ = handle.emit(
+                    "game-state",
+                    GameState {
+                        running: now,
+                        exit_code: None,
+                    },
+                );
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+pub fn run() {
+    let env = Env::system();
+    let prefs = fs::read(env.state_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(App {
+            env,
+            prefs: Mutex::new(prefs),
+            work: Mutex::new(None),
+            launched: AtomicBool::new(false),
+        })
+        .setup(|app| {
+            watch_processes(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            preflight_check,
+            set_setting,
+            set_console,
+            apply_preset,
+            reset_settings,
+            undo_settings,
+            read_ini,
+            export_ini,
+            import_ini,
+            choose_root,
+            choose_game_dir,
+            launch_game,
+            run_command_file,
+            scan_saves,
+            backup_saves,
+            import_saves,
+            restore_saves,
+            diagnostics_report,
+            export_support_zip,
+            choose_bench_command,
+            choose_bench_kit,
+            run_benchmark,
+            check_updates,
+            local_builds,
+            use_build,
+            open_release,
+            open_folder,
+            set_motion_paused,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Funk Launcher");
+}

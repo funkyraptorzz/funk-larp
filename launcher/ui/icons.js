@@ -1,0 +1,26 @@
+'use strict';
+const icons={
+ home:'M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z',
+ settings:'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h6m4 0h8M7 4h4v4H7zM13 10h4v4h-4zM9 16h4v4H9z',
+ saves:'M4 3h12l5 5v13H3V3ZM8 3v6h8V3M7 21v-8h10v8M13 5v2',
+ benchmarks:'M3 18a10 10 0 1 1 18 0ZM12 15l5-6M5 13h1m1-5 1 1m4-4v2m6 6h1',
+ updates:'M20 5v5h-5M4 19v-5h5M4 9a8.6 8.6 0 0 1 16 1m0 5a8.6 8.6 0 0 1-16-1',
+ info:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 11v6M12 7v.5',
+ folder:'M2 6a2 2 0 0 1 2-2h6l2 3h8a2 2 0 0 1 2 2v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1ZM2 10h20',
+ cmd:'M3 4H21V20H3ZM7 9l3 3-3 3m6 0h4',
+ down:'m6 9 6 6 6-6',right:'M4 12h16m-6-6 6 6-6 6',arrow:'M6 18 18 6H7m11 0v11',
+ enter:'M20 5v10H4m5 5-5-5 5-5',layers:'m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
+ play:'M6 3.8 20 12 6 20.2Z',pause:'M8 5v14m8-14v14',
+ check:'m4 12 5 5L20 6',
+ gpu:'M2 6h20v12H2ZM6 18v2h9v-2M11 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Zm8 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
+ ram:'M2 6h20v11H2ZM5 17v2m3-2v2m3-2v2m5-2v2m3-2v2M6 10v3m4-3v3m4-3v3m4-3v3',
+ monitor:'M2 4H22V17H2ZM8 21h8m-4-4v4',
+ ok:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM7.5 12l3 3 6-6',
+ warn:'M12 3 1.8 20.5h20.4ZM12 9v5m0 3v.2',
+ bad:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM9 9l6 6m0-6-6 6',
+ download:'M12 3v12m-5-5 5 5 5-5M3 16v5h18v-5',
+ upload:'M12 16V4m-5 5 5-5 5 5M3 16v5h18v-5',
+ copy:'M9 9H21V21H9ZM5 15H3V3h12v2',
+ close:'M5 5l14 14m0-14L5 19',clock:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2',
+ box:'m3 7 9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5'
+};

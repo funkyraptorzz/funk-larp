@@ -1,0 +1,742 @@
+//! `options.ini` and `settings.ini`: which keys the launcher edits, their
+//! values and presets, and a writer that keeps every other byte of the file
+//! (comments, unknown keys, line endings, BOM) and replaces it atomically
+//! after taking a backup.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+/// How many `.bak` files are kept for each INI.
+const KEPT_BACKUPS: usize = 30;
+
+/// An INI file as its lines, each with its own line ending.
+#[derive(Debug, Clone, Default)]
+pub struct Ini {
+    bom: bool,
+    lines: Vec<(String, String)>,
+}
+
+/// The key and value of a `key = value` line, without an inline comment or
+/// surrounding quotes.
+fn entry(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with([';', '#', '[']) {
+        return None;
+    }
+    let (key, value) = t.split_once('=')?;
+    let value = value.split([';', '#']).next().unwrap_or("").trim();
+    Some((key.trim(), value.trim_matches(['"', '\'']).trim()))
+}
+
+impl Ini {
+    pub fn parse(text: &str) -> Ini {
+        let bom = text.starts_with('\u{FEFF}');
+        let lines = text
+            .trim_start_matches('\u{FEFF}')
+            .split_inclusive('\n')
+            .map(|l| {
+                let body = l.trim_end_matches(['\r', '\n']);
+                (body.to_owned(), l[body.len()..].to_owned())
+            })
+            .collect();
+        Ini { bom, lines }
+    }
+
+    /// Reads a file; a missing one is empty. A file that is not UTF-8 is an
+    /// error, so that it is never rewritten with damaged characters.
+    pub fn load(path: &Path) -> Result<Ini, String> {
+        match fs::read(path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(|t| Ini::parse(&t))
+                .map_err(|_| format!("{} is not UTF-8. Save it as UTF-8 first.", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ini::default()),
+            Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        if self.bom {
+            out.push('\u{FEFF}');
+        }
+        for (body, eol) in &self.lines {
+            out.push_str(body);
+            out.push_str(eol);
+        }
+        out
+    }
+
+    /// The value of the key's last line, as the launch script and the engine
+    /// read it.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .last()
+            .map(|(_, v)| v)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.lines.iter().filter_map(|(l, _)| entry(l))
+    }
+
+    fn newline(&self) -> String {
+        self.lines
+            .iter()
+            .find(|(_, e)| !e.is_empty())
+            .map_or_else(|| "\r\n".to_owned(), |(_, e)| e.clone())
+    }
+
+    fn insert(&mut self, at: usize, body: String) {
+        let eol = self.newline();
+        if let Some(previous) = at.checked_sub(1).and_then(|i| self.lines.get_mut(i))
+            && previous.1.is_empty()
+        {
+            previous.1 = eol.clone();
+        }
+        self.lines.insert(at, (body, eol));
+    }
+
+    /// Replaces the value on the key's last line, keeping its spacing and
+    /// inline comment. A new key goes after the last entry of `section`
+    /// (made at the end if missing), or at the end of a file without one.
+    pub fn set(&mut self, key: &str, value: &str, section: Option<&str>) {
+        let found = self
+            .lines
+            .iter()
+            .rposition(|(l, _)| entry(l).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)));
+        if let Some(i) = found {
+            let line = &self.lines[i].0;
+            let eq = line.find('=').unwrap_or(line.len() - 1);
+            let after = &line[eq + 1..];
+            let lead = &after[..after.len() - after.trim_start().len()];
+            let comment = after.find([';', '#']).map(|at| {
+                let gap = after[..at].len() - after[..at].trim_end().len();
+                let start = at - gap;
+                if gap == 0 {
+                    format!(" {}", &after[at..])
+                } else {
+                    after[start..].to_owned()
+                }
+            });
+            let value_was_empty =
+                after.trim().is_empty() || after.trim_start().starts_with([';', '#']);
+            let lead = if value_was_empty { " " } else { lead };
+            self.lines[i].0 = format!(
+                "{}{lead}{value}{}",
+                &line[..=eq],
+                comment.unwrap_or_default()
+            );
+            return;
+        }
+        let new = format!("{key} = {value}");
+        let Some(section) = section else {
+            self.insert(self.lines.len(), new);
+            return;
+        };
+        let header = format!("[{section}]");
+        match self
+            .lines
+            .iter()
+            .position(|(l, _)| l.trim().eq_ignore_ascii_case(&header))
+        {
+            Some(start) => {
+                let end = self.lines[start + 1..]
+                    .iter()
+                    .position(|(l, _)| l.trim().starts_with('['))
+                    .map_or(self.lines.len(), |n| start + 1 + n);
+                let after = (start + 1..end)
+                    .rev()
+                    .find(|&i| entry(&self.lines[i].0).is_some())
+                    .unwrap_or(start);
+                self.insert(after + 1, new);
+            }
+            None => {
+                if !self.lines.is_empty() {
+                    self.insert(self.lines.len(), String::new());
+                }
+                self.insert(self.lines.len(), header);
+                self.insert(self.lines.len(), new);
+            }
+        }
+    }
+}
+
+/// Copies `path` into `backup_dir` before it is replaced.
+pub fn backup_file(path: &Path, backup_dir: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.ini");
+    fs::create_dir_all(backup_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", backup_dir.display()))?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    let dest = backup_dir.join(format!("{name}.{stamp}.bak"));
+    fs::copy(path, &dest).map_err(|e| format!("Cannot back up {name}: {e}"))?;
+    let mut old: Vec<PathBuf> = fs::read_dir(backup_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("{name}.")) && n.ends_with(".bak"))
+        })
+        .collect();
+    old.sort();
+    let extra = old.len().saturating_sub(KEPT_BACKUPS);
+    for p in old.into_iter().take(extra) {
+        let _ = fs::remove_file(p);
+    }
+    Ok(Some(dest))
+}
+
+/// Writes through a temporary file in the same folder and renames it over the
+/// target, so a crash leaves the old file or the new one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("The path has no folder")?;
+    fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    result.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Cannot write {}: {e}", path.display())
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    /// `options.ini` in the install folder, read by the launch script.
+    Options,
+    /// `settings.ini` in the title's data folder, read by the engine (F10).
+    Settings,
+}
+
+/// One setting the launcher shows.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Field {
+    pub key: &'static str,
+    pub group: u8,
+    pub name: &'static str,
+    pub note: &'static str,
+    pub hint: &'static str,
+    pub values: &'static [&'static str],
+    pub default: &'static str,
+    pub file: FileKind,
+    pub section: Option<&'static str>,
+    pub when: &'static str,
+}
+
+const fn opt(
+    group: u8,
+    key: &'static str,
+    name: &'static str,
+    note: &'static str,
+    values: &'static [&'static str],
+    default: &'static str,
+) -> Field {
+    Field {
+        key,
+        group,
+        name,
+        note,
+        hint: "",
+        values,
+        default,
+        file: FileKind::Options,
+        section: None,
+        when: "Restart",
+    }
+}
+
+const fn set(
+    group: u8,
+    key: &'static str,
+    name: &'static str,
+    note: &'static str,
+    values: &'static [&'static str],
+    section: &'static str,
+) -> Field {
+    Field {
+        key,
+        group,
+        name,
+        note,
+        hint: "",
+        values,
+        default: "default",
+        file: FileKind::Settings,
+        section: Some(section),
+        when: "Live in F10",
+    }
+}
+
+const fn hint(mut f: Field, hint: &'static str) -> Field {
+    f.hint = hint;
+    f
+}
+
+const TOGGLE: &[&str] = &["off", "on"];
+const RT: &[&str] = &["default", "low", "full"];
+
+#[rustfmt::skip]
+pub const FIELDS: &[Field] = &[
+    opt(0, "resolution", "Resolution", "Set output size, including native ultrawide and custom sizes.",
+        &["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160", "2560x1600", "2880x1800", "3840x2400", "2560x1080", "3440x1440", "3840x1600", "5120x1440"], "2560x1440"),
+    opt(0, "display_mode", "Window mode", "Use a borderless display or a movable window.", &["borderless", "windowed"], "borderless"),
+    hint(opt(0, "hdr", "HDR output", "Auto and On both use HDR10 when Windows HDR is active.", &["auto", "on", "off"], "off"), "Auto and On follow Windows HDR."),
+    hint(opt(0, "hdr_paper_white", "Paper white", "Set HDR menu brightness in nits. Default is 150.", &["default", "80", "100", "120", "150", "200", "250", "300", "350", "400", "450", "500"], "default"), "Brightness in nits. Default is 150."),
+    hint(opt(0, "vsync", "V-Sync", "Sync presentation to the display. Streamline ignores it.", TOGGLE, "off"), "Requires NGX under Performance & Scaling."),
+    opt(0, "virtual_hud", "Ultrawide HUD", "Extend the HUD to the full native ultrawide output.", TOGGLE, "off"),
+    set(0, "hud_placement", "HUD placement", "Anchor the radar to the center area or the screen edges.", &["default", "centered", "screen edges"], "picture"),
+    set(0, "hud_scale", "HUD scale", "Resize the radar around its bottom-left corner.", &["default", "50%", "75%", "100%", "125%", "150%"], "picture"),
+
+    hint(opt(1, "frame_rate", "FPS cap", "Limit game frames before generation. Default follows F10.", &["default", "30", "40", "60"], "default"), "Applies before frame generation."),
+    set(1, "upscaler", "Upscaler", "Choose the renderer used to scale the picture.", &["default", "off", "dlss", "fsr", "dittosr"], "picture"),
+    opt(1, "upscaler_mode", "Upscaler mode", "Lock the render scale or leave Default for F3 and F10.", &["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "default"),
+    hint(set(1, "frame_generation", "Frame generation", "Insert frames between rendered frames. Requires upscaling.", &["default", "off", "2x", "3x", "4x", "5x", "6x"], "picture"), "Requires an upscaler."),
+    set(1, "frame_generator", "Frame generator", "Select the frame interpolation engine independently of scaling.", &["default", "dlss", "fsr", "mvfg", "ditto"], "picture"),
+    opt(1, "fg_backend", "FG backend", "Choose Streamline or NGX for NVIDIA frame generation.", &["streamline", "ngx"], "streamline"),
+    hint(set(1, "reflex", "NVIDIA Reflex", "Reduce input latency. Boost also holds the GPU clock high.", &["default", "off", "on", "boost"], "picture"), "Boost keeps the GPU clock high."),
+    opt(1, "cores", "CPU placement", "Fast picks core placement automatically. Free leaves it to Windows.", &["fast", "hybrid", "free"], "fast"),
+    opt(1, "recording_threads", "Recording threads", "Set how many workers record graphics commands.", &["5", "6", "7", "8"], "8"),
+
+    set(2, "texture_detail", "Texture detail", "Use coarser textures to reduce video memory use.", &["default", "full", "1 level down", "2 levels down"], "picture"),
+    opt(2, "ray_reconstruction", "Ray reconstruction", "Denoise traced lighting with DLSS and nvngx_dlssd.dll.", &["default", "off", "on"], "default"),
+    opt(2, "dlss_preset", "DLSS model", "Choose a DLSS preset. Default uses model M.", &["default", "k", "l", "j", "e"], "default"),
+    hint(set(2, "rt_local_shadows", "RT local shadows", "Low avoids known blocky shadows from indoor lights.", RT, "untested"), "Low reduces blocky indoor shadows."),
+    set(2, "rt_directional_shadows", "RT sun shadows", "Set the detail of ray-traced outdoor shadows.", RT, "untested"),
+    opt(2, "no_vignette", "Remove vignette", "Keep the corners of the picture bright.", TOGGLE, "off"),
+    opt(2, "no_dof", "Remove depth of field", "Keep near and distant objects in focus.", TOGGLE, "off"),
+    opt(2, "no_lens_flare", "Remove lens flare", "Hide flare from bright light sources.", TOGGLE, "off"),
+    opt(2, "no_dark_edges", "Remove dark edges", "Disable the screen-edge gradient.", TOGGLE, "off"),
+    opt(2, "no_screen_overlay", "Remove screen overlay", "Disable the full-screen overlay effect.", TOGGLE, "off"),
+
+    opt(3, "audio_gain", "Audio gain", "Scale the output volume. A value of 1 keeps the original level.", &["0.25", "0.5", "0.75", "1", "1.25", "1.5"], "1"),
+    opt(3, "audio_reverb", "Reverb", "Process room reflections in the audio mix.", TOGGLE, "on"),
+    hint(opt(3, "audio_lock", "Audio lock", "Keep up to 1 GiB of audio memory in RAM to reduce paging.", TOGGLE, "off"), "Reserves up to 1 GiB of RAM."),
+    opt(3, "dualsense_triggers", "DualSense triggers", "Use adaptive trigger resistance on a supported controller.", TOGGLE, "on"),
+
+    hint(opt(4, "stream_budget", "Streaming budget", "Limit memory for streamed assets in MB.", &["default", "2500", "3000", "3500", "4096", "5000", "6236"], "default"), "In MB"),
+    hint(opt(4, "kept_mips_mb", "Texture retention", "Keep texture mip levels in memory. Default is 512 MiB.", &["default", "512", "1024", "2048"], "default"), "In MiB. Default is 512."),
+    hint(opt(4, "alias_share", "Shared render targets", "Default shares memory on GPUs with less than 10 GB.", &["default", "off", "on"], "default"), "Default enables sharing below 10 GB of VRAM."),
+    opt(4, "shader_wait", "Pipeline wait", "Finish pipeline preparation before play or skip the wait.", &["full", "skip"], "full"),
+    opt(4, "hot_pipelines", "Startup pipelines", "Limit the number of frequently used pipelines loaded at startup.", &["default", "0", "2000", "4000", "8000"], "default"),
+    opt(4, "bg_prewarm", "Background prewarm", "Prepare additional pipelines in the background.", TOGGLE, "off"),
+    opt(4, "bg_prewarm_threads", "Prewarm workers", "Limit CPU workers used during background preparation.", &["1", "2", "3", "4"], "2"),
+    opt(4, "quad_fallback", "Quad fallback", "Draw the base pipeline while a fade variant compiles.", TOGGLE, "on"),
+    hint(opt(4, "patch_zen2", "Zen 2 compatibility", "Patch missing instructions on Intel CPUs. Ryzen skips this step.", TOGGLE, "on"), "Skipped on Ryzen CPUs."),
+    opt(4, "memory_saver", "Memory saver", "Release idle copies in system memory sooner.", TOGGLE, "on"),
+];
+
+pub fn field(key: &str) -> Option<&'static Field> {
+    FIELDS.iter().find(|f| f.key == key)
+}
+
+/// A `WxH` size within what the engine accepts (1280x720 to 7680x4320).
+pub fn valid_resolution(text: &str) -> bool {
+    let number = |s: &str| {
+        (!s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    text.split_once('x')
+        .and_then(|(w, h)| Some((number(w)?, number(h)?)))
+        .is_some_and(|(w, h)| (1280..=7680).contains(&w) && (720..=4320).contains(&h))
+}
+
+/// Older `settings.ini` level names that the engine still reads.
+fn canonical(key: &str, value: &str) -> String {
+    let v = value.trim().to_ascii_lowercase();
+    if key.starts_with("rt_") && matches!(v.as_str(), "medium" | "high" | "ultra") {
+        return "full".to_owned();
+    }
+    v
+}
+
+pub fn accepts(field: &Field, value: &str) -> bool {
+    field.values.contains(&value) || (field.key == "resolution" && valid_resolution(value))
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Preset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub console: &'static str,
+    #[serde(skip)]
+    pub values: &'static [(&'static str, &'static str)],
+}
+
+macro_rules! preset_values {
+    ($res:literal, $fps:literal, $mode:literal, $texture:literal, $budget:literal) => {
+        &[
+            ("resolution", $res),
+            ("frame_rate", $fps),
+            ("upscaler", "default"),
+            ("upscaler_mode", $mode),
+            ("frame_generation", "off"),
+            ("texture_detail", $texture),
+            ("stream_budget", $budget),
+        ]
+    };
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: "console",
+        label: "Console Quality",
+        console: "series-x",
+        values: preset_values!("2560x1440", "30", "quality", "full", "default"),
+    },
+    Preset {
+        id: "balanced",
+        label: "Balanced",
+        console: "series-x",
+        values: preset_values!("2560x1440", "60", "balanced", "full", "default"),
+    },
+    Preset {
+        id: "low_vram_8gb",
+        label: "8 GB Limited",
+        console: "series-s",
+        values: preset_values!("1920x1080", "40", "balanced", "1 level down", "2500"),
+    },
+];
+
+/// The preset whose console profile and values all match, else `custom`.
+pub fn detect_preset(values: &BTreeMap<String, String>, console: &str) -> &'static str {
+    PRESETS
+        .iter()
+        .find(|p| {
+            p.console == console
+                && p.values.iter().all(|(k, v)| {
+                    let now = values.get(*k).map(String::as_str);
+                    // A full texture level and "default" are the same thing.
+                    now == Some(*v)
+                        || (*k == "texture_detail" && *v == "full" && now == Some("default"))
+                })
+        })
+        .map_or("custom", |p| p.id)
+}
+
+/// The two files of one install.
+pub struct Files {
+    pub options: PathBuf,
+    pub settings: PathBuf,
+}
+
+impl Files {
+    pub fn path(&self, kind: FileKind) -> &Path {
+        match kind {
+            FileKind::Options => &self.options,
+            FileKind::Settings => &self.settings,
+        }
+    }
+
+    /// Each key's effective value: what the file says, else the default.
+    pub fn values(
+        &self,
+        defaults: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let options = Ini::load(&self.options)?;
+        let settings = Ini::load(&self.settings)?;
+        Ok(FIELDS
+            .iter()
+            .map(|f| {
+                let ini = match f.file {
+                    FileKind::Options => &options,
+                    FileKind::Settings => &settings,
+                };
+                let value = ini
+                    .get(f.key)
+                    .map(|v| canonical(f.key, v))
+                    .unwrap_or_else(|| default_of(f, defaults));
+                (f.key.to_owned(), value)
+            })
+            .collect())
+    }
+
+    /// Writes `changes`, backing up each file that changes into the folder
+    /// `backups` gives for it. Nothing is written if any value is invalid.
+    pub fn apply(
+        &self,
+        changes: &[(String, String)],
+        defaults: &BTreeMap<String, String>,
+        backups: impl Fn(FileKind) -> PathBuf,
+    ) -> Result<(), String> {
+        let mut changes: Vec<(String, String)> = changes.to_vec();
+        for (key, value) in &changes {
+            let field = field(key).ok_or_else(|| format!("Unknown setting {key}"))?;
+            if !accepts(field, value) {
+                return Err(format!("{value} is not a value of {}", field.name));
+            }
+        }
+        // Combinations the engine cannot run are corrected, not stored.
+        let current = self.values(defaults)?;
+        let next = |changes: &[(String, String)], key: &str| {
+            changes
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| current.get(key).cloned().unwrap_or_default())
+        };
+        if next(&changes, "upscaler") == "off" {
+            if !matches!(
+                next(&changes, "frame_generation").as_str(),
+                "off" | "default"
+            ) {
+                changes.push(("frame_generation".into(), "off".into()));
+            }
+            if next(&changes, "upscaler_mode") != "default" {
+                changes.push(("upscaler_mode".into(), "default".into()));
+            }
+        }
+        if next(&changes, "frame_generator") == "fsr"
+            && !matches!(
+                next(&changes, "frame_generation").as_str(),
+                "off" | "default" | "2x"
+            )
+        {
+            changes.push(("frame_generation".into(), "2x".into()));
+        }
+
+        let mut pending = Vec::new();
+        for kind in [FileKind::Options, FileKind::Settings] {
+            let path = self.path(kind);
+            let mut ini = Ini::load(path)?;
+            let before = ini.text();
+            for (key, value) in &changes {
+                let Some(f) = field(key).filter(|f| f.file == kind) else {
+                    continue;
+                };
+                match ini.get(f.key) {
+                    Some(old) if canonical(f.key, old) == *value => {}
+                    // A missing key already means its default.
+                    None if default_of(f, defaults) == *value => {}
+                    _ => ini.set(f.key, value, f.section),
+                }
+            }
+            if ini.text() != before {
+                pending.push((kind, ini.text()));
+            }
+        }
+        for (kind, text) in pending {
+            backup_file(self.path(kind), &backups(kind))?;
+            write_atomic(self.path(kind), text.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+/// The install's own default for a key (from its launch script), else ours.
+pub fn default_of(field: &Field, defaults: &BTreeMap<String, String>) -> String {
+    match field.file {
+        FileKind::Options => defaults
+            .get(field.key)
+            .cloned()
+            .unwrap_or_else(|| field.default.to_owned()),
+        FileKind::Settings => field.default.to_owned(),
+    }
+}
+
+/// The `options.ini` keys and defaults of a `launch-funk.ps1`, from its
+/// `$opt = @{ … }` table. The script stops on any other key.
+pub fn script_defaults(script: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut inside = false;
+    for line in script.lines() {
+        let t = line.trim();
+        if !inside {
+            inside = t.starts_with("$opt = @{");
+            continue;
+        }
+        if t.starts_with('}') {
+            break;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            out.insert(k.trim().to_owned(), v.trim().trim_matches('\'').to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn an_unchanged_file_round_trips_byte_for_byte() {
+        for text in [
+            "\u{FEFF}; head\r\nresolution = 2560x1440 ; mine\r\n\r\nmystery=1\r\n",
+            "a=1\nb = 2\r\nno newline at the end",
+            "",
+            include_str!("../../../scripts/options.funk.ini"),
+        ] {
+            assert_eq!(Ini::parse(text).text(), text);
+        }
+    }
+
+    #[test]
+    fn a_changed_value_keeps_comments_spacing_and_line_endings() {
+        let mut ini = Ini::parse(
+            "\u{FEFF}; head\r\n  frame_rate =   30   ; steady\r\nunknown_key = keep me\r\nhdr=off#x\r\n",
+        );
+        ini.set("frame_rate", "60", None);
+        ini.set("hdr", "auto", None);
+        ini.set("vsync", "on", None);
+        assert_eq!(
+            ini.text(),
+            "\u{FEFF}; head\r\n  frame_rate =   60   ; steady\r\nunknown_key = keep me\r\nhdr=auto #x\r\nvsync = on\r\n"
+        );
+    }
+
+    #[test]
+    fn a_new_key_goes_into_its_section() {
+        let mut ini = Ini::parse("[picture]\nreflex = on\n\n; about\n[layer]\na = 1");
+        ini.set("upscaler", "fsr", Some("picture"));
+        ini.set("rt_local_shadows", "low", Some("untested"));
+        assert_eq!(
+            ini.text(),
+            "[picture]\nreflex = on\nupscaler = fsr\n\n; about\n[layer]\na = 1\n\n[untested]\nrt_local_shadows = low\n"
+        );
+    }
+
+    #[test]
+    fn apply_backs_up_replaces_and_keeps_the_rest() {
+        let dir = TempDir::new("config");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("data/settings.ini"),
+        };
+        let original =
+            "; keep\r\nresolution = 2560x1440\r\nframe_rate = default\r\ncustom_thing = 7\r\n";
+        fs::write(&files.options, original).unwrap();
+        let backups = dir.path().join("backups");
+        let defaults = BTreeMap::new();
+        files
+            .apply(
+                &[
+                    ("frame_rate".into(), "60".into()),
+                    ("upscaler".into(), "fsr".into()),
+                    ("vsync".into(), "off".into()),
+                ],
+                &defaults,
+                |_| backups.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&files.options).unwrap(),
+            original.replace("default", "60")
+        );
+        assert_eq!(
+            fs::read_to_string(&files.settings).unwrap(),
+            "[picture]\r\nupscaler = fsr\r\n"
+        );
+        let saved: Vec<_> = fs::read_dir(&backups).unwrap().flatten().collect();
+        assert_eq!(
+            saved.len(),
+            1,
+            "only the existing file had something to back up"
+        );
+        assert_eq!(fs::read_to_string(saved[0].path()).unwrap(), original);
+    }
+
+    #[test]
+    fn an_invalid_value_writes_nothing() {
+        let dir = TempDir::new("invalid");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("settings.ini"),
+        };
+        for bad in [
+            ("resolution", "640x480"),
+            ("hdr", "maybe"),
+            ("data_dir", "x"),
+            ("frame_rate", "60\nhdr = on"),
+        ] {
+            let changes = [("vsync".into(), "on".into()), (bad.0.into(), bad.1.into())];
+            assert!(
+                files
+                    .apply(&changes, &BTreeMap::new(), |_| dir.path().join("b"))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(!files.options.exists());
+    }
+
+    #[test]
+    fn turning_the_upscaler_off_turns_frame_generation_off() {
+        let dir = TempDir::new("constraints");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("settings.ini"),
+        };
+        fs::write(&files.settings, "[picture]\nframe_generation = 4x\n").unwrap();
+        files
+            .apply(
+                &[("upscaler".into(), "off".into())],
+                &BTreeMap::new(),
+                |_| dir.path().join("b"),
+            )
+            .unwrap();
+        let values = files.values(&BTreeMap::new()).unwrap();
+        assert_eq!(values["frame_generation"], "off");
+    }
+
+    #[test]
+    fn presets_are_detected_after_being_applied() {
+        let dir = TempDir::new("presets");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("settings.ini"),
+        };
+        for preset in PRESETS {
+            let changes: Vec<_> = preset
+                .values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            files
+                .apply(&changes, &BTreeMap::new(), |_| dir.path().join("b"))
+                .unwrap();
+            let values = files.values(&BTreeMap::new()).unwrap();
+            assert_eq!(detect_preset(&values, preset.console), preset.id);
+        }
+    }
+
+    #[test]
+    fn old_ray_tracing_levels_read_as_full() {
+        assert_eq!(canonical("rt_local_shadows", "Ultra"), "full");
+        assert_eq!(canonical("texture_detail", "full"), "full");
+    }
+
+    #[test]
+    fn the_launch_scripts_table_covers_every_options_key() {
+        let defaults = script_defaults(include_str!("../../../scripts/launch-funk.ps1"));
+        assert_eq!(defaults["resolution"], "2560x1440");
+        for f in FIELDS.iter().filter(|f| f.file == FileKind::Options) {
+            assert!(
+                defaults.contains_key(f.key),
+                "launch-funk.ps1 would reject {}",
+                f.key
+            );
+            assert_eq!(defaults[f.key], f.default, "{}", f.key);
+        }
+    }
+}

@@ -1,0 +1,155 @@
+'use strict';
+// Markup for each view, from the state the Rust commands returned.
+const S={snap:null,check:null,saves:null,diag:null,builds:null,releases:null,page:'home',tab:0,busy:false};
+const screens=['home','settings','saves','benchmarks','updates'];
+const labels=['Play','Settings','Saves','Benchmarks','Updates & Cache'];
+const groups=['Display & HDR','Performance & Scaling','Graphics & RT','Audio & Input','Advanced'];
+const fmt={dlss:'DLSS',fsr:'FSR',dittosr:'DittoSR',ditto:'DittoSR',ngx:'NGX',streamline:'Streamline',mvfg:'MVFG','2x':'2×','3x':'3×','4x':'4×','5x':'5×','6x':'6×',k:'K',l:'L',j:'J',e:'E',default:'Default',custom:'Custom size…','series-x':'Series X','series-s':'Series S'};
+const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const pretty=v=>fmt[v]||(/^\d+x\d+$/.test(v)?v.replace('x',' × '):v?v[0].toUpperCase()+v.slice(1):'');
+const date=ms=>ms?new Date(ms).toLocaleString('en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).replace(',',' ·'):'—';
+const size=b=>b>=1073741824?(b/1073741824).toFixed(2)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':Math.ceil(b/1024)+' KB';
+function icon(n,cls=''){return `<svg class="i ${cls}" aria-hidden="true" viewBox="0 0 24 24" fill="${n==='play'?'currentColor':'none'}" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[n]}"/></svg>`}
+function btn(act,label,i='',style='',only=false,title='',off=false){return `<button data-do="${esc(act)}" class="${style}" ${title||only?'title="'+esc(title||label)+'"':''} ${only?'aria-label="'+esc(label)+'"':''} ${off?'disabled':''}>${i?icon(i):''}${only?'':esc(label)}</button>`}
+const link=(v,label,i='right')=>`<button class="link" data-do="go:${v}">${label}${icon(i)}</button>`;
+function select(key,label,values,current,map=pretty,cls='',disabled=false){
+ return `<span class="select ${cls}">${cls==='preset'?icon('layers'):''}<select aria-label="${esc(label)}" data-key="${esc(key)}" ${disabled?'disabled':''}>${values.map(v=>`<option value="${esc(v)}" ${v===current?'selected':''}>${esc(map(v))}</option>`).join('')}</select>${icon('down')}</span>`
+}
+function row(name,sub,action,i='',extra=''){return `<div class="entry">${i?icon(i):''}<div class="grow"><b>${name}</b><div class="sub">${sub}</div></div>${extra}${action}</div>`}
+const fieldOf=key=>S.snap.settings.fields.find(f=>f.key===key);
+
+function lockReason(key){
+ const s=S.snap.settings,v=s.values;
+ if(!S.snap.root)return'Choose the install folder first.';
+ if(S.snap.running)return'Close the game to change this.';
+ if(s.unsupported.includes(key))return'This build does not have this option.';
+ if(['frame_generation','upscaler_mode','frame_generator'].includes(key)&&v.upscaler==='off')return'Requires an upscaler.';
+ if(['dlss_preset','ray_reconstruction'].includes(key)&&['off','fsr','dittosr'].includes(v.upscaler))return'Needs DLSS upscaling.';
+ if(key==='hdr_paper_white'&&v.hdr==='off')return'Turn HDR on first.';
+ if(key==='bg_prewarm_threads'&&v.bg_prewarm==='off')return'Turn background prewarm on first.';
+ if(key==='vsync'&&v.fg_backend==='streamline'&&S.check?.dlls.some(d=>d.path.startsWith('streamline')&&d.present))return'Streamline ignores V-Sync. Choose NGX under Performance & Scaling.';
+ return''
+}
+function control(key){
+ const f=fieldOf(key),v=S.snap.settings.values[key]??f.default;
+ let opts=[...f.values];
+ if(key==='frame_generation'&&['fsr','ditto'].includes(S.snap.settings.values.frame_generator))opts=['default','off','2x'];
+ if(!opts.includes(v))opts.push(v);
+ if(key==='resolution')opts.push('custom');
+ const map=x=>key==='frame_rate'&&x!=='default'?x+' FPS':x==='default'&&f.file==='settings'?'Default (F10)':pretty(x);
+ return select(key,f.name,opts,v,map,'',!!lockReason(key))
+}
+
+const missingRequired=()=>(S.check?.dlls||[]).filter(d=>d.required&&!d.present);
+function status(){
+ const s=S.snap;
+ if(!s.root)return{text:'Choose your FUNK folder',bad:true,fix:['root','Choose folder']};
+ if(s.running)return{text:'Game running'};
+ if(missingRequired().some(d=>d.path.startsWith('D3D12')))return{text:'Repair required',bad:true,fix:['repair','Repair']};
+ if(!s.game_ok)return{text:'Choose your game folder',bad:true,fix:['game','Choose folder']};
+ if(s.settings.problems.length||s.error)return{text:'Check options.ini',bad:true,fix:['go:benchmarks','Details']};
+ if(!S.check)return{text:'Checking hardware…'};
+ if(S.check.recommended_heap_mb||S.check.low_vram||missingRequired().length)return{text:'Review preflight'};
+ return{text:'Ready to launch'}
+}
+function heapText(){
+ const c=S.check;if(!c)return'Checking…';
+ if(c.gpu&&c.gpu.vendor_id!==0x10de)return'Not used';
+ return c.heap.heap_mb?c.heap.heap_mb.toLocaleString('en-GB')+' MiB':'Unknown'
+}
+function hardware(){
+ const c=S.check,wait='Checking…',g=c?.gpu,miss=missingRequired();
+ const gib=b=>Math.round(b/1073741824)+' GB';
+ return[
+  ['gpu','Graphics',c?(g?g.name.replace('NVIDIA GeForce ','').replace('AMD Radeon ','Radeon ')+' · '+gib(g.dedicated_vram_bytes):'Unknown'):wait],
+  ['ram','Memory',c?(c.ram_bytes?gib(c.ram_bytes):'Unknown'):wait],
+  ['monitor','Display',c?(c.display?`${c.display.width} × ${c.display.height} · ${c.display.refresh_hz} Hz`:'Unknown'):wait],
+  [miss.length?'bad':'check','Runtime DLLs',!c?wait:!S.snap.root?'No install':miss.length?miss[0].path.split('\\').pop()+' missing':'Installed'],
+  [c?.recommended_heap_mb?'warn':'check','NVIDIA shader heap',heapText()],
+  ['check','Shader cache limit',c?(c.heap.cache_limit||'Unknown'):wait]
+ ]
+}
+
+function launchInfo(){
+ const s=S.snap,st=status(),set=s.settings;
+ const names=Object.fromEntries(set.presets.map(p=>[p.id,p.label]));
+ const presets=[...set.presets.map(p=>p.id),'custom'];
+ return `<div class="row status"><span class="dot ${st.bad?'error':''}"></span>${esc(st.text)}${st.fix?btn(st.fix[0],st.fix[1],'','link fix'):''}<span class="divider"></span>${select('console','Console profile',['series-x','series-s'],set.console,pretty,'console',s.running)}</div>
+ <div class="row"><button class="primary play" data-do="play" title="Play (Enter)" ${s.running||S.busy?'disabled':''}>${icon('play')}${s.running?'PLAYING':'PLAY'}</button>${select('preset','Active preset',presets,set.preset,x=>names[x]||'Custom','preset',s.running||!s.root)}</div>`
+}
+function home(){
+ const s=S.snap,save=s.last_save;
+ return `<div class="home"><section>
+ <div class="spread"><h2>Quick settings</h2>${link('settings','All settings','arrow')}</div>
+ <div class="quick">${['resolution','frame_rate','hdr','upscaler','upscaler_mode','frame_generation'].map(k=>`<label title="${esc(lockReason(k))}">${esc(fieldOf(k).name)}${control(k)}</label>`).join('')}</div>
+ </section><section class="system"><div class="spread"><h2>System check</h2>${link('benchmarks','Diagnostics','arrow')}</div>
+ ${hardware().map(([i,name,value])=>`<div class="hardware">${icon(i,i)}<span>${name}</span><b>${esc(value)}</b></div>`).join('')}</section></div>
+ <div class="row save">${icon('saves')}<b>${save?'Latest save':'No FUNK saves yet'}</b><time>${save?date(save.modified):''}</time>${link('saves','Manage saves','right')}</div>`
+}
+function settings(){
+ const set=S.snap.settings,off=S.snap.running||!S.snap.root;
+ return `<section class="page"><div class="spread"><h1>Settings</h1><div class="tools">${set.can_undo?btn('undo','Undo','','',false,'',off):''}${btn('import','Load INI','upload','',false,'',off)}${btn('ini:options','View & export','download','',false,'',!S.snap.root)}${btn('defaults','Reset','','',false,'',off)}</div></div>
+ <div class="tabs">${groups.map((g,i)=>btn('tab:'+i,g,'',i===S.tab?'active':'')).join('')}</div>
+ <div class="settings">${set.fields.filter(f=>f.group===S.tab).map(f=>row(`<span title="${esc(f.note+' · '+f.file+'.ini / '+f.key+' · '+f.when)}">${esc(f.name)}</span>`,esc(lockReason(f.key)||f.hint),control(f.key))).join('')}</div>
+ <p class="sub">${off?(S.snap.running?'The game is running. Close it to make changes.':'Choose the install folder to edit settings.'):'Written to options.ini and settings.ini, with a backup of each · Changes apply on next launch.'}</p></section>`
+}
+function saves(){
+ const d=S.saves,busy=S.snap.running||S.busy;
+ if(!S.snap.root)return needRoot('Saves');
+ if(!d)return `<section class="page"><h1>Saves</h1><p class="sub">Scanning…</p></section>`;
+ const info=s=>s?`${s.files} ${s.files===1?'file':'files'} · ${size(s.bytes)}`:'No saves yet';
+ return `<section class="page"><div class="spread"><h1>Saves</h1><div class="tools">${btn('open:saves','Open save folder','folder','',false,'',!d.funk.summary)}${btn('backup','Back up Funk','saves','primary',false,'',busy||!d.funk.summary)}</div></div>
+ ${S.snap.running?'<div class="notice">Close the game to back up, import or restore.</div>':''}
+ <div class="panel"><div class="group"><h2>Funk <small> · ${info(d.funk.summary)}</small></h2><code class="muted">${esc(d.funk.path)}</code></div>
+ ${d.entries.map(e=>row(esc(e.name),info(e),'','saves',`<time>${date(e.modified)}</time>`)).join('')||'<div class="entry muted">No save slots yet. They appear after the game saves.</div>'}
+ <p class="sub">Choose the save slot in game.</p></div>
+ <div class="panel"><div class="group"><h2>Other forks</h2><span class="sub">Copies the full save set. The source is never changed.</span></div>
+ ${d.sources.map(s=>row(s.id,`<code>${esc(s.path)}</code>`,btn('askimport:'+s.id,'Copy into Funk','copy','',false,'',busy),'folder',`<time>${date(s.summary.modified)}</time>`)).join('')||'<div class="entry muted">No larp or vodka saves found in %APPDATA%.</div>'}</div>
+ <div class="panel"><div class="group"><h2>Backups</h2>${btn('open:backups','Open folder','folder','link',false,'',!d.backups.length)}</div>
+ ${d.backups.map(b=>row(esc(b.id),`${info(b.summary)} · <time>${date(b.summary.modified)}</time>`,btn('askrestore:'+b.id,'Restore','','',false,'',busy),'clock')).join('')||'<div class="entry muted">No backups yet.</div>'}</div></section>`
+}
+const needRoot=title=>`<section class="page"><div class="spread"><h1>${title}</h1></div><p class="sub">Choose your FUNK install folder to continue.</p><div class="tools">${btn('root','Choose folder','folder','primary')}</div></section>`;
+
+function advice(){
+ const c=S.check,out=[];
+ for(const p of S.snap.settings.problems)out.push(row('options.ini would stop the launch',esc(p),btn('ini:options','View'),'bad'));
+ if(S.snap.error)out.push(row('Configuration problem',esc(S.snap.error),'','bad'));
+ if(!c)return out.join('');
+ const miss=missingRequired();
+ if(miss.length)out.push(row(esc(miss.map(d=>d.path).join(', '))+' missing','Run setup-runtime.cmd before playing.',btn('repair','Repair','','',false,'',S.snap.running),'bad'));
+ else if(S.snap.root)out.push(row('Required runtimes available','D3D12Core.dll and SDL3.dll are present.','','ok'));
+ if(c.recommended_heap_mb)out.push(row('NVIDIA shader heap below 1,024 MiB',`Raise it to ${c.recommended_heap_mb.toLocaleString('en-GB')} MiB. The fix asks for administrator rights.`,btn('fixheap','Fix','','',false,'',S.snap.running),'warn'));
+ if(c.low_vram)out.push(row('8 GB or less of video memory','The 8 GB Limited preset uses Series S, 1080p and no frame generation.',btn('preset:low_vram_8gb','Apply preset','','',false,'',S.snap.running||!S.snap.root),'warn'));
+ return out.join('')
+}
+function benchmarks(){
+ const d=S.diag,c=S.check,b=d?.bench;
+ const cmds=b?[...b.commands]:[];if(d?.bench_cmd&&!cmds.includes(d.bench_cmd))cmds.unshift(d.bench_cmd);
+ const file=p=>p.split(/[\\/]/).pop().replace(/\.cmd$/i,'');
+ const chosen=cmds.includes(S.cmd)?S.cmd:d?.bench_cmd||cmds[0]||'';
+ S.cmd=chosen;
+ return `<section class="page"><div class="spread"><h1>Benchmarks & diagnostics</h1>${btn('support','Export Support ZIP','download','',false,'',!S.snap.root||S.busy)}</div>
+ <div class="panel"><div class="group"><div><h2>Benchmark runs</h2><p class="sub">${b?.kit?esc(b.kit):'No activity-bench-kit results found.'}</p></div>
+ <div class="tools">${cmds.length?select('cmd','Benchmark command',cmds,chosen,file,'benchcmd')+btn('runbench','Run benchmark','play','primary',false,'',S.snap.running):''}${btn('pickcmd','Choose .cmd','cmd')}${btn('pickkit','Kit folder','folder')}</div></div>
+ ${b?.runs.length?`<div class="table runs"><table><thead><tr><th>Run</th><th>Scene</th><th>Avg FPS</th><th>1% Low</th><th>Prep ms</th></tr></thead><tbody>${b.runs.map(r=>`<tr><td>${esc(r.run)}</td><td>${esc(r.scene)}${r.crashed?' <span class="error">crashed</span>':''}</td><td>${esc(r.avg_fps)}</td><td>${esc(r.low1_fps)}</td><td>${esc(r.prep_ms)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="entry muted">${d?'No runs to show.':'Loading…'}</div>`}</div>
+ <div class="grid"><section class="panel"><div class="group"><h2>Hardware preflight</h2>${btn('recheck','Check again','updates','link')}</div>
+ <div class="entry">${icon('gpu')}<div><b>${esc(c?.gpu?.name||(c?'Unknown GPU':'Checking…'))}</b><div class="sub">${c?.gpu?'Driver '+esc(c.gpu.driver||'unknown'):''}</div></div></div>
+ ${(c?.dlls||[]).map(d=>row(esc(d.path),esc(d.feature)+(d.required?' · required':' · optional'),`<span class="${d.present?'ok':d.required?'error':'muted'}">${d.present?'Present':'Missing'}</span>`,d.present?'ok':d.required?'bad':'warn')).join('')}</section>
+ <section class="panel"><div class="group"><h2>Report</h2>${btn('log','View log','cmd','link')}</div>
+ ${advice()}
+ ${row('Support ZIP','Logs and settings with profile names redacted. No saves. Review it before sharing.','','box')}</section></div></section>`
+}
+function updates(){
+ const d=S.diag?.cache,builds=S.builds,rel=S.releases,busy=S.snap.running;
+ return `<section class="page"><div class="spread"><h1>Updates & Cache</h1><div class="tools">${btn('open:root','Open folder','folder','',false,'',!S.snap.root)}${btn('classic','Classic .cmd mode','cmd','',false,'',!S.snap.root)}</div></div>
+ <div class="split"><div><section class="panel" style="margin-top:0"><div class="group"><h2>Installed builds</h2>${btn('root','Choose folder','folder','link',false,'',busy)}</div>
+ ${(builds||[]).map(b=>row(esc(b.name),`<code>${esc(b.path)}</code>${b.portable_saves?' · <span class="warn">has its own saves in data\\</span>':''}`,b.current?'<span class="row ok">'+icon('ok')+'Current</span>':btn('use:'+builds.indexOf(b),'Use this build','','',false,'',busy),'box',`<time>${date(b.modified)}</time>`)).join('')||'<div class="entry muted">No install folder chosen.</div>'}
+ <p class="sub">Switching only changes which folder the launcher starts. A different build can recompile shaders.</p></section>
+ <section class="panel"><div class="group"><h2>Releases on GitHub</h2>${btn('releases','Check again','updates','link')}</div>
+ ${!rel?'<div class="entry muted">Checking…</div>':rel.error?`<div class="entry muted">${esc(rel.error)}</div>`:rel.releases.map((r,i)=>row(esc(r.name||r.tag_name),`<code>${esc(r.tag_name)}</code>${r.prerelease?' · pre-release':''}`,btn('release:'+i,'Open page','arrow'),'',`<time>${r.published_at?date(Date.parse(r.published_at)):''}</time>`)).join('')||'<div class="entry muted">No releases published.</div>'}</section>
+ <section class="panel">${row('Runtime DLLs','setup-runtime.cmd · D3D12, SDL3 and graphics libraries',btn('repair','Setup / repair','updates','',false,'',busy||!S.snap.root),'layers')}</section></div>
+ <div><section class="panel" style="margin-top:0"><div class="group"><h2>Cache</h2><small>${d?(d.total_bytes?'On disk':'Empty'):''}</small></div>
+ ${d?row('Translated shaders',d.shader_bytes?'Kept between launches':'Compiled on next launch',`<code>${size(d.shader_bytes)}</code>`,'layers')+row('Pipelines','Per adapter and driver',`<code>${size(d.pipeline_bytes)}</code>`,'gpu')+row('Warm manifest',d.warm_manifest?'Present · startup pipelines are prepared':'Not yet recorded','','clock')+row('Total','',`<code>${size(d.total_bytes)}</code>`,'box'):'<div class="entry muted">Measuring…</div>'}
+ <div class="entry"><code class="muted grow">${esc(S.snap.cache_dir||'')}</code>${btn('open:cache','Open cache folder','folder','ghost',true,'',!S.snap.root)}</div></section>
+ <div class="block"><p class="sub">Builds share the FUNK save folder unless a build keeps portable saves.</p></div></div></div></section>`
+}

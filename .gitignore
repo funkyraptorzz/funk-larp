@@ -4,3 +4,6 @@
 /claude-bundle
 /release-upload*
 **/*.rs.bk
+/launcher/node_modules
+/launcher/src-tauri/target
+/launcher/src-tauri/gen
