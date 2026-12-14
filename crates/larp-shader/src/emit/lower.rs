@@ -980,6 +980,14 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A split console wave synchronizes its two halves in a loop with per-lane exits.
+    /// This belongs to this attempt only. A later form can eliminate the loop.
+    pub loop_barriers: bool,
+    /// A split console wave executes multiple returning LDS counter atomics
+    /// (`ds_add_rtn_u32`, `ds_sub_rtn_u32`), where the two 32-lane host waves
+    /// can interleave in different orders across counters instead of preserving
+    /// single-wave lane order.
+    pub split_lds_atomics: bool,
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
@@ -2028,6 +2036,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -5020,6 +5045,29 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // LarpCity #6131. When lanes leave a loop independently, the two halves can
+        // wait for each other forever, including at an exchange in the loop test itself.
+        let loop_barriers = self.halves.is_some()
+            && !self.meets.is_empty()
+            && super::one_console_wave(self.x.native)
+            && own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        // Two 32-lane host waves running one 64-lane console wave race independently
+        // on each returning LDS counter atomic, so successive atomics can interleave
+        // in different orders (e.g. CS_Visibility 369cbe906ea72764 assigns emitter
+        // sort-key prefixes and sorted-buffer base offsets via two ds_add_rtn_u32 ops).
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -5040,6 +5088,8 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            loop_barriers,
+            split_lds_atomics,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]

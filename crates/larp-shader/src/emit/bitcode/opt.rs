@@ -632,6 +632,7 @@ impl Module {
                     changed |= self.rewrite_interval_scan_loops();
                     let pruned = self.prune();
                     changed |= pruned;
+                    changed |= self.branch_on_plain_conditions();
                     if changed {
                         dead_clean = false;
                     }
@@ -847,6 +848,56 @@ impl Module {
         };
         let bits = self.int_bits(*ty)?;
         Some((bits, *x as u64 & mask(bits)))
+    }
+
+    /// The other operand of a boolean XOR with `true`: `x` of `x xor true`,
+    /// or `None` if `v` is not that.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(xi) = v else { return None };
+        let Op::Bin(Bin::Xor, x, y) = self.insts[xi as usize].op else {
+            return None;
+        };
+        if self.int_k(y) == Some((1, 1)) {
+            Some(x)
+        } else if self.int_k(x) == Some((1, 1)) {
+            Some(y)
+        } else {
+            None
+        }
+    }
+
+    /// A branch on the negation of a condition goes on the condition, its two
+    /// ways exchanged: `br (xor c, true), a, b` is `br c, b, a`. One
+    /// instruction less where nothing else reads the negation.
+    ///
+    /// It is also the only form measured to hold on AMD's compiler (an RX
+    /// 7800 XT, driver of December 2026): the shadow tile classifier
+    /// (9991e29feaa26e3e) branched on `xor (icmp ne 0, phi), true` once the
+    /// facts of its early exit had made a `select c, exit, true` the plain
+    /// negation, and the scene lost its direct sunlight. The two forms compute
+    /// the same for every input, so the host's compiler is what tells them
+    /// apart. From iceboerg00/larp-amd 5414ec2 (amd-4.7).
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            let mut plain = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                plain = true;
+            }
+            if plain {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The value of a 32-bit float constant, either direct or bitcast from
@@ -3824,6 +3875,57 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn branch_on_negated_condition_swaps_targets() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let one = m.int_const(i1t, 1);
+        let (b, then, other) = (m.new_block(), m.new_block(), m.new_block());
+        // A condition that FOLD cannot make a constant, so it survives `optimise`.
+        let g = m.global("g", i32t, 0);
+        let v = m.load(b, g);
+        let zero = m.int_const(i32t, 0);
+        let c = m.cmp(b, pred::EQ, v, zero);
+        let not_c = m.bin(b, Bin::Xor, c, one);
+        m.terminate(then, Term::Ret);
+        m.terminate(other, Term::Ret);
+
+        // Single negation: br (xor c, true), then, other -> br c, other, then.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == other && f == then
+        ));
+        assert!(!m.branch_on_plain_conditions());
+
+        // Stacked negation: br (xor (xor c, true), true) -> br c, then, other.
+        let not_not_c = m.bin(b, Bin::Xor, one, not_c);
+        m.blocks[b].term = Some(Term::CondBr(not_not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == then && f == other
+        ));
+
+        // Identical targets (t == f) are skipped.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, then));
+        assert!(!m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == not_c && t == then && f == then
+        ));
+
+        // End-to-end under FOLD | DEAD: branch uses plain `c` with swapped targets.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        m.optimise(FOLD | DEAD);
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == other && f == then
+        ));
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {

@@ -4356,10 +4356,24 @@ fn say_drained() {
     }
 }
 
-/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// Breakable-glass alpha prepass pixel shader that faults inside AMD's
+/// `amdxc64` shader compiler on RX 6000 (RDNA 2, stalling startup precompile)
+/// and on RX 9060 XT / 9070 XT (RDNA 4). Skipped automatically on AMD GPUs
+/// outside the RDNA 3 (RX 7000) allowlist unless `LARP_AMD_GLASS_PREPASS=1`.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// Whether the device is an RDNA 3 Radeon RX display id (vendor `0x1002`) for
+/// which the breakable-glass prepass is safe. RDNA 2 (Navi 21-24) and RDNA 4
+/// fault in `amdxc64` on `cad3ecfdcdcf2a7d`. The RX 7600M XT (`0x73F0`,
+/// Navi 33) is an RDNA 3 exception inside the older Navi id range.
+fn glass_safe_device(device: u32) -> bool {
+    matches!(
+        device,
+        0x744C // Navi 31
+        | 0x747E // Navi 32
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
+    )
+}
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
@@ -4408,9 +4422,16 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    if !host.is_amd() {
+        return false;
+    }
+    !glass_safe_device(host.device_id())
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -4490,6 +4511,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn glass_prepass_defaults_to_known_rdna3_devices_only() {
+        for id in [0x73F0, 0x744C, 0x747E, 0x7480, 0x7483, 0x7499, 0x749F] {
+            assert!(glass_safe_device(id), "{id:#06x}");
+        }
+        // Unset, APU, RDNA 1, RDNA 2 (RX 6000), USB, Instinct, unknown, RX 9070 and RX 9060.
+        for id in [0, 0x164E, 0x731F, 0x73A4, 0x73BF, 0x73DF, 0x73EF, 0x7408, 0x743F, 0x74A1, 0x74FF, 0x7550, 0x7590] {
+            assert!(!glass_safe_device(id), "{id:#06x}");
+        }
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
