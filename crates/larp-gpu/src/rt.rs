@@ -3275,26 +3275,6 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        // Whether this call's builds may run on the dedicated async compute
-        // queue. Interleaved same-list consumption cannot be ruled out while
-        // the title's list is still being recorded, so it is set and the
-        // builds stay inline until the submission/consumer hooks (a later
-        // wave) supply the overlap-window signal. Every refusal falls back
-        // to the inline path below, which is the proven one.
-        let offload = crate::async_as::decide(
-            crate::async_as::enabled(),
-            crate::async_as::builder().is_some(),
-            &crate::async_as::Batch {
-                rehydrate,
-                title_scratch: jobs.iter().any(|j| j.scratch.is_some()),
-                on_compute_list: l.is_compute(),
-                interleaved_consumption: true,
-            },
-        );
-        match offload {
-            crate::async_as::Offload::Async => crate::async_as::note_async(),
-            crate::async_as::Offload::Inline(reason) => crate::async_as::note_inline(reason),
-        }
         let built_dests: Vec<u64> = jobs.iter().map(|j| j.dest).collect();
         let mut passes = record_jobs(ready, l, state, jobs, rehydrate);
         if !rehydrate

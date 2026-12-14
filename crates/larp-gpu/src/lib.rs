@@ -23,7 +23,6 @@ pub mod framecap;
 mod aftermath;
 mod allocators;
 mod askwhy;
-mod async_as;
 mod texheap;
 mod barriers;
 mod byteviews;
