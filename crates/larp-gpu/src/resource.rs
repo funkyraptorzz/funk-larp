@@ -1328,6 +1328,9 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Placed in the alias pool's heap (`crate::poolheap::in_heap`): its
+    /// memory may hold what another member wrote ([`HostTexture::pooled`]).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1749,6 +1752,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
+        host.pooled = crate::poolheap::in_heap(&host.texture);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -2051,7 +2055,15 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            pooled: false,
         }
+    }
+
+    /// Whether it lies in the alias pool's heap, where what another member
+    /// last wrote is in its memory until it is written (`crate::barriers`
+    /// clears a target the title reads unwritten).
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2716,6 +2728,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // The views of it first: their kept views hold its host copy, which
+        // then goes with the lists that hold it alone.
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -2754,7 +2769,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

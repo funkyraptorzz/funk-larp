@@ -814,6 +814,13 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// The call is on a direct list (set before [`read`]): the only kind a
+    /// target can be cleared on.
+    direct: bool,
+    /// The entries whose texture is cleared to zeros ([`clears_unwritten`]):
+    /// the place in `textures` and the side (layout, access, sync) the title
+    /// named, which a second barrier takes it on to.
+    zeroing: Vec<(usize, (u32, u32, u32))>,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -839,6 +846,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.zeroing.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -994,7 +1002,20 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // A target of the pool's heap the title reads unwritten: cleared
+        // between this barrier, which takes it to RENDER_TARGET, and a
+        // second to the layout the title named.
+        let mut zeroed = false;
+        if self.direct && r.layout[0] == LAYOUT_UNDEFINED && copy.pooled() {
+            // SAFETY: a plain query on a live resource.
+            let d = unsafe { copy.texture.GetDesc() };
+            if clears_unwritten(r.layout, r.flags, d.Flags.0 as u32, d.Dimension.0, d.SampleDesc.Count, d.Format.0 as u32) {
+                self.zeroing.push((self.textures.len(), after));
+                after = (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET);
+                zeroed = true;
+            }
+        }
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1025,7 +1046,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, zeroed || written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1864,6 +1885,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        read.direct = !list.is_compute();
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1890,8 +1912,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
+            // (One cleared ends in the layout the title named.)
+            let layout = read.zeroing.iter().find(|z| z.0 == i).map_or(texture.layout[1], |z| z.1.0);
+            list.stated(&read.copies[at], texture.sub, layout, says);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1922,6 +1946,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
+        if !read.zeroing.is_empty() {
+            let mut on = Vec::with_capacity(read.zeroing.len());
+            for &(i, title) in &read.zeroing {
+                let t = &read.textures[i];
+                // (Through the list: a held batch with the first barrier is
+                // recorded ahead of the clear.)
+                clear_to_zeros(list, &read.copies[read.says[i].0], t.sub);
+                on.push(Texture {
+                    sync: [t.sync[1], title.2],
+                    access: [t.access[1], title.1],
+                    layout: [t.layout[1], title.0],
+                    resource: t.resource,
+                    sub: t.sub,
+                    flags: 0,
+                });
+            }
+            record(list.list.list7(), &[], &on);
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1931,6 +1973,105 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+// ---- zeros for pooled targets the title reads unwritten ----
+
+const ACCESS_RENDER_TARGET: u32 = 0x8;
+const SYNC_RENDER_TARGET: u32 = 0x40;
+
+/// Whether a texture of the alias pool's heap is cleared to zeros at a title
+/// entry of `layout` (before, after) and `flags`, with resource flags `made`,
+/// dimension `dimension`, `samples` and DXGI `format`.
+///
+/// The title takes some of its textures out of the undefined layout with the
+/// discard flag straight into one its shaders read (or read and write) and
+/// reads texels it never wrote: on the console those reads give zero. On the
+/// host a discard leaves the memory as it is, which in the pool's heap is
+/// what another member wrote last: blocks of colour over the focus view,
+/// fringes on the water. So such a render target of a typed format is
+/// cleared (Clancy 524e4fe). Left alone: a texture of several samples, a
+/// depth texture, another shape than 2D, one only shaders write (copying
+/// zeros into those cost a fifth of the frame rate there), or one the title
+/// takes into a layout it then writes whole.
+fn clears_unwritten(layout: [u32; 2], flags: u32, made: u32, dimension: i32, samples: u32, format: u32) -> bool {
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    const TEXTURE_2D: i32 = 3;
+    const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+    // (No render target view clears a typeless format.)
+    let typeless =
+        matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 87 | 91 | 94 | 97);
+    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
+    layout[0] == LAYOUT_UNDEFINED
+        && layout[1] != LAYOUT_UNDEFINED
+        && flags & BARRIER_FLAG_DISCARD != 0
+        && (unordered || !written_layout(layout[1]))
+        && samples == 1
+        && dimension == TEXTURE_2D
+        && made & ALLOW_DEPTH_STENCIL == 0
+        && made & ALLOW_RENDER_TARGET != 0
+        && !typeless
+}
+
+/// Clears the subresources `sub` of `copy`, in RENDER_TARGET, to zero on
+/// `list`, a direct list.
+fn clear_to_zeros(list: &HostList, copy: &crate::resource::HostTexture, sub: [u32; 6]) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { copy.texture.GetDesc() };
+    let shape = copy.shape();
+    let (mips, slices) = (shape[0].max(1), shape[1].max(1));
+    for index in subresources_named(sub, shape) {
+        let (mip, slice) = (index % mips, (index / mips) % slices);
+        let view = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 },
+            },
+        };
+        let handle = host.rtv(0, Some(&copy.texture), Some(&view));
+        // SAFETY: an open direct list; a view of a live texture in RENDER_TARGET.
+        unsafe { list.list.ClearRenderTargetView(handle, &[0.0; 4], None) };
+    }
+}
+
+#[cfg(test)]
+mod zeroing_tests {
+    use super::*;
+
+    #[test]
+    fn only_pooled_targets_taken_unwritten_into_a_read_layout_are_cleared() {
+        const RT: u32 = 0x1;
+        const DS: u32 = 0x2;
+        const UAV: u32 = 0x4;
+        const T2D: i32 = 3;
+        const RGBA8: u32 = 28;
+        const RGBA8_TYPELESS: u32 = 27;
+        let cleared = |layout, flags, made, dimension, samples, format| {
+            clears_unwritten(layout, flags, made, dimension, samples, format)
+        };
+        let read = [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE];
+        let discard = BARRIER_FLAG_DISCARD;
+        assert!(cleared(read, discard, RT, T2D, 1, RGBA8));
+        // Into unordered access: shaders write part of it, others read the rest.
+        assert!(cleared([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], discard, RT | UAV, T2D, 1, RGBA8));
+        // Left: typeless, only shader-written, no discard, not from
+        // undefined, into a layout written whole, several samples, depth,
+        // another shape, into undefined.
+        assert!(!cleared(read, discard, RT, T2D, 1, RGBA8_TYPELESS));
+        assert!(!cleared(read, discard, UAV, T2D, 1, RGBA8));
+        assert!(!cleared(read, 0, RT, T2D, 1, RGBA8));
+        assert!(!cleared([LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE], discard, RT, T2D, 1, RGBA8));
+        assert!(!cleared([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], discard, RT, T2D, 1, RGBA8));
+        assert!(!cleared([LAYOUT_UNDEFINED, LAYOUT_COPY_DEST], discard, RT, T2D, 1, RGBA8));
+        assert!(!cleared(read, discard, RT, T2D, 4, RGBA8));
+        assert!(!cleared(read, discard, RT | DS, T2D, 1, RGBA8));
+        assert!(!cleared(read, discard, RT, 4, 1, RGBA8));
+        assert!(!cleared([LAYOUT_UNDEFINED, LAYOUT_UNDEFINED], discard, RT, T2D, 1, RGBA8));
+    }
 }
 
 /// A title call of global barriers that [`Read::dedup_globals`] left more

@@ -385,6 +385,10 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
+    /// The host pipeline of the draw last prepared ([`State::prepare_for`])
+    /// if it has an alpha-slice (OMM) hook, else 0: what
+    /// [`State::capture_omm_for_draw`] reads instead of looking it up again.
+    omm_pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -2546,6 +2550,7 @@ impl State {
         let State {
             hud_radar_group,
             pipeline,
+            omm_pipeline,
             heaps,
             graphics,
             compute,
@@ -2608,6 +2613,7 @@ impl State {
         }
         *hud_radar_group = 0;
         *pipeline = 0;
+        *omm_pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
@@ -3405,6 +3411,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.omm_pipeline = 0;
         if !graphics_on(list) {
             return false;
         }
@@ -3423,6 +3430,9 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        if p.omm_hook.is_some() {
+            self.omm_pipeline = std::ptr::from_ref(p) as usize;
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -3782,9 +3792,19 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
+                // (A root signature holds 64 dwords: on the stack; more
+                // would use the scratch vector.)
+                let n = dwords as usize;
+                let mut stack_buf = [0u32; 64];
+                let mut heap_buf = Vec::new();
+                let values: &mut [u32] = if n <= stack_buf.len() {
+                    &mut stack_buf[..n]
+                } else {
+                    heap_buf = std::mem::take(&mut self.scratch.values);
+                    heap_buf.clear();
+                    heap_buf.resize(n, 0);
+                    &mut heap_buf[..]
+                };
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
@@ -3798,17 +3818,17 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table { made.iter().find(|m| m.0 == u.slot) } else { None };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
-                self.scratch.values = values;
+                unsafe { self.sent.constants(list, compute, param, values) };
+                if n > stack_buf.len() {
+                    self.scratch.values = heap_buf;
+                }
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -9222,8 +9242,10 @@ struct OmmGeomBuf {
 }
 
 impl State {
+    #[inline]
     fn capture_omm_for_draw(&mut self, base_vertex: u32) {
-        if !crate::omm::active() {
+        let ptr = self.omm_pipeline;
+        if ptr == 0 || !crate::omm::active() {
             return;
         }
         static HOOK_ON: OnceLock<bool> = OnceLock::new();
@@ -9232,13 +9254,12 @@ impl State {
                 .or_else(|| std::env::var_os("CLANCY_RT_OMM_HOOK"))
                 .is_none_or(|v| v != "0")
         });
-        if !enabled || self.pipeline == 0 {
+        if !enabled {
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return;
-        };
-        let p = self.quad_pipeline(p);
+        // SAFETY: set by `prepare_for` for this draw, from a `&HostPipeline`
+        // of the title pipeline that is still bound.
+        let p = unsafe { &*(ptr as *const HostPipeline) };
         self.capture_omm_source(p, base_vertex);
     }
 

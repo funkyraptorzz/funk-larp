@@ -3743,6 +3743,15 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 const HELD_LATELY: usize = 64;
 const _: () = assert!(HELD_LATELY == 64);
 
+/// Places of a list's `used_lately_copy` (power of two, indexed by Fibonacci hash).
+const USED_LATELY: usize = 16;
+const _: () = assert!(USED_LATELY == 16);
+
+#[inline]
+fn used_lately_slot(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+}
+
 /// A host list's D3D12 command list, with the wait after a copy on the card
 /// (`crate::barriers::Wait::CopyAfter`) held back until something other
 /// than another such copy is recorded: a copy that follows waits only on
@@ -3857,6 +3866,13 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Recent read-only [`HostList::uses`] (host copy's address, 0 for none,
+    /// and the state asked): the same use again changes nothing, so it
+    /// returns without locking `named`. Emptied with `named`
+    /// ([`HostList::clear`]), which holds the copies until then, so no
+    /// address here is another texture's.
+    used_lately_copy: [std::sync::atomic::AtomicUsize; USED_LATELY],
+    used_lately_wanted: [std::sync::atomic::AtomicU32; USED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -8468,6 +8484,8 @@ impl Host {
                 list: Recorder::new(list, list7),
                 deferred: Mutex::default(),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                used_lately_copy: [const { std::sync::atomic::AtomicUsize::new(0) }; USED_LATELY],
+                used_lately_wanted: [const { std::sync::atomic::AtomicU32::new(0) }; USED_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -13037,6 +13055,9 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for used in &self.used_lately_copy {
+            used.store(0, Ordering::Relaxed);
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -13097,6 +13118,20 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
+        // (By what the title asks: unordered access to a depth texture,
+        // which its host copy's flags do not allow, writes its twin.)
+        let write = wanted & WRITE_STATES != 0;
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        // Only a read of a title texture's copy: nothing below but `named`
+        // has anything to note for one. (Diagnostics look at every use.)
+        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !write && !crate::copyback::writes(legal);
+        let slot = used_lately_slot(copy_ptr);
+        if cacheable
+            && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
+            && self.used_lately_wanted[slot].load(Ordering::Relaxed) == wanted
+        {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -13107,13 +13142,10 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             copy.note_list_write();
         }
-        // (By what the title asks: unordered access to a depth texture,
-        // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -13121,6 +13153,14 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            // Any other use of the copy (a write) falls on the same place
+            // and empties it: the last use is then no longer the cached one.
+            if cacheable {
+                self.used_lately_wanted[slot].store(wanted, Ordering::Relaxed);
+                self.used_lately_copy[slot].store(copy_ptr, Ordering::Relaxed);
+            } else {
+                self.used_lately_copy[slot].store(0, Ordering::Relaxed);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -21132,6 +21172,8 @@ pub(crate) mod pix_test_support {
             list: Recorder::new(list, list7),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            used_lately_copy: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            used_lately_wanted: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),

@@ -934,6 +934,16 @@ mod tests {
         assert!(both.is_empty(), "WHOLE (non-LanePairs) and STRIPPED_GONE both name {both:?}");
     }
 
+    /// The three programs whose loops ran to the iteration limit on 32-lane hosts, and with no
+    /// loop limit would not end: lane pairs, one of them with its stripped form as fallback.
+    #[test]
+    fn runaway_wave32_programs_take_lane_pairs() {
+        for h in [0xe4a9_f58e_3acf_cf7b, 0x1f1f_bd86_759b_3da2, 0x2561_af95_77c4_7289] {
+            assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
+        }
+        assert!(stripped_gone_of(0x1f1f_bd86_759b_3da2));
+    }
+
     #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
         let core = crate::sources();
