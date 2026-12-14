@@ -96,6 +96,14 @@ $opt = @{
     alias_share         = 'default'
     data_dir            = 'default'
     cache_dir           = 'default'
+    ultimate_edition    = 'off'
+    vice_city_pack      = 'off'
+    mfg_dll             = 'default'
+    shader_replace_dir  = 'default'
+    dlss_int8           = 'off'
+    dlss_sharpener      = 'default'
+    shader_prep         = 'balanced'
+    lazy_pipelines      = 'off'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini) {
@@ -105,7 +113,7 @@ if (Test-Path -LiteralPath $ini) {
         if ($parts.Count -lt 2) { throw "${ini}: unknown option: $line" }
         $k = $parts[0].Trim().ToLowerInvariant()
         $v = $parts[1].Trim().Trim('"').Trim("'").Trim()
-        if ($k -notin @('data_dir', 'cache_dir')) { $v = $v.ToLowerInvariant() }
+        if ($k -notin @('data_dir', 'cache_dir', 'mfg_dll', 'shader_replace_dir')) { $v = $v.ToLowerInvariant() }
         if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: unknown option: $line" }
         $opt[$k] = $v
     }
@@ -153,7 +161,20 @@ if ($opt['fg_backend'] -eq 'streamline' -and (Test-Path -LiteralPath $slInterpos
 }
 if (Test-Path -LiteralPath (Join-Path $bin 'dlss\nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = Join-Path $bin 'dlss' }
 if (Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_loader_dx12.dll')) { $env:LARP_FSR_PATH = Join-Path $bin 'fsr' }
-$env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace'
+$owned = @()
+if ($opt['ultimate_edition'] -eq 'on') { $owned += '9PN4LLBR8RCH' }
+if ($opt['vice_city_pack'] -eq 'on') { $owned += '9PLVSSH8849X' }
+if ($owned.Count -gt 0) { $env:LARP_OWNED = ($owned -join ',') }
+if ($opt['mfg_dll'] -and $opt['mfg_dll'] -ne 'default') { $env:LARP_MFG_UNLOCKER = $opt['mfg_dll'] }
+if ($opt['shader_replace_dir'] -and $opt['shader_replace_dir'] -ne 'default') {
+    $env:LARP_SHADER_REPLACE = $opt['shader_replace_dir']
+} else {
+    $env:LARP_SHADER_REPLACE = Join-Path $bin 'shader-replace'
+}
+if ($opt['dlss_int8'] -eq 'on') { $env:LARP_DLSS_INT8 = '1' }
+if ($opt['dlss_sharpener'] -and $opt['dlss_sharpener'] -ne 'default') { $env:LARP_DLSS_SHARPENER = $opt['dlss_sharpener'] }
+if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off' }
+if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
 
 if ($opt['dlss_preset'] -and $opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
 if ($opt['ray_reconstruction'] -eq 'on') { $env:LARP_RR = '1' } elseif ($opt['ray_reconstruction'] -eq 'off') { $env:LARP_RR = '0' } elseif ($opt['ray_reconstruction'] -ne 'default') { throw "${ini}: ray_reconstruction must be default, on or off" }
