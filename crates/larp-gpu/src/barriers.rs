@@ -1003,11 +1003,38 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+/// Whether unwritten pooled render targets are cleared to zero before a read
+/// (`LARP_CLEAR_POOLED_RT`). Defaults ON only on <= 8 GiB VRAM GPUs where
+/// aggressive pool reuse can expose stale pixels (colored blocks / water
+/// fringes), and OFF on > 8 GiB GPUs to avoid the ~3% 4K bandwidth cost.
+fn clear_pooled_rt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_CLEAR_POOLED_RT") {
+            let t = v.trim();
+            if t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        crate::host::host().is_some_and(|h| {
+            let mem = h.adapter_memory();
+            mem > 0 && mem <= 8u64 << 30
+        })
+    })
+}
+
         // A target of the pool's heap the title reads unwritten: cleared
         // between this barrier, which takes it to RENDER_TARGET, and a
         // second to the layout the title named.
         let mut zeroed = false;
-        if self.direct && r.layout[0] == LAYOUT_UNDEFINED && copy.pooled() {
+        if self.direct
+            && clear_pooled_rt_enabled()
+            && r.layout[0] == LAYOUT_UNDEFINED
+            && copy.pooled()
+        {
             // SAFETY: a plain query on a live resource.
             let d = unsafe { copy.texture.GetDesc() };
             if clears_unwritten(r.layout, r.flags, d.Flags.0 as u32, d.Dimension.0, d.SampleDesc.Count, d.Format.0 as u32) {
