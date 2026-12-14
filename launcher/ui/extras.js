@@ -52,12 +52,15 @@ function takeBinding(token){
  bindWrite(key,keys.slice(0,4).join(', '));
  return true
 }
-dlg.addEventListener('close',()=>{cap.key=null});
-dlg.addEventListener('mousedown',e=>{
- if(!cap.key||e.target.closest('button'))return;
- if(takeBinding(mouseToken(e.button)))e.preventDefault()
-});
-dlg.addEventListener('contextmenu',e=>{if(cap.key)e.preventDefault()});
+const _dlg=document.querySelector('dialog');
+if(_dlg){
+ _dlg.addEventListener('close',()=>{cap.key=null});
+ _dlg.addEventListener('mousedown',e=>{
+  if(!cap.key||e.target.closest('button'))return;
+  if(takeBinding(mouseToken(e.button)))e.preventDefault()
+ });
+ _dlg.addEventListener('contextmenu',e=>{if(cap.key)e.preventDefault()});
+}
 
 // -------------------------------------------------------------------- Mods
 function modsView(){
