@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use larp_loader::LoadedImage;
 
@@ -71,6 +72,48 @@ static ICONS: Mutex<Vec<TrackedIcon>> = Mutex::new(Vec::new());
 static APPLIED_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
 static ICONS_GEN: AtomicU64 = AtomicU64::new(0);
 static LOGGED_TRACK: AtomicBool = AtomicBool::new(false);
+static SWAP_ORIGIN: OnceLock<Instant> = OnceLock::new();
+static LAST_SWAP_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+static PENDING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum stable hold time and minimum interval between live Scaleform icon
+/// swaps so dual-input tools (e.g. wired DualSense + DS4Windows virtual Xbox)
+/// cannot thrash 393 icon rebuilds per frame and crash Scaleform.
+const SWAP_DEBOUNCE_MS: u64 = 200;
+const SWAP_COOLDOWN_MS: u64 = 500;
+
+fn monotonic_ms() -> u64 {
+    SWAP_ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn allow_live_swap(applied: u8, want: u8, now_ms: u64) -> bool {
+    if applied == want {
+        PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+        return false;
+    }
+    // First swap at startup applies immediately without delay.
+    if applied == u8::MAX {
+        LAST_SWAP_MS.store(now_ms, Ordering::Relaxed);
+        PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+        return true;
+    }
+    if PENDING_STYLE.load(Ordering::Relaxed) != want {
+        PENDING_STYLE.store(want, Ordering::Relaxed);
+        PENDING_SINCE_MS.store(now_ms, Ordering::Relaxed);
+        return false;
+    }
+    let since = PENDING_SINCE_MS.load(Ordering::Relaxed);
+    let last = LAST_SWAP_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(since) < SWAP_DEBOUNCE_MS
+        || now_ms.saturating_sub(last) < SWAP_COOLDOWN_MS
+    {
+        return false;
+    }
+    LAST_SWAP_MS.store(now_ms, Ordering::Relaxed);
+    PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+    true
+}
 
 fn shape_tags(movie: &[u8]) -> Option<HashMap<u16, RawShapeTag>> {
     if movie.len() < 13 || !matches!(&movie[..3], b"GFX" | b"FWS") {
@@ -566,7 +609,11 @@ extern "system" fn hal_begin_frame_hook(hal: *mut c_void) -> u8 {
     };
     let ok = unsafe { (t.orig_hal_begin)(hal) };
     let want = active_style();
-    if ok == 0 || hal.is_null() || APPLIED_STYLE.load(Ordering::Acquire) == want as u8 {
+    if ok == 0 || hal.is_null() {
+        return ok;
+    }
+    let applied = APPLIED_STYLE.load(Ordering::Acquire);
+    if !allow_live_swap(applied, want as u8, monotonic_ms()) {
         return ok;
     }
     let epoch = ICONS_GEN.load(Ordering::Acquire);
