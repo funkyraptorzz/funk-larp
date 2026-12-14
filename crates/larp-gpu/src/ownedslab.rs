@@ -170,6 +170,20 @@ impl<H: Clone> Slabs<H> {
         size: u64,
         cfg: SlabConfig,
         make: impl FnOnce(u64) -> Option<H>,
+    ) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
+        out.placed = self.place_into(size, cfg, make, &mut out.gone);
+        out
+    }
+
+    /// [`Self::place_with`]: the heap placed in before, where a new one
+    /// takes its turn (or none can be made), goes into `gone`.
+    fn place_into(
+        &mut self,
+        size: u64,
+        cfg: SlabConfig,
+        make: impl FnOnce(u64) -> Option<H>,
+        gone: &mut Option<H>,
     ) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
@@ -187,18 +201,22 @@ impl<H: Clone> Slabs<H> {
             };
             return Some((n.heap.clone(), at, placed));
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go (the copies in it hold it), released by
+        // the caller once the placement lock is let go: a heap's last
+        // release can take a while, and every placement waits on the lock.
+        *gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, cfg) {
             return None;
         }
+        // (Fit before making: a heap made for a copy it cannot hold would
+        // count as kept with nothing in it.)
+        let (at, end) = fit(0, bytes, cfg.heap)?;
         let heap = make(cfg.heap)?;
         counts.kept.fetch_add(cfg.heap, Relaxed);
         let book = Arc::new(Book {
             counts,
             bytes: cfg.heap,
         });
-        let (at, end) = fit(0, bytes, cfg.heap)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -215,8 +233,28 @@ impl<H: Clone> Slabs<H> {
 
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with(size, DEFAULT_CFG, |_| make())
+        self.place_with(size, DEFAULT_CFG, |_| make()).placed
     }
+}
+
+/// What [`Slabs::place_with`] gives: the placement, if any, and the heap
+/// that stopped being placed in, if one did, to let go of outside the lock.
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
+/// [`Slabs::place_with`] under `slabs`' lock, the heap let go of after it.
+/// Adapted from VODKA v0.7.2 (`skuza-oss/vodka` 60e4ffd).
+fn place_owned<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    cfg: SlabConfig,
+    make: impl FnOnce(u64) -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with(size, cfg, make);
+    drop(out.gone);
+    out.placed
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -237,11 +275,7 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
-    let cfg = current_slab_config();
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, cfg, make)
+    place_owned(&SLABS, size, current_slab_config(), make)
 }
 
 fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
@@ -406,5 +440,50 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn replaced_heap_releases_after_unlock_even_when_growth_fails() {
+        use std::sync::Weak;
+
+        struct Probe(Weak<Mutex<Slabs<Arc<Probe>>>>, Arc<AtomicU64>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(slabs) = self.0.upgrade() {
+                    assert!(slabs.try_lock().is_ok(), "heap released under the placement lock");
+                    self.1.fetch_add(1, Relaxed);
+                }
+            }
+        }
+
+        for grow in [true, false] {
+            let c = counts();
+            let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
+            let released = Arc::new(AtomicU64::new(0));
+            let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
+            drop(place_owned(&slabs, ALIGN, DEFAULT_CFG, |_| Some(make())).unwrap());
+            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+            let next = place_owned(&slabs, ALIGN, DEFAULT_CFG, |_| grow.then(make));
+            assert_eq!(released.load(Relaxed), 1);
+            assert_eq!(next.is_some(), grow);
+            assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
+            assert_eq!(c.kept.load(Relaxed), if grow { HEAP } else { 0 });
+            assert_eq!(c.live.load(Relaxed), if grow { ALIGN } else { 0 });
+        }
+    }
+
+    #[test]
+    fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let old = place_owned(&slabs, ALIGN, DEFAULT_CFG, |_| Some(1)).unwrap();
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        assert!(place_owned(&slabs, ALIGN, DEFAULT_CFG, |_| None).is_none());
+        assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
+        let new = place_owned(&slabs, ALIGN, DEFAULT_CFG, |_| Some(2)).unwrap();
+        assert_eq!((new.0, new.1), (2, 0));
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+        drop(old);
+        assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
     }
 }

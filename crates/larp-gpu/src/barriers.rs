@@ -124,6 +124,8 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+/// `D3D12_BARRIER_SYNC_SPLIT`: one half of a split barrier.
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -1861,6 +1863,10 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 /// a compute list (`crate::queues::async_compute`) each is first made legal
 /// there ([`compute`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("LARP_TRANSITION_RUNS"));
+    let runs = subresource_runs(textures, enabled);
+    let textures = runs.as_ref();
     // SAFETY: a plain query of a live list.
     if crate::queues::async_compute() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
         let globals: Vec<Global> = globals.iter().map(compute::global).collect();
@@ -1868,6 +1874,80 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         return record_as_is(list7, &globals, &textures);
     }
     record_as_is(list7, globals, textures);
+}
+
+/// Whether texture barrier `t` must stay an entry of its own: it has flags
+/// (discard), an undefined layout, no access, or half of a split barrier.
+fn ordering_boundary(t: &Texture) -> bool {
+    t.flags != 0
+        || t.layout.contains(&LAYOUT_UNDEFINED)
+        || t.access.contains(&ACCESS_NO_ACCESS)
+        || t.sync.iter().any(|s| s & SYNC_SPLIT != 0)
+}
+
+/// `a` and `b` (in that order) as one entry, where they are the same
+/// transition of the same texture on adjacent rectangles of one plane range
+/// that together are one rectangle: equal on one of mips and slices and
+/// running on in the other. Never for a whole-resource entry (`sub[1] == 0`,
+/// whose index is flattened) or a range that could overflow.
+///
+/// Adapted from VODKA v0.7.2 (`skuza-oss/vodka` 60e4ffd).
+fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
+    if a.resource != b.resource
+        || a.sync != b.sync
+        || a.layout != b.layout
+        || a.access != b.access
+        || ordering_boundary(a)
+        || b.flags != 0
+        || a.sub[4..] != b.sub[4..]
+        || a.sub[5] == 0
+    {
+        return None;
+    }
+    let mut joined = *a;
+    let mut extended = false;
+    for i in [0, 2] {
+        let (x, n, y, m) = (a.sub[i], a.sub[i + 1], b.sub[i], b.sub[i + 1]);
+        if n == 0 || m == 0 {
+            return None;
+        }
+        if (x, n) == (y, m) {
+            continue;
+        }
+        if extended || x.checked_add(n)? != y {
+            return None;
+        }
+        y.checked_add(m)?;
+        joined.sub[i + 1] = n.checked_add(m)?;
+        extended = true;
+    }
+    extended.then_some(joined)
+}
+
+/// `textures` with each run of [`adjacent_transition`]s one entry
+/// (`LARP_TRANSITION_RUNS=0` keeps every entry): fewer entries a driver
+/// walks, the same subresources in the same layouts. Borrowed as they are
+/// where nothing joins.
+fn subresource_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
+    use std::borrow::Cow;
+    if !enabled {
+        return Cow::Borrowed(textures);
+    }
+    let Some(start) = textures.windows(2).position(|w| adjacent_transition(&w[0], &w[1]).is_some()) else {
+        return Cow::Borrowed(textures);
+    };
+    let mut runs = Vec::with_capacity(textures.len());
+    runs.extend_from_slice(&textures[..=start]);
+    for &texture in &textures[start + 1..] {
+        let mut next = texture;
+        // Two complete mip runs can themselves form one slice run.
+        while let Some(joined) = runs.last().and_then(|tail| adjacent_transition(tail, &next)) {
+            runs.pop();
+            next = joined;
+        }
+        runs.push(next);
+    }
+    Cow::Owned(runs)
 }
 
 /// [`record`] with the barriers as they are.
@@ -2758,6 +2838,63 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transition(mip: u32, slice: u32) -> Texture {
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [20, 21],
+            resource: std::ptr::null_mut(),
+            sub: [mip, 1, slice, 1, 0, 1],
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn subresource_runs_join_only_complete_mip_and_slice_rectangles() {
+        let input = [transition(1, 2), transition(2, 2), transition(1, 3), transition(2, 3), transition(1, 4)];
+        let off = subresource_runs(&input, false);
+        assert_eq!(off.as_ptr(), input.as_ptr());
+        let runs = subresource_runs(&input, true);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].sub, [1, 2, 2, 2, 0, 1]);
+        assert_eq!(runs[1].sub, input[4].sub);
+        // Every subresource is named as many times as before.
+        for sub in 0..60 {
+            let count = |entries: &[Texture]| entries.iter().filter(|t| subresource_in_range([6, 5, 2], t.sub, sub)).count();
+            assert_eq!(count(&runs), count(&input));
+        }
+        let slices = [transition(2, 3), transition(2, 4), transition(2, 5)];
+        assert_eq!(subresource_runs(&slices, true)[0].sub, [2, 1, 3, 3, 0, 1]);
+    }
+
+    #[test]
+    fn subresource_runs_never_bridge_gaps_scopes_or_ambiguous_ranges() {
+        let first = transition(0, 0);
+        let next = transition(1, 0);
+        for other in [
+            first,
+            transition(2, 0),
+            transition(1, 1),
+            Texture { layout: [20, 22], ..next },
+            Texture { access: [ACCESS_COMMON; 2], ..next },
+            Texture { sync: [SYNC_ALL; 2], ..next },
+            Texture { resource: std::ptr::dangling_mut(), ..next },
+            Texture { flags: BARRIER_FLAG_DISCARD, ..next },
+            Texture { sub: WHOLE, ..next },
+            Texture { sub: [1, 0, 0, 0, 0, 0], ..next },
+            Texture { sub: [1, 1, 0, 1, 1, 1], ..next },
+            Texture { sub: [1, u32::MAX, 0, 1, 0, 1], ..next },
+        ] {
+            let input = [first, other];
+            let unchanged = subresource_runs(&input, true);
+            assert_eq!(unchanged.as_ptr(), input.as_ptr());
+        }
+        let split = [first, next].map(|t| Texture { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], ..t });
+        assert_eq!(subresource_runs(&split, true).len(), 2);
+        let undefined = [first, next].map(|t| Texture { layout: [LAYOUT_UNDEFINED, 21], ..t });
+        assert_eq!(subresource_runs(&undefined, true).len(), 2);
+    }
 
     #[test]
     fn copy_source_holds_only_compatible_layouts() {

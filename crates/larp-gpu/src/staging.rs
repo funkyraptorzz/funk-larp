@@ -200,18 +200,51 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas no upload has used for a while, and free ones
+    /// past [`MAX_IDLE_ARENAS`]. Keep the current arena ready for the next
+    /// cut. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
-            }
-        }
-        released
+        take_idle(&mut self.arenas, self.current, finished, now, |a| &mut a.usage)
+            .into_iter()
+            .map(|a| a.buffer)
+            .collect()
     }
+}
+
+/// The most free arenas (besides the current one) kept between loads: a
+/// burst of uploads makes many, and each held 16 MiB of upload memory until
+/// it sat idle for [`IDLE_MS`]. Adapted from VODKA (`skuza-oss/vodka`).
+const MAX_IDLE_ARENAS: usize = 4;
+
+/// The arenas of `slots` [`Staging::trim`] takes, their slots left empty so
+/// that queued pieces keep their arena's index: every free one (nothing
+/// waits in it and its last submission finished) idle for [`IDLE_MS`], and
+/// those past the first [`MAX_IDLE_ARENAS`] free ones. Never `current`.
+fn take_idle<A>(
+    slots: &mut [Option<A>],
+    current: Option<usize>,
+    finished: u64,
+    now: u64,
+    usage: impl Fn(&mut A) -> &mut Usage,
+) -> Vec<A> {
+    let mut idle = 0usize;
+    let mut released = Vec::new();
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if Some(i) == current {
+            continue;
+        }
+        let Some(arena) = slot.as_mut() else { continue };
+        let u = usage(arena);
+        if !u.reusable(finished) {
+            continue;
+        }
+        if u.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+            released.push(slot.take().unwrap());
+        } else {
+            idle += 1;
+        }
+    }
+    released
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -263,6 +296,26 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn free_arenas_past_the_cap_go_at_once_and_busy_or_current_ones_stay() {
+        let free = || Some(Usage { waiting: 0, sent_in: 3, idle_since: None });
+        let busy = || Some(Usage { waiting: 1, sent_in: 3, idle_since: None });
+        let mut slots = vec![free(), busy(), None, free(), free(), free(), free(), free(), free()];
+        // Slot 0 is current; of the six free others the first four stay.
+        let taken = take_idle(&mut slots, Some(0), 5, 0, |u| u);
+        assert_eq!(taken.len(), 2);
+        let kept: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_some()).collect();
+        assert_eq!(kept, [0, 1, 3, 4, 5, 6]);
+        // Not finished yet: none is free, none goes.
+        let mut early = vec![free(), free(), free(), free(), free(), free()];
+        assert!(take_idle(&mut early, None, 2, 0, |u| u).is_empty());
+        // Idle past IDLE_MS: every free one goes but the current.
+        take_idle(&mut slots, Some(0), 5, 0, |u| u);
+        let taken = take_idle(&mut slots, Some(0), 5, IDLE_MS, |u| u);
+        assert_eq!(taken.len(), 4);
+        assert!(slots[0].is_some() && slots[1].is_some());
     }
 
     #[test]

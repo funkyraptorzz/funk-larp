@@ -3953,9 +3953,10 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, in the common state, and the bytes used.
-    card_constants: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local slabs constant buffer views of the list read, filled by copies on the card
+    /// ([`HostList::card_constants`]), in the common state: taken from [`CARD_CONST_SPARE`] when
+    /// first needed and given back when the list is reset or dropped, so an idle list holds none.
+    card_constants: Mutex<CardConstants>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -4817,6 +4818,110 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// A list's first slab of constants on the card ([`HostList::card_constants`]): most lists
+/// copy a few constant buffers there, and every list that did held 1 MiB of the card's
+/// memory for as long as it lived.
+const CARD_CONST_FIRST: u64 = 256 << 10;
+/// The slab a list takes when its first is full; when that one is full too, constants are
+/// read where they are (as when the one 1 MiB buffer was).
+const CARD_CONST_FULL: u64 = 1 << 20;
+/// The most bytes of slabs kept while no list holds them ([`CARD_CONST_SPARE`]).
+const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+
+/// Slabs of constants on the card no list holds. Adapted from VODKA v0.7.2's `CardConstPool`
+/// (`skuza-oss/vodka` 60e4ffd): with a slab per list kept for the list's life, idle lists
+/// held some 600 MiB of `Pool::Bind` memory.
+static CARD_CONST_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// A slab of `size` bytes: one kept ([`CARD_CONST_SPARE`]) or a new one.
+fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    if let Some(slab) = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size) {
+        return Some(slab);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, size)?;
+    name(&buffer, || "list constants on the card".into());
+    Some(buffer)
+}
+
+/// A list is done with `slabs` (reset after its submissions ran, or dropped): kept for the
+/// next list up to [`CARD_CONST_SPARE_MOST`], the rest freed outside the lock.
+fn give_card_const_slabs(slabs: Vec<(ID3D12Resource, u64)>) {
+    if slabs.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (slab, size) in slabs {
+            if let Some(slab) = spare.give(slab, size, CARD_CONST_SPARE_MOST) {
+                freed.push(slab);
+            }
+        }
+    }
+    drop(freed);
+}
+
+/// A slab [`CardConstants`] holds, and where it goes when the list is done with it.
+trait CardConstSlab: Clone {
+    fn give_back(slabs: Vec<(Self, u64)>);
+}
+
+impl CardConstSlab for ID3D12Resource {
+    fn give_back(slabs: Vec<(Self, u64)>) {
+        give_card_const_slabs(slabs);
+    }
+}
+
+/// A list's slabs of constants on the card ([`HostList::card_constants`]), of `B` (a host
+/// buffer; a stand-in in the tests), and the bytes used of the last. Each copy writes a fresh
+/// range until the list is reset.
+struct CardConstants<B: CardConstSlab = ID3D12Resource> {
+    slabs: Vec<(B, u64)>,
+    used: u64,
+}
+
+impl<B: CardConstSlab> Default for CardConstants<B> {
+    fn default() -> Self {
+        Self { slabs: Vec::new(), used: 0 }
+    }
+}
+
+impl<B: CardConstSlab> CardConstants<B> {
+    /// A fresh range of `room` bytes (on 256) and the slab it is in: in the last slab where
+    /// it fits, else in a new one `make` gives of [`CARD_CONST_FIRST`] bytes (the first) or
+    /// [`CARD_CONST_FULL`]; `None` past the second slab.
+    fn alloc(&mut self, room: u64, make: impl FnOnce(u64) -> Option<B>) -> Option<(B, u64)> {
+        if let Some((slab, size)) = self.slabs.last()
+            && self.used + room <= *size
+        {
+            let at = self.used;
+            self.used += room;
+            return Some((slab.clone(), at));
+        }
+        let size = match self.slabs.last().map(|s| s.1) {
+            None if room <= CARD_CONST_FIRST => CARD_CONST_FIRST,
+            None | Some(CARD_CONST_FIRST) if room <= CARD_CONST_FULL => CARD_CONST_FULL,
+            _ => return None,
+        };
+        let slab = make(size)?;
+        self.slabs.push((slab.clone(), size));
+        self.used = room;
+        Some((slab, 0))
+    }
+
+    /// The slabs, no longer the list's.
+    fn take(&mut self) -> Vec<(B, u64)> {
+        self.used = 0;
+        std::mem::take(&mut self.slabs)
+    }
+}
+
+impl<B: CardConstSlab> Drop for CardConstants<B> {
+    fn drop(&mut self) {
+        B::give_back(self.take());
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -13099,10 +13204,10 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free.
-            c.1 = 0;
-        }
+        // Every submission of the list has run: its slabs are free, for
+        // whichever list next copies constants on the card.
+        let slabs = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take();
+        CardConstSlab::give_back(slabs);
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -13815,7 +13920,6 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -13823,18 +13927,9 @@ impl HostList {
         }
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0));
-        }
-        let (buffer, used) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
-        }
-        let at = *used;
-        *used += room;
+        let (buffer, at) = c.alloc(room, |size| take_card_const_slab(host, size))?;
+        drop(c);
+        let buffer = &buffer;
         // The buffer stays in the common state, as the host copies do, and
         // the copy is ordered by the copies' global barriers
         // (`crate::barriers::Wait::ConstantsBefore`, `ConstantsAfter`):
@@ -21623,5 +21718,71 @@ mod retire_uploads_tests {
         let (none, zero) = once_each(Vec::<(usize, usize)>::new(), |b| b.0, |b| b.1);
         assert!(none.is_empty());
         assert_eq!(zero, 0);
+    }
+}
+
+#[cfg(test)]
+mod card_const_tests {
+    use super::{CARD_CONST_FIRST, CARD_CONST_FULL, CARD_CONST_SPARE_MOST, CardConstSlab, CardConstants, Spare};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static GIVEN: RefCell<Vec<(u32, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl CardConstSlab for u32 {
+        fn give_back(slabs: Vec<(Self, u64)>) {
+            GIVEN.with(|g| g.borrow_mut().extend(slabs));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_a_small_slab_then_one_full_one_and_no_more() {
+        let mut made = Vec::new();
+        let mut c = CardConstants::<u32>::default();
+        let mut alloc = |c: &mut CardConstants<u32>, room| {
+            c.alloc(room, |size| {
+                made.push(size);
+                Some(made.len() as u32)
+            })
+        };
+        assert_eq!(alloc(&mut c, 256), Some((1, 0)));
+        assert_eq!(alloc(&mut c, CARD_CONST_FIRST - 256), Some((1, 256)));
+        // The first is full: the next range opens the full-size slab.
+        assert_eq!(alloc(&mut c, 512), Some((2, 0)));
+        assert_eq!(alloc(&mut c, CARD_CONST_FULL - 512), Some((2, 512)));
+        // Past the second slab constants are read where they are.
+        assert_eq!(alloc(&mut c, 256), None);
+        assert_eq!(made, [CARD_CONST_FIRST, CARD_CONST_FULL]);
+        // A range larger than a small slab starts at the full size.
+        let mut big = CardConstants::<u32>::default();
+        assert_eq!(big.alloc(CARD_CONST_FIRST + 256, |s| Some(s as u32)), Some((CARD_CONST_FULL as u32, 0)));
+        assert_eq!(big.alloc(CARD_CONST_FULL, |s| Some(s as u32)), None);
+        assert_eq!(CardConstants::<u32>::default().alloc(CARD_CONST_FULL + 256, |_| Some(0)), None);
+    }
+
+    #[test]
+    fn reset_and_drop_give_every_slab_back() {
+        GIVEN.with(|g| g.borrow_mut().clear());
+        let mut c = CardConstants::<u32>::default();
+        c.alloc(CARD_CONST_FIRST, |_| Some(7)).unwrap();
+        c.alloc(256, |_| Some(8)).unwrap();
+        assert_eq!(c.take(), [(7, CARD_CONST_FIRST), (8, CARD_CONST_FULL)]);
+        // After a reset the list starts over with a small slab.
+        assert_eq!(c.alloc(256, |s| Some(s as u32)), Some((CARD_CONST_FIRST as u32, 0)));
+        drop(c);
+        GIVEN.with(|g| assert_eq!(*g.borrow(), [(CARD_CONST_FIRST as u32, CARD_CONST_FIRST)]));
+    }
+
+    #[test]
+    fn the_spare_pool_keeps_at_most_its_cap() {
+        let mut spare = Spare::<u32>::new();
+        let n = CARD_CONST_SPARE_MOST / CARD_CONST_FULL;
+        for i in 0..n {
+            assert_eq!(spare.give(i as u32, CARD_CONST_FULL, CARD_CONST_SPARE_MOST), None);
+        }
+        assert_eq!(spare.give(99, CARD_CONST_FIRST, CARD_CONST_SPARE_MOST), Some(99));
+        assert_eq!(spare.take(CARD_CONST_FIRST), None);
+        assert!(spare.take(CARD_CONST_FULL).is_some());
     }
 }

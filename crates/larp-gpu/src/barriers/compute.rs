@@ -205,14 +205,45 @@ fn texture_side(s: u32, access: u32, l: u32) -> (u32, u32, u32) {
     let common = matches!(l, LAYOUT_COMMON | LAYOUT_COMPUTE_COMMON);
     if access == ACCESS_COMMON {
         // Every access the layout allows: only common names it so.
-        return (s, if common { ACCESS_COMMON } else { allowed }, l);
+        return if common { (s, ACCESS_COMMON, l) } else { (sync_for(s, allowed), allowed, l) };
     }
     match access & allowed {
         0 if common => (s, ACCESS_COMMON, l),
         // Never ACCESS_COMMON with another layout on a compute list.
         0 => (SYNC_NONE, ACCESS_NO_ACCESS, l),
-        kept => (s, kept, l),
+        kept => (sync_for(s, kept), kept, l),
     }
+}
+
+/// Sync `s` (a compute list's, not none) widened to a stage each access of
+/// `access` is made in: a copy access needs the copy stage, a shader read or
+/// unordered access a shading stage. An access expanded from COMMON (generic
+/// read is copy source too), or a graphics stage folded into compute shading
+/// beside a copy, would otherwise name an access its sync cannot make, which
+/// the debug layer refuses (kench3n's #1659).
+fn sync_for(s: u32, access: u32) -> u32 {
+    const SHADING: u32 = (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0) as u32;
+    const READS: u32 = SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    const WRITES: u32 = SHADING
+        | (D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+            | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0) as u32;
+    let split = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+    if s & SYNC_ALL != 0 || s == split {
+        return s;
+    }
+    let mut s = s;
+    if access & (ACCESS_COPY_SOURCE | ACCESS_COPY_DEST) != 0 {
+        s |= D3D12_BARRIER_SYNC_COPY.0 as u32;
+    }
+    if (access & ACCESS_SHADER_RESOURCE != 0 && s & READS == 0)
+        || (access & ACCESS_UNORDERED_ACCESS != 0 && s & WRITES == 0)
+    {
+        s |= SYNC_COMPUTE_SHADING;
+    }
+    s
 }
 
 /// `b` as a compute list takes it ([`texture_side`] on both sides; the
@@ -259,6 +290,8 @@ mod tests {
         // The values `crate::barriers` records with by hand.
         assert_eq!(super::super::SYNC_ALL, SYNC_ALL);
         assert_eq!(super::super::SYNC_ALL_SHADING, ALL_SHADING);
+        assert_eq!(super::super::SYNC_SPLIT, D3D12_BARRIER_SYNC_SPLIT.0 as u32);
+        assert_eq!(super::super::ACCESS_NO_ACCESS, ACCESS_NO_ACCESS);
         assert_eq!(super::super::SYNC_COPY, COPY);
         assert_eq!(super::super::SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32);
         assert_eq!(super::super::ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS);
@@ -441,6 +474,31 @@ mod tests {
         whole.sub = [3, 1, 0, 1, 0, 1];
         let kept = texture(&whole);
         assert_eq!((kept.flags, kept.sub, kept.resource), (1, [3, 1, 0, 1, 0, 1], whole.resource));
+    }
+
+    #[test]
+    fn expanded_or_kept_accesses_get_a_stage_that_makes_them() {
+        // COMMON in generic read is shader read and copy source: the copy
+        // stage joins compute shading.
+        assert_eq!(
+            texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, LAYOUT_GENERIC_READ),
+            (SYNC_COMPUTE_SHADING | COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, LAYOUT_GENERIC_READ)
+        );
+        // A copy stage alone, expanded to a shader read: compute shading joins.
+        assert_eq!(
+            texture_side(COPY, ACCESS_COMMON, LAYOUT_SHADER_RESOURCE),
+            (COPY | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE)
+        );
+        // A pixel-stage copy destination (pixel folds into compute shading).
+        assert_eq!(
+            texture_side(PIXEL, ACCESS_COPY_DEST, LAYOUT_COPY_DEST),
+            (SYNC_COMPUTE_SHADING | COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST)
+        );
+        // Stages that already make the access stay as they are.
+        assert_eq!(texture_side(RAYS, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE).0, RAYS);
+        assert_eq!(texture_side(BUILD, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE).0, BUILD);
+        assert_eq!(texture_side(ALL_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS).0, ALL_SHADING);
+        assert_eq!(texture_side(SYNC_ALL, ACCESS_COMMON, LAYOUT_GENERIC_READ).0, SYNC_ALL);
     }
 
     #[test]

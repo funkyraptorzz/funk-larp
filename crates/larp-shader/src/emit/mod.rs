@@ -175,10 +175,7 @@ thread_local! {
 /// For tests: runs `f` with [`loop_limit`] being `limit` on this thread.
 #[cfg(test)]
 pub(crate) fn with_loop_limit<T>(limit: u32, f: impl FnOnce() -> T) -> T {
-    let before = TEST_LOOP_LIMIT.replace(Some(limit));
-    let out = f();
-    TEST_LOOP_LIMIT.set(before);
-    out
+    crate::with_translation_setting(&TEST_LOOP_LIMIT, Some(limit), f)
 }
 
 /// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):

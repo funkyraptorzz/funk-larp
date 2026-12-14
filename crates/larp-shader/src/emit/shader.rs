@@ -1257,6 +1257,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            deps: None,
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

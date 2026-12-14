@@ -1151,11 +1151,9 @@ pub(crate) fn stall_guard_off() -> bool {
 /// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
 /// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
@@ -1165,10 +1163,7 @@ pub(crate) fn note_still_wide() {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -2631,3 +2626,47 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 3] {
+        [stall_guard_off(), STILL_WIDE.get(), gone_on()]
+    }
+
+    #[test]
+    fn failed_retry_restores_every_worker_flag() {
+        assert_eq!(modes(), [false; 3]);
+        let failed = catch_unwind(|| {
+            without_stall_guard(|| {
+                note_still_wide();
+                with_gone(true, || panic_any(modes()))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 3]));
+        assert_eq!(modes(), [false; 3]);
+    }
+
+    #[test]
+    fn nested_retry_preserves_the_outer_result_and_reports_its_own_width() {
+        let result = without_stall_guard(|| {
+            note_still_wide();
+            with_gone(true, || {
+                let failed =
+                    catch_unwind(|| without_stall_guard(|| with_gone(false, || panic_any(modes())))).unwrap_err();
+                assert_eq!(failed.downcast_ref(), Some(&[true, false, false]));
+                assert_eq!(modes(), [true; 3]);
+                let retry = without_stall_guard(|| 42);
+                assert_eq!(retry, (42, false));
+                assert_eq!(modes(), [true; 3]);
+                retry.0
+            })
+        });
+        assert_eq!(result, (42, true));
+        assert_eq!(modes(), [false; 3]);
+    }
+}
