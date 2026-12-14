@@ -467,6 +467,34 @@ fn game_files_check(game: Option<&Path>) -> Check {
     }
 }
 
+/// Replacement shaders: a promoted one needs its `.dxil` and all four binding
+/// sidecars, or the engine refuses it and translates the original instead.
+fn shader_replace_check(dir: &Path) -> Check {
+    let title = "Replacement shaders";
+    let audit = crate::shaders::audit(dir);
+    if !audit.present || audit.shaders == 0 {
+        return Check::new("shaders", title, Status::Info, "This build ships no replacement shaders in bin\\shader-replace.");
+    }
+    if audit.incomplete.is_empty() {
+        let promoted = if audit.promoted > 0 {
+            format!(", {} with complete binding sidecars (.cbvs, .srvs, .tsrvs, .tuavs)", audit.promoted)
+        } else {
+            String::new()
+        };
+        return Check::new("shaders", title, Status::Ok, format!("{} replacement shader{}{promoted}.", audit.shaders, if audit.shaders == 1 { "" } else { "s" }));
+    }
+    Check::new(
+        "shaders",
+        title,
+        Status::Warn,
+        format!(
+            "{} incomplete, so the game translates them instead: {}. Repair the installed release under Updates & Cache.",
+            audit.incomplete.len(),
+            audit.incomplete.join("; ")
+        ),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Running the checks
 // ---------------------------------------------------------------------------
@@ -557,6 +585,7 @@ pub fn run_checks(cx: &Context) -> Vec<Check> {
         &[cx.root.to_path_buf(), cx.cache.to_path_buf()],
     ));
     checks.push(game_files_check(cx.game_dir.as_deref()));
+    checks.push(shader_replace_check(&bin.join("shader-replace")));
     let procs = processes();
     checks.push(remappers_check(&procs));
     checks.extend(overlays_check(&procs));
@@ -755,6 +784,25 @@ mod tests {
         assert_eq!(memory_check(8.0, Some(200.0)).status, Status::Warn);
         assert_eq!(memory_check(32.0, Some(5.0)).status, Status::Warn);
         assert_eq!(memory_check(0.0, None).status, Status::Ok);
+    }
+
+    #[test]
+    fn incomplete_promoted_shaders_are_reported_without_a_fix_button() {
+        let dir = crate::testutil::TempDir::new("pc-shaders");
+        let folder = dir.path().join("shader-replace");
+        assert_eq!(shader_replace_check(&folder).status, Status::Info);
+        std::fs::create_dir_all(&folder).unwrap();
+        let stem = folder.join("2dc364df5d3278b8.compute");
+        for ext in ["dxil", "cbvs", "srvs", "tsrvs", "tuavs"] {
+            std::fs::write(stem.with_extension(ext), b"x").unwrap();
+        }
+        let ok = shader_replace_check(&folder);
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.starts_with("1 replacement shader, 1 with complete"), "{}", ok.detail);
+        std::fs::remove_file(stem.with_extension("srvs")).unwrap();
+        let warn = shader_replace_check(&folder);
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("missing .srvs") && warn.fix.is_none(), "{}", warn.detail);
     }
 
     #[test]

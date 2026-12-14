@@ -53,6 +53,8 @@ pub struct Package {
     pub members: &'static [Member],
     /// Needed to start the game at all.
     pub required: bool,
+    /// Large or niche: only installed when asked for by id, never by "Download missing".
+    pub on_demand: bool,
 }
 
 const DLSS_BASE: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel";
@@ -76,6 +78,7 @@ pub const PACKAGES: &[Package] = &[
             "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0",
         )],
         required: true,
+        on_demand: false,
     },
     Package {
         id: "sdl",
@@ -92,6 +95,7 @@ pub const PACKAGES: &[Package] = &[
             "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1",
         )],
         required: true,
+        on_demand: false,
     },
     Package {
         id: "dlss",
@@ -101,6 +105,7 @@ pub const PACKAGES: &[Package] = &[
         source: Source::Files { base: DLSS_BASE },
         members: &[m("nvngx_dlss.dll", "", NGX_DLSS)],
         required: false,
+        on_demand: false,
     },
     Package {
         id: "dlss-rr",
@@ -114,6 +119,7 @@ pub const PACKAGES: &[Package] = &[
             "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
         )],
         required: false,
+        on_demand: false,
     },
     Package {
         id: "dlss-g",
@@ -123,6 +129,50 @@ pub const PACKAGES: &[Package] = &[
         source: Source::Files { base: DLSS_BASE },
         members: &[m("nvngx_dlssg.dll", "", NGX_DLSSG)],
         required: false,
+        on_demand: false,
+    },
+    // The same pinned packages as VODKA v0.7.2's launcher.
+    Package {
+        id: "dlss-int8",
+        title: "DLSS INT8 Accelerator 0.4.3-bugfix2",
+        detail: "Speeds up DLSS on RTX 20 and 30 series cards (DLSS INT8 acceleration).",
+        folder: "dlss-int8",
+        source: Source::Archive {
+            url: "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
+            pin: Some("032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860"),
+        },
+        members: &[
+            // A private name, so Windows only loads it when the engine asks for it.
+            m("dlssg_sm86.dll", "version.dll", "898190fe1521027cd6b3a2a881a2558a993be7dbf9c94ec90c6128e36f634a56"),
+            m("dlssg_sm86/backend/sm86_backend.dll", "dlssg_sm86/backend/sm86_backend.dll", "2e73ff16db16cf75bd9aecfdbe918520c112db4595572602bab0be311e472fdb"),
+            m("dlssg_sm86/kernels/fg_kernels.dll", "dlssg_sm86/kernels/fg_kernels.dll", "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3"),
+            m("dlssg_sm86/runtime/nvngx_dlssg.dll", "dlssg_sm86/runtime/nvngx_dlssg.dll", "cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72"),
+            m("dlssg_sm86/sr/nvngx_dlss.dll", "dlssg_sm86/sr/nvngx_dlss.dll", "858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2"),
+            m("dlssg_sm86/sr/sr_kernels.dll", "dlssg_sm86/sr/sr_kernels.dll", "da77fb2ee39137145545511b68a179c85942b32615ddc615dcc4807a9c48801c"),
+            m("dlssg_sm86/rr/nvngx_dlssd.dll", "dlssg_sm86/rr/nvngx_dlssd.dll", "8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf"),
+            m("dlssg_sm86/rr/rr_kernels.dll", "dlssg_sm86/rr/rr_kernels.dll", "66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a"),
+            m("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt", "4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9"),
+        ],
+        required: false,
+        on_demand: true,
+    },
+    Package {
+        id: "xess",
+        title: "Intel XeSS 3.0.2",
+        detail: "XeSS upscaling and frame generation (libxess.dll, libxess_fg.dll, libxell.dll).",
+        folder: "xess",
+        source: Source::Archive {
+            url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
+            pin: Some("88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"),
+        },
+        members: &[
+            m("libxess.dll", "bin/libxess.dll", "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7"),
+            m("libxess_fg.dll", "bin/libxess_fg.dll", "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"),
+            m("libxell.dll", "bin/libxell.dll", "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"),
+            m("LICENSE.txt", "LICENSE.txt", "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df"),
+        ],
+        required: false,
+        on_demand: true,
     },
     Package {
         id: "fsr",
@@ -148,6 +198,7 @@ pub const PACKAGES: &[Package] = &[
             ),
         ],
         required: false,
+        on_demand: false,
     },
     Package {
         id: "streamline",
@@ -170,6 +221,7 @@ pub const PACKAGES: &[Package] = &[
             m("nvngx_dlssg.dll", "bin/x64/nvngx_dlssg.dll", NGX_DLSSG),
         ],
         required: false,
+        on_demand: false,
     },
     Package {
         id: "latewarp",
@@ -179,6 +231,7 @@ pub const PACKAGES: &[Package] = &[
         source: Source::Manual,
         members: &[m("nvngx_latewarp.dll", "", "")],
         required: false,
+        on_demand: false,
     },
 ];
 
@@ -204,6 +257,7 @@ pub struct Status {
     pub required: bool,
     /// Imported from a file; there is no download.
     pub manual: bool,
+    pub on_demand: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -278,6 +332,7 @@ fn status_of(bin: &Path, p: &Package) -> Status {
         mismatched,
         required: p.required,
         manual,
+        on_demand: p.on_demand,
     }
 }
 
@@ -296,6 +351,7 @@ pub fn list(bin: Option<&Path>) -> Vec<Status> {
                 mismatched: Vec::new(),
                 required: p.required,
                 manual: matches!(p.source, Source::Manual),
+                on_demand: p.on_demand,
             },
         })
         .collect()
@@ -516,7 +572,7 @@ pub fn install(bin: &Path, id: Option<&str>, report: Report) -> Result<(), Strin
         return Ok(());
     }
     let mut errors = Vec::new();
-    for p in PACKAGES.iter().filter(|p| !matches!(p.source, Source::Manual)) {
+    for p in PACKAGES.iter().filter(|p| !p.on_demand && !matches!(p.source, Source::Manual)) {
         let now = status_of(bin, p);
         if now.state == State::Missing
             && let Err(e) = install_one(&agent, bin, p, &now, report)
@@ -671,6 +727,12 @@ mod tests {
         assert!(by_id("streamline").members.iter().any(|m| m.name == "sl.interposer.dll"));
         assert_eq!(by_id("latewarp").members[0].name, "nvngx_latewarp.dll");
         assert_eq!(by_id("fsr").folder, "fsr");
+        // The settings callouts install these by id; "Download missing" leaves them.
+        assert_eq!((by_id("xess").folder, by_id("xess").members[0].name), ("xess", "libxess.dll"));
+        assert_eq!(by_id("dlss-int8").folder, "dlss-int8");
+        assert_eq!(by_id("dlss-rr").members[0].name, "nvngx_dlssd.dll");
+        let on_demand: Vec<_> = PACKAGES.iter().filter(|p| p.on_demand).map(|p| p.id).collect();
+        assert_eq!(on_demand, ["dlss-int8", "xess"]);
     }
 
     #[test]

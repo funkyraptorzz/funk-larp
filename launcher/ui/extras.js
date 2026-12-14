@@ -89,6 +89,22 @@ function askFix(id){
 }
 
 // ---------------------------------------------------------------- Runtimes
+function runtimeCallouts(){
+ const set=S.snap.settings,r=S.rt;
+ if(!r||!S.snap.root)return'';
+ const byId=Object.fromEntries(r.map(x=>[x.id,x]));
+ const busy=S.snap.running||S.snap.installing||S.rbusy;
+ const out=[];
+ const add=(id,title,detail)=>{
+  const x=byId[id];
+  if(!x||x.state!=='missing')return;
+  out.push(`<div class="callout">${icon('download')}<div class="grow"><b>${esc(title)}</b><div class="sub">${esc(detail)}</div></div>${btn('rt:'+id,'Install Missing Runtime','download','primary',false,'',busy)}</div>`)
+ };
+ if(set.xess)add('xess','XeSS runtime missing','This build ships XeSS. Install Intel XeSS to enable XeSS upscaling and frame generation.');
+ if(set.nvidia)add('dlss-rr','DLSS Ray Reconstruction missing','Install NVIDIA DLSS Ray Reconstruction for sharper ray-traced lighting (nvngx_dlssd.dll).');
+ if(set.nvidia)add('dlss-int8','DLSS INT8 accelerator missing','Optional. Speeds up DLSS on RTX 20 and 30 series cards.');
+ return out.length?`<div class="callouts" aria-label="Missing runtimes">${out.join('')}</div>`:''
+}
 function runtimes(){
  const r=S.rt,p=S.rprog,busy=S.snap.running||S.snap.installing||S.rbusy;
  const word={verified:'Verified',installed:'Present, different',missing:'Missing'};
@@ -146,6 +162,7 @@ function advancedRows(){
   return `<details class="fold" ${open||q?'open':''}><summary><b>${title}</b> <small>${fs.length}</small></summary><p class="sub">${note}</p><div class="settings">${fs.map(one).join('')}</div></details>`
  };
  return `<div class="tools"><input class="find" data-find type="search" placeholder="Search advanced settings" aria-label="Search advanced settings" value="${esc(S.q||'')}"></div>
+ ${row('Quick Play desktop shortcut','Put a “Funk 2 Quick Play” shortcut on the desktop that starts FUNK with your current settings.',btn('shortcut','Create shortcut','enter','',false,'',S.snap.running||!S.snap.root),'enter')}
  ${vodka(set.fields.filter(f=>vodkaKeys.includes(f.key)&&hit(f)),one)}
  <div class="settings">${set.fields.filter(f=>f.group===4&&!vodkaKeys.includes(f.key)&&hit(f)).map(one).join('')}</div>
  ${part(5,'Engine settings (the F10 menu)','The same options the in-game F10 menu offers, written to settings.ini. Default leaves the choice to the game.',false)}

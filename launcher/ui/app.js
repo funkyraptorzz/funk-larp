@@ -62,6 +62,7 @@ async function load(page){
  if(page==='saves'&&S.snap.root)await put('saves','scan_saves');
  if(page==='controls'&&S.snap.root)await put('controls','controls_state');
  if(page==='mods'&&S.snap.root)await put('mods','mods_list');
+ if(page==='settings'&&S.snap.root)await put('rt','runtime_status');
  if(page==='benchmarks'||page==='updates')await put('diag','diagnostics_report');
  if(page==='benchmarks'&&S.snap.root)await put('pc','pc_checks');
  if(page==='updates'){
@@ -146,6 +147,13 @@ document.addEventListener('click',async e=>{
  case 'defaults':modal('Reset settings?','<p>Return every setting shown in the five groups to its default. Comments and other keys stay, and both files are backed up.</p>',btn('setdefaults','Reset settings','','primary'),'Cancel');break;
  case 'setdefaults':dlg.close();change('reset_settings',{},'Settings reset');break;
  case 'preset':change('apply_preset',{id:arg},'Preset applied');break;
+ case 'profile':change('apply_graphics_profile',{id:arg},v=>v&&v.length?`Profile applied · skipped on this build: ${v.join(', ')}`:'Profile applied');break;
+ case 'shortcut':{
+  S.busy=true;render();
+  const r=await call('create_quick_play_shortcut');
+  S.busy=false;render();
+  if(r.ok)modal('Quick Play shortcut ready',`<p>A desktop shortcut was created:</p><pre>${esc(r.value)}</pre><p>It starts FUNK directly with your current settings.</p>`);
+  break}
  case 'open':call('open_folder',{which:arg});break;
  case 'backup':saveAction('backup_saves',{},id=>'Verified backup '+id);break;
  case 'askimport':modal('Copy '+arg+' saves into Funk?',`<p>The current Funk save set is backed up and verified first. Then the whole set, including settings.ini, is replaced by a copy from ${esc(arg)}.</p><p>The ${esc(arg)} folder is not changed.</p>`,btn('doimport:'+arg,'Back up & copy','copy','primary'),'Cancel');break;
@@ -208,6 +216,7 @@ document.addEventListener('change',e=>{
   return void bindWrite(o.key,String(v))
  }
  const key=e.target.dataset.key,value=e.target.value;if(!key)return;
+ if(e.target.type==='checkbox')return void change('set_setting',{key,value:e.target.checked?'on':'off'});
  if(key==='resolution'&&value==='custom'){
   render();modal('Custom resolution',`<p>Enter width × height from 1280×720 to 7680×4320.</p><label>Output size<input id="size" value="${esc(S.snap.settings.values.resolution)}" maxlength="11"></label><p class="bad" role="alert" id="invalid"></p>`,btn('size','Apply','','primary'),'Cancel');$('#size').select();return
  }
@@ -265,5 +274,7 @@ reduced.addEventListener('change',e=>{if(e.matches){paused=true;motion()}});
  if(!S.snap)return;
  paused=S.snap.motion_paused||reduced.matches;
  motion();
- recheck()
+ recheck();
+ const q=await call('take_quick_play');
+ if(q.ok&&q.value)await play()
 })();

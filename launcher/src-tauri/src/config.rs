@@ -307,8 +307,16 @@ const fn hint(mut f: Field, hint: &'static str) -> Field {
     f
 }
 
+const fn default_is(mut f: Field, default: &'static str) -> Field {
+    f.default = default;
+    f
+}
+
 const TOGGLE: &[&str] = &["off", "on"];
 const RT: &[&str] = &["default", "low", "full"];
+/// The engine's draw distance and density scales (VODKA v0.7.2 `settings.rs`).
+const DRAW_SCALE: &[&str] = &["default", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "125%", "150%"];
+const DENSITY: &[&str] = &["default", "0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%"];
 
 #[rustfmt::skip]
 pub const FIELDS: &[Field] = &[
@@ -323,10 +331,10 @@ pub const FIELDS: &[Field] = &[
     set(0, "hud_scale", "HUD scale", "Resize the radar around its bottom-left corner.", &["default", "50%", "75%", "100%", "125%", "150%"], "picture"),
 
     hint(opt(1, "frame_rate", "FPS cap", "Limit game frames before generation. Default follows F10.", &["default", "30", "40", "60"], "default"), "Applies before frame generation."),
-    set(1, "upscaler", "Upscaler", "Choose the renderer used to scale the picture.", &["default", "off", "dlss", "fsr", "dittosr"], "picture"),
+    set(1, "upscaler", "Upscaler", "Choose the renderer used to scale the picture. XeSS shows on builds that ship it.", &["default", "off", "dlss", "fsr", "dittosr", "xess"], "picture"),
     opt(1, "upscaler_mode", "Upscaler mode", "Lock the render scale or leave Default for F3 and F10.", &["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "default"),
     hint(set(1, "frame_generation", "Frame generation", "Insert frames between rendered frames. Requires upscaling.", &["default", "off", "2x", "3x", "4x", "5x", "6x"], "picture"), "Requires an upscaler."),
-    set(1, "frame_generator", "Frame generator", "Select the frame interpolation engine independently of scaling.", &["default", "dlss", "fsr", "mvfg", "ditto"], "picture"),
+    set(1, "frame_generator", "Frame generator", "Select the frame interpolation engine independently of scaling.", &["default", "dlss", "fsr", "mvfg", "ditto", "xess"], "picture"),
     opt(1, "fg_backend", "FG backend", "Choose Streamline or NGX for NVIDIA frame generation.", &["streamline", "ngx"], "streamline"),
     hint(set(1, "reflex", "NVIDIA Reflex", "Reduce input latency. Boost also holds the GPU clock high.", &["default", "off", "on", "boost"], "picture"), "Boost keeps the GPU clock high."),
     opt(1, "cores", "CPU placement", "Fast picks core placement automatically. Free leaves it to Windows.", &["fast", "hybrid", "free"], "fast"),
@@ -382,6 +390,12 @@ pub const FIELDS: &[Field] = &[
     path_opt(4, "data_dir", "Save and settings folder", "default, portable (.\\data beside the launcher) or a folder path."),
     path_opt(4, "cache_dir", "Shader and pipeline cache folder", "default, portable (.\\cache beside the launcher) or a folder path."),
     // Reflex 2 (NVIDIA latency): written to settings.ini, read live by builds that have it.
+    // DLSS 5 neural rendering: the same settings.ini key as VODKA v0.7.2, off unless turned on.
+    hint(default_is(set(1, "neural_rendering", "Neural Rendering (DLSS 5)", "Experimental. Needs an RTX 50-series GPU, DLSS, FSR or XeSS upscaling and NVIDIA's signed nvngx_dlssnr.dll in bin\\dlss. Uses extra GPU time and VRAM.", TOGGLE, "picture"), "off"), "Experimental. RTX 50-series only."),
+    // Draw distance and densities: read live by builds whose engine has them.
+    hint(set(2, "draw_scale", "Draw distance", "Scale object and grass detail distances. Below 100% also culls more small objects to cut CPU draw calls.", DRAW_SCALE, "picture"), "100% is the game's own distance."),
+    set(2, "crowd_density", "Crowd density", "Scale ambient pedestrian and scenario spawns to cut CPU AI and draw load.", DENSITY, "picture"),
+    set(2, "traffic_density", "Traffic density", "Scale road and parked vehicle spawns to cut CPU simulation and draw load.", DENSITY, "picture"),
     hint(set(1, "frame_warp", "Reflex 2 Frame Warp", "Warp each frame to the latest camera aim just before display. Needs nvngx_latewarp.dll and a build with Reflex 2.", &["default", "off", "on"], "picture"), "Experimental. NVIDIA only."),
 ];
 

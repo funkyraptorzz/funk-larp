@@ -23,6 +23,7 @@ function lockReason(key){
  if(!S.snap.root)return'Choose the install folder first.';
  if(S.snap.running)return'Close the game to change this.';
  if(s.unsupported.includes(key))return'This build does not have this option.';
+ if(s.engine_unknown.includes(key))return'This build\'s larp.exe does not know this setting.';
  if(['frame_generation','upscaler_mode','frame_generator'].includes(key)&&v.upscaler==='off')return'Requires an upscaler.';
  if(['dlss_preset','ray_reconstruction'].includes(key)&&['off','fsr','dittosr'].includes(v.upscaler))return'Needs DLSS upscaling.';
  if(key==='hdr_paper_white'&&v.hdr==='off')return'Turn HDR on first.';
@@ -38,6 +39,38 @@ function control(key){
  if(key==='resolution')opts.push('custom');
  const map=x=>key==='frame_rate'&&x!=='default'?x+' FPS':x==='default'&&f.file==='settings'?'Default (F10)':pretty(x);
  return select(key,f.name,opts,v,map,'',!!lockReason(key))
+}
+function toggle(key){
+ const f=fieldOf(key),v=(S.snap.settings.values[key]??f.default)==='on';
+ return `<label class="switch"><input type="checkbox" role="switch" data-key="${esc(key)}" aria-label="${esc(f.name)}" ${v?'checked':''} ${lockReason(key)?'disabled':''}></label>`
+}
+const gpuShort=name=>String(name||'').replace('NVIDIA GeForce ','').replace('AMD Radeon ','Radeon ');
+const isRtx50=()=>/RTX\s*50\d\d/i.test(S.check?.gpu?.name||'');
+function neuralNote(){
+ const s=S.snap.settings,gpu=S.check?.gpu?.name;
+ if(!S.check)return{ok:false,text:'Checking GPU and nvngx_dlssnr.dll…'};
+ const rtx=isRtx50(),dll=s.dlssnr;
+ const gpuPart=rtx?`RTX 50-series detected${gpu?' ('+gpuShort(gpu)+')':''}`:`RTX 50-series GPU required${gpu?' — detected '+gpuShort(gpu):''}`;
+ const dllPart=dll?'nvngx_dlssnr.dll present in bin\\dlss':'nvngx_dlssnr.dll missing from bin\\dlss';
+ return{ok:rtx&&dll,text:`${gpuPart} · ${dllPart}`};
+}
+function settingRow(f){
+ const name=`<span title="${esc(f.note+' · '+f.file+'.ini / '+f.key+' · '+f.when)}">${esc(f.name)}</span>`;
+ if(f.key==='neural_rendering'){
+  const lock=lockReason(f.key),n=neuralNote();
+  const sub=`${esc(lock||f.hint)}<div class="statusnote ${n.ok?'ok':'warn'}">${esc(n.text)}</div>`;
+  return row(name,sub,toggle(f.key),'gpu');
+ }
+ return row(name,esc(lockReason(f.key)||f.hint+(f.key==='frame_warp'?' Needs nvngx_latewarp.dll.':'')),f.free?folderControl(f):control(f.key))
+}
+function graphicsProfiles(){
+ const set=S.snap.settings,off=S.snap.running||!S.snap.root;
+ const active=set.profiles.find(p=>p.id===set.profile);
+ const summary=active?`<b>${esc(active.label)}</b> · ${esc(active.summary)}`:'<b>Custom</b> · Settings match no one-click profile';
+ return `<div class="profiles" role="group" aria-label="One-click graphics profiles">
+ <div class="spread"><h2>One-click graphics</h2><span class="sub mono">${set.nvidia?'NVIDIA · DLSS + Reflex':'AMD / Intel · FSR'}</span></div>
+ <div class="profilegrid">${set.profiles.map(p=>`<button class="profilebtn ${p.id===set.profile?'active':''}" data-do="profile:${esc(p.id)}" aria-pressed="${p.id===set.profile}" title="${esc(p.summary)}" ${off?'disabled':''}><b>${esc(p.label)}</b><small>${esc(p.tag)}</small></button>`).join('')}</div>
+ <p class="sub summary" title="${esc(active?active.summary:'')}">${summary}</p></div>`
 }
 
 const missingRequired=()=>(S.check?.dlls||[]).filter(d=>d.required&&!d.present);
@@ -84,13 +117,16 @@ function home(){
  <div class="quick">${['resolution','frame_rate','hdr','upscaler','upscaler_mode','frame_generation'].map(k=>`<label title="${esc(lockReason(k))}">${esc(fieldOf(k).name)}${control(k)}</label>`).join('')}</div>
  </section><section class="system"><div class="spread"><h2>System check</h2>${link('benchmarks','Diagnostics','arrow')}</div>
  ${hardware().map(([i,name,value])=>`<div class="hardware">${icon(i,i)}<span>${name}</span><b>${esc(value)}</b></div>`).join('')}</section></div>
+ <div class="profileband">${graphicsProfiles()}</div>
  <div class="row save">${icon('saves')}<b>${save?'Latest save':'No FUNK saves yet'}</b><time>${save?date(save.modified):''}</time>${link('saves','Manage saves','right')}</div>`
 }
 function settings(){
  const set=S.snap.settings,off=S.snap.running||!S.snap.root;
- return `<section class="page"><div class="spread"><h1>Settings</h1><div class="tools">${set.can_undo?btn('undo','Undo','','',false,'',off):''}${btn('reload','Reload INI','updates','',false,'',!S.snap.root)}${btn('resettab','Reset tab','','',false,'',off)}${btn('import','Load INI','upload','',false,'',off)}${btn('ini:options','View & export','download','',false,'',!S.snap.root)}${btn('defaults','Reset','','',false,'',off)}</div></div>
+ return `<section class="page"><div class="spread"><h1>Settings</h1><div class="tools">${set.can_undo?btn('undo','Undo','','',false,'',off):''}${btn('shortcut','Quick Play shortcut','enter','',false,'Create a Funk 2 Quick Play shortcut on the desktop',!S.snap.root)}${btn('reload','Reload INI','updates','',false,'',!S.snap.root)}${btn('resettab','Reset tab','','',false,'',off)}${btn('import','Load INI','upload','',false,'',off)}${btn('ini:options','View & export','download','',false,'',!S.snap.root)}${btn('defaults','Reset','','',false,'',off)}</div></div>
  <div class="tabs">${groups.map((g,i)=>btn('tab:'+i,g,'',i===S.tab?'active':'')).join('')}</div>
- ${S.tab===4?advancedRows():`<div class="settings">${set.fields.filter(f=>f.group===S.tab).map(f=>row(`<span title="${esc(f.note+' · '+f.file+'.ini / '+f.key+' · '+f.when)}">${esc(f.name)}</span>`,esc(lockReason(f.key)||f.hint+(f.key==='frame_warp'?' Needs nvngx_latewarp.dll.':'')),f.free?folderControl(f):control(f.key))).join('')}</div>`}
+ ${graphicsProfiles()}
+ ${runtimeCallouts()}
+ ${S.tab===4?advancedRows():`<div class="settings">${set.fields.filter(f=>f.group===S.tab).map(settingRow).join('')}</div>`}
  <p class="sub">${off?(S.snap.running?'The game is running. Close it to make changes.':'Choose the install folder to edit settings.'):'Written to options.ini and settings.ini, with a backup of each · Changes apply on next launch.'}</p></section>`
 }
 function saves(){

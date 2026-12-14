@@ -14,19 +14,23 @@ mod paths;
 mod pcsetup;
 mod preflight;
 mod process;
+mod profiles;
 mod release;
 mod runtimes;
 mod saves;
+mod shaders;
+mod shortcut;
 #[cfg(test)]
 mod testutil;
 mod updates;
+mod window;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -73,9 +77,19 @@ struct App {
     last_exit: Mutex<Option<crash::Diagnosis>>,
     /// A runtime download or a release install is running.
     installing: AtomicBool,
+    /// The primary GPU's PCI vendor, read once.
+    vendor: OnceLock<Option<u32>>,
+    /// Started by a Quick Play shortcut and the page has not asked yet.
+    quick_play: AtomicBool,
+    /// The window's last normal place, written when it closes.
+    placement: window::Tracker,
 }
 
 impl App {
+    fn nvidia(&self) -> bool {
+        *self.vendor.get_or_init(|| preflight::gpu().map(|g| g.vendor_id)) == Some(preflight::NVIDIA)
+    }
+
     fn prefs(&self) -> Prefs {
         self.prefs.lock().unwrap().clone()
     }
@@ -163,7 +177,20 @@ struct Settings {
     can_undo: bool,
     /// Lines that would make the launch script stop.
     problems: Vec<String>,
+    /// One-click graphics profiles, worded for this GPU.
+    profiles: Vec<profiles::View>,
+    /// The graphics profile that matches the files, else `custom`.
+    profile: &'static str,
+    /// Profiles use DLSS, Reflex and the MFG-Unlocker (else FSR).
+    nvidia: bool,
+    /// This build's engine ships XeSS.
+    xess: bool,
+    /// `bin\dlss\nvngx_dlssnr.dll` is there (DLSS 5 neural rendering).
+    dlssnr: bool,
 }
+
+/// `settings.ini` keys only newer engines have: the key must be in this build's own table.
+const ENGINE_ONLY: [&str; 5] = ["frame_warp", "neural_rendering", "draw_scale", "crowd_density", "traffic_density"];
 
 #[derive(Serialize)]
 struct Snapshot {
@@ -199,10 +226,16 @@ fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String
         preset: "custom",
         can_undo: app.work().is_some(),
         problems: Vec::new(),
+        profiles: profiles::views(app.nvidia()),
+        profile: "custom",
+        nvidia: app.nvidia(),
+        xess: false,
+        dlssnr: false,
     };
     let Some(install) = install else {
         return (settings, None);
     };
+    settings.dlssnr = install.bin().join("dlss").join("nvngx_dlssnr.dll").is_file();
     let defaults = script_defaults(install);
     let files = install.files();
     if !defaults.is_empty() {
@@ -221,13 +254,16 @@ fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String
     }
     // A setting only newer builds have: the key must be in this build's own table.
     let exe = install.bin().join("larp.exe");
-    settings.engine_unknown = ["frame_warp"]
+    settings.engine_unknown = ENGINE_ONLY
         .into_iter()
         .filter(|k| advanced::exe_knows_key(&exe, k) == Some(false))
         .collect();
+    settings.xess = advanced::exe_knows_key(&exe, "libxess.dll") == Some(true);
     let error = match files.values(&defaults) {
         Ok(values) => {
             settings.preset = config::detect_preset(&values, settings.console);
+            let skip: Vec<&str> = settings.unsupported.iter().chain(&settings.engine_unknown).copied().collect();
+            settings.profile = profiles::detect(&values, settings.console, settings.nvidia, &skip);
             settings.values = values;
             None
         }
@@ -303,6 +339,7 @@ fn run_preflight(app: &App) -> Preflight {
     let gpu = preflight::gpu();
     let install = app.install().ok();
     let vendor = gpu.as_ref().map(|g| g.vendor_id);
+    let _ = app.vendor.set(vendor);
     let dlls = install
         .as_ref()
         .map(|i| preflight::check_dlls(&i.bin(), vendor))
@@ -363,6 +400,38 @@ fn apply_preset(app: State<'_, App>, id: String) -> Result<(), String> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     apply(&app, &changes, Some(preset.console))
+}
+
+/// Applies a graphics profile in one change (one backup, one Undo). Keys this
+/// build does not have are left out and named in the answer.
+#[tauri::command(async)]
+fn apply_graphics_profile(app: State<'_, App>, id: String) -> Result<Vec<&'static str>, String> {
+    let profile = profiles::find(&id).ok_or("Unknown graphics profile")?;
+    let (settings, _) = settings_of(&app, Some(&app.install()?));
+    let mut skipped = Vec::new();
+    let mut changes = Vec::new();
+    for (key, value) in profile.changes(app.nvidia()) {
+        if settings.unsupported.contains(&key) || settings.engine_unknown.contains(&key) {
+            skipped.push(key);
+        } else {
+            changes.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    apply(&app, &changes, Some(profile.console))?;
+    Ok(skipped)
+}
+
+/// True once, when this start came from a Quick Play shortcut.
+#[tauri::command]
+fn take_quick_play(app: State<'_, App>) -> bool {
+    app.quick_play.swap(false, Ordering::SeqCst)
+}
+
+/// Puts a "Funk 2 Quick Play" shortcut on the desktop. Returns its path.
+#[tauri::command(async)]
+fn create_quick_play_shortcut() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    shortcut::create(&exe)
 }
 
 #[tauri::command(async)]
@@ -1468,7 +1537,7 @@ fn single_instance_taken() -> bool {
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
-        if let Ok(hwnd) = FindWindowW(None, w!("Funk Launcher")) {
+        if let Ok(hwnd) = FindWindowW(None, w!("Funk 2")) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -1496,6 +1565,13 @@ pub fn run() {
             launched: AtomicBool::new(false),
             last_exit: Mutex::new(None),
             installing: AtomicBool::new(false),
+            vendor: OnceLock::new(),
+            quick_play: AtomicBool::new(shortcut::quick_play_requested(std::env::args())),
+            placement: window::Tracker::default(),
+        })
+        .on_window_event(|window, event| {
+            let app = window.state::<App>();
+            app.placement.event(window, event, &app.env.funk_local());
         })
         .setup(|app| {
             if let Ok(exe) = std::env::current_exe() {
@@ -1510,9 +1586,16 @@ pub fn run() {
             let _ = fs::create_dir_all(&data);
             let config = app.config().app.windows.first().cloned();
             if let Some(config) = config {
-                tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                // Hidden until it is where it was last time, so it never jumps.
+                let window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
                     .data_directory(data)
+                    .visible(false)
                     .build()?;
+                let min = (
+                    config.min_width.unwrap_or_default() as u32,
+                    config.min_height.unwrap_or_default() as u32,
+                );
+                window::restore(&window, &app.state::<App>().env.funk_local(), min);
             }
             watch_processes(app.handle().clone());
             Ok(())
@@ -1523,6 +1606,9 @@ pub fn run() {
             set_setting,
             set_console,
             apply_preset,
+            apply_graphics_profile,
+            take_quick_play,
+            create_quick_play_shortcut,
             reset_settings,
             undo_settings,
             read_ini,

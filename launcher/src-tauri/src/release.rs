@@ -272,7 +272,7 @@ pub fn allowed_entry(raw: &str) -> Option<Entry> {
                 && s == "shader-replace"
                 && !rest.is_empty()
                 && rest.len() <= 3
-                && matches!(ext(rest.last().unwrap()).as_str(), "dxil" | "views" | "interface") =>
+                && crate::shaders::release_extension(&ext(rest.last().unwrap())) =>
         {
             (true, false, false)
         }
@@ -397,6 +397,32 @@ pub struct Outcome {
     /// A new launcher was placed and takes over at its next start.
     pub launcher_staged: bool,
     pub backup: String,
+    /// Binding sidecars removed because the release ships their shader without them.
+    pub retired: usize,
+    /// Replacement shaders still incomplete afterwards (`shaders::audit`).
+    pub incomplete_shaders: Vec<String>,
+}
+
+/// Sidecars in the install that would sit beside a `.dxil` this release
+/// replaces but no longer ships them for: the engine would pair the new
+/// shader with stale bindings, so they go (into the backup set, like any
+/// replaced file).
+fn stale_sidecars(root: &Path, staged: &[(Entry, PathBuf, Temp)]) -> Vec<PathBuf> {
+    let shipped: Vec<&Path> = staged.iter().map(|(e, ..)| e.rel.as_path()).collect();
+    let mut out = Vec::new();
+    for (entry, ..) in staged {
+        let is_dxil = entry.rel.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil"));
+        if !is_dxil || !entry.rel.starts_with(Path::new("bin").join("shader-replace")) {
+            continue;
+        }
+        for ext in crate::shaders::SIDECARS {
+            let rel = entry.rel.with_extension(ext);
+            if !shipped.contains(&rel.as_path()) && root.join(&rel).is_file() {
+                out.push(rel);
+            }
+        }
+    }
+    out
 }
 
 /// Puts the allowed files of a release archive into the install. All of them
@@ -491,24 +517,38 @@ pub fn apply_zip(
         }
     }
 
+    let retire = stale_sidecars(root, &staged);
+    for rel in &retire {
+        let keep = set.join("files").join(rel);
+        fs::create_dir_all(keep.parent().unwrap_or(&set)).map_err(|e| e.to_string())?;
+        fs::copy(root.join(rel), &keep).map_err(|e| format!("Cannot back up {}: {e}", rel.display()))?;
+        manifest.replaced.push(rel_string(rel));
+    }
+
+    // Puts back what was placed (and retired) before a failure.
+    let put_back = |done: &[&(Entry, PathBuf, Temp)], retired: &[&PathBuf]| {
+        for (placed, dest, _) in done.iter().map(|d| (&d.0, &d.1, ())) {
+            if placed.launcher {
+                let _ = fs::remove_file(dest);
+                continue;
+            }
+            let rel = rel_string(&placed.rel);
+            if manifest.replaced.contains(&rel) {
+                let _ = fs::copy(set.join("files").join(&placed.rel), dest);
+            } else {
+                let _ = fs::remove_file(dest);
+            }
+        }
+        for rel in retired {
+            let _ = fs::copy(set.join("files").join(rel), root.join(rel));
+        }
+        let _ = fs::remove_dir_all(&set);
+    };
     let mut done: Vec<&(Entry, PathBuf, Temp)> = Vec::new();
     for item in todo {
         let (entry, dest, tmp) = item;
         if let Err(e) = fs::rename(&tmp.0, dest) {
-            // Put back what was placed before this one.
-            for (placed, dest, _) in done.iter().map(|d| (&d.0, &d.1, ())) {
-                if placed.launcher {
-                    let _ = fs::remove_file(dest);
-                    continue;
-                }
-                let rel = rel_string(&placed.rel);
-                if manifest.replaced.contains(&rel) {
-                    let _ = fs::copy(set.join("files").join(&placed.rel), dest);
-                } else {
-                    let _ = fs::remove_file(dest);
-                }
-            }
-            let _ = fs::remove_dir_all(&set);
+            put_back(&done, &[]);
             return Err(format!(
                 "Cannot replace {}: {e}. Close the game and any program using it, then try again.",
                 dest.display()
@@ -520,6 +560,19 @@ pub fn apply_zip(
         done.push(item);
         out.changed += 1;
     }
+    let mut retired: Vec<&PathBuf> = Vec::new();
+    for rel in &retire {
+        if let Err(e) = fs::remove_file(root.join(rel)) {
+            put_back(&done, &retired);
+            return Err(format!(
+                "Cannot remove the stale {}: {e}. Close the game and any program using it, then try again.",
+                rel.display()
+            ));
+        }
+        retired.push(rel);
+        out.retired += 1;
+    }
+    out.incomplete_shaders = crate::shaders::audit(&root.join("bin").join("shader-replace")).incomplete;
 
     let backed_up = !manifest.replaced.is_empty() || !manifest.created.is_empty();
     if backed_up {
@@ -535,7 +588,7 @@ pub fn apply_zip(
         from,
         to: Some(tag.to_owned()),
         at: chrono::Local::now().to_rfc3339(),
-        files: out.changed,
+        files: out.changed + out.retired,
         backup: out.backup.clone(),
         rolled_back: false,
     });
@@ -929,6 +982,47 @@ mod tests {
         assert_eq!(history(&root).current.as_deref(), Some("v1.5.3"));
         assert!(rollback(&root).is_err(), "there is nothing further back");
         assert!(rollback_target(&root).is_none());
+    }
+
+    #[test]
+    fn promoted_sidecars_install_retire_on_downgrade_and_roll_back() {
+        let tmp = TempDir::new("rel-sidecars");
+        let root = tmp.path().join("Funk-v2.0.0");
+        let stem = "bin/shader-replace/2dc364df5d3278b8.compute";
+        let sidecars: Vec<String> = crate::shaders::SIDECARS.iter().map(|e| format!("{stem}.{e}")).collect();
+        let dxil = format!("{stem}.dxil");
+        for name in &sidecars {
+            assert!(allowed_entry(name).is_some(), "{name}");
+            assert!(allowed_entry(&format!("{name}.bak")).is_none());
+        }
+        let zip = tmp.path().join("promoted.zip");
+        let mut files: Vec<(&str, &str)> = vec![("bin/larp.exe", "engine 2"), (dxil.as_str(), "promoted dxil")];
+        files.extend(sidecars.iter().map(|s| (s.as_str(), "binding")));
+        make_zip(&zip, &files);
+        let out = apply_zip(&root, &zip, "v2.0.0", "install", None).unwrap();
+        assert!(out.incomplete_shaders.is_empty(), "{:?}", out.incomplete_shaders);
+        assert!(sidecars.iter().all(|s| root.join(s).is_file()));
+
+        // A release whose shader has no promoted bindings: the old sidecars would be stale.
+        let plain = tmp.path().join("plain.zip");
+        make_zip(&plain, &[("bin/larp.exe", "engine 1"), (dxil.as_str(), "plain dxil")]);
+        let out = apply_zip(&root, &plain, "v1.9.0", "update", None).unwrap();
+        assert_eq!(out.retired, 4);
+        assert!(out.incomplete_shaders.is_empty());
+        assert!(sidecars.iter().all(|s| !root.join(s).exists()));
+        assert_eq!(fs::read_to_string(root.join(&dxil)).unwrap(), "plain dxil");
+
+        // Rolling back brings the promoted shader and every sidecar back.
+        rollback(&root).unwrap();
+        assert_eq!(fs::read_to_string(root.join(&dxil)).unwrap(), "promoted dxil");
+        assert!(sidecars.iter().all(|s| fs::read_to_string(root.join(s)).unwrap() == "binding"));
+
+        // An install missing a sidecar (an older updater) is reported after any update.
+        fs::remove_file(root.join(&sidecars[3])).unwrap();
+        let other = tmp.path().join("other.zip");
+        make_zip(&other, &[("bin/larp.exe", "engine 3")]);
+        let out = apply_zip(&root, &other, "v2.0.1", "update", None).unwrap();
+        assert_eq!(out.incomplete_shaders, ["2dc364df5d3278b8.compute: missing .tuavs"]);
     }
 
     #[test]
