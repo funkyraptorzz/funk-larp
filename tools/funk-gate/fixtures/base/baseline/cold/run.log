@@ -1,0 +1,4 @@
+12:00:00 profile bench: build synthetic fixture, admin=False, PresentMon=off
+12:00:01 ss-openworld-clean : started pid 1000 (synthetic)
+12:00:45 ss-openworld-clean : in the world after 44 s
+12:01:05 ss-openworld-clean : measuring 45 s

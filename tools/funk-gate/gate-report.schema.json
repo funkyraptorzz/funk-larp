@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Funk Gate report",
+  "description": "gate-report.json written by scripts/funk-gate.ps1, for Funk Passport and Funk Lens. UTF-8 without BOM.",
+  "type": "object",
+  "required": ["schemaVersion", "tool", "generatedUtc", "mode", "scope", "verdict", "exitCode", "baseline", "candidate", "thresholds", "preflight", "shaderCheck", "scenes", "failures", "warnings"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "tool": { "const": "funk-gate" },
+    "generatedUtc": { "type": "string", "format": "date-time" },
+    "mode": { "enum": ["Fast", "Full"] },
+    "scope": { "description": "preflight-only: no benchmark was evaluated, so a PASS says nothing about performance.", "enum": ["benchmarked", "preflight-only"] },
+    "verdict": { "enum": ["PASS", "FAIL", "ERROR"] },
+    "exitCode": { "enum": [0, 1, 2] },
+    "baseline": { "$ref": "#/$defs/side" },
+    "candidate": { "$ref": "#/$defs/side" },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": { "type": "number" }
+    },
+    "preflight": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "status", "detail"],
+        "properties": { "name": { "type": "string" }, "status": { "enum": ["PASS", "FAIL"] }, "detail": { "type": "string" } }
+      }
+    },
+    "shaderCheck": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["PASS", "FAIL", "SKIPPED"] },
+        "builtDir": { "type": "string" },
+        "stagedDir": { "type": "string" },
+        "builtDxil": { "type": "integer" },
+        "verified": { "type": "integer" },
+        "missing": { "type": "array", "items": { "type": "string" } },
+        "stale": { "type": "array", "items": { "type": "string" } },
+        "orphan": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "scenes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["scene", "metrics"],
+        "properties": {
+          "scene": { "type": "string" },
+          "metrics": {
+            "description": "Keys: startup_warm_s, startup_cold_s, avg_fps, low1_fps, p99_ms, vram_peak_mib.",
+            "type": "object",
+            "additionalProperties": { "$ref": "#/$defs/metric" }
+          }
+        }
+      }
+    },
+    "failures": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+    "warnings": { "type": "array", "items": { "$ref": "#/$defs/finding" } }
+  },
+  "$defs": {
+    "side": {
+      "type": "object",
+      "required": ["ref", "sha", "results", "coldResults"],
+      "properties": {
+        "ref": { "type": "string" },
+        "sha": { "type": "string" },
+        "results": { "type": "array", "items": { "type": "string" } },
+        "coldResults": { "type": "string" }
+      }
+    },
+    "metric": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["PASS", "WARN", "FAIL", "MISSING"] },
+        "source": { "type": "string" },
+        "baseline": { "type": "number", "description": "Median over runs." },
+        "candidate": { "type": "number", "description": "Median over runs." },
+        "regression": { "type": "number", "description": "Positive = candidate worse; in 'unit'." },
+        "limit": { "type": "number" },
+        "unit": { "enum": ["%", "MiB"] },
+        "pairs": { "type": "integer" },
+        "pairsOver": { "type": "integer" }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": ["code", "scene", "message"],
+      "properties": {
+        "code": { "enum": ["preflight", "shader_no_outputs", "shader_missing", "shader_stale", "shader_orphan", "shader_not_checked", "startup_regression", "startup_hard_limit", "avg_fps", "low1_fps", "p99_frametime", "vram_peak", "crash", "missing_data", "gate_error"] },
+        "scene": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}
