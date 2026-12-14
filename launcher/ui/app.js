@@ -121,7 +121,7 @@ async function saveAction(cmd,args,done){
 }
 async function copyText(text){try{await navigator.clipboard.writeText(text);toast('Copied to clipboard')}catch{modal('Copy text','<pre>'+esc(text)+'</pre>')}}
 function about(){
- modal('Funk Launcher '+(S.snap?.version||''),`<p>Starts FUNK through its own launch script, edits options.ini and settings.ini, and backs up saves before it changes them.</p>
+ modal('Funk 2 '+(S.snap?.version||''),`<p>Starts FUNK through its own launch script, edits options.ini and settings.ini, and backs up saves before it changes them.</p>
  <div class="stack"><div class="spread">Play<kbd>Enter</kbd></div><div class="spread">Switch view<kbd>Alt + 1–7</kbd></div><div class="spread">Pause or resume motion<kbd>M</kbd></div><div class="spread">Shortcuts<kbd>?</kbd></div></div>`)
 }
 

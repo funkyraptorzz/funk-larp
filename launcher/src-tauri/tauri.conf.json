@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Funk Launcher",
+  "productName": "Funk 2",
   "version": "0.2.0",
   "identifier": "dev.funkyraptorz.funklauncher",
   "build": { "frontendDist": "../ui" },
@@ -10,7 +10,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "Funk Launcher",
+        "title": "Funk 2",
         "width": 1180,
         "height": 760,
         "minWidth": 720,

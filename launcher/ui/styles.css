@@ -70,7 +70,7 @@ main{min-width:0;display:flex;flex-direction:column}
 canvas{position:absolute;right:0;top:0;width:100%;height:100%;z-index:-1;pointer-events:none}
 #scene{width:min(65%,100% - var(--pad) - 340px)}
 .launch{padding:30px var(--pad)}
-.word{display:block;width:clamp(245px,23vw,420px);height:auto;color:var(--text);margin-left:-2px}
+.word{display:block;width:clamp(316px,29vw,540px);height:auto;color:var(--text);margin-left:-2px}
 .status{margin:clamp(14px,2.4vh,30px) 0 clamp(22px,3.7vh,46px);gap:10px;font-weight:500;color:#c5d2dd}
 .dot{width:6px;height:6px;background:var(--a);border-radius:50%}
 .dot.error{background:currentColor}
@@ -190,7 +190,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:14p
 }
 @media(max-height:740px) and (min-width:721px){
  .hero{min-height:242px}
- .word{width:250px}
+ .word{width:320px}
  .launch{padding-block:22px}
  .home>section{padding-block:14px 10px}
  .entry{padding-block:8px}
@@ -233,7 +233,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:14p
  #build{display:none}
  nav button[aria-current]:before{inset:auto 0 0;height:2px;width:auto}
  .hero{min-height:238px}
- .word{width:200px}
+ .word{width:258px}
  #scene{width:52%}
  .play,.preset select{height:41px}
  .play{width:115px}
@@ -256,7 +256,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:14p
  .hero .wrap{width:100%}
  .hero{padding-top:150px}
  .launch{width:100%;padding:18px;background:var(--panel);border-top:1px solid var(--line)}
- .word{width:160px}
+ .word{width:206px}
  .motion{top:105px;bottom:auto}
  .status{margin:12px 0 16px}
  .play,.preset{flex:1}
