@@ -12,6 +12,10 @@
 
 use std::mem::offset_of;
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_DISPATCH_MESH_ARGUMENTS, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+};
+
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
 };
@@ -2503,20 +2507,15 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, y, z));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With indirect
+    /// arguments the group counts are the record in GPU memory there, run by
+    /// the host's `ExecuteIndirect`; else `x` groups.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -2526,12 +2525,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if indirect != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+        if indirect == 0 {
+            with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        let mut ran = false;
+        with_state(this, |list, s| {
+            ran = s.execute_indirect(list, super::MESH_RECORD, indirect, None);
+            s.queried(list, ran);
+        });
+        if !ran {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one could not be run (said once)"));
+        }
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2555,6 +2561,15 @@ fn count_draw() {
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
+
+/// One indirect mesh dispatch record, as `State::execute_indirect` takes it:
+/// its argument kind (`D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH`), its
+/// stride (the three group counts) and the number of records.
+const MESH_RECORD: (u32, u32, u32) = (
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32,
+    std::mem::size_of::<D3D12_DISPATCH_MESH_ARGUMENTS>() as u32,
+    1,
+);
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)

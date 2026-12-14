@@ -7601,6 +7601,12 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// [`settle_now`] for a present whose queue still stands at a wait
+/// (`crate::queue`).
+pub(crate) fn settle_for_present() {
+    settle_now(WHY_SYNC);
+}
+
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
 /// was given has run when the call returns.
 pub(crate) fn settle_for_suspend() {
@@ -7669,7 +7675,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = larp_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 

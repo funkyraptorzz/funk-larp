@@ -1,8 +1,8 @@
 //! Loops that count to a literal: a loop whose one back edge is taken on a
 //! compare of a counter with a constant, where the counter starts at a
 //! constant and is stepped by a constant once a pass, ends after a number
-//! of passes the code states. The lowering leaves the iteration limit
-//! (`lower::LOOP_LIMIT`) off such a loop: the limit is for a loop whose end
+//! of passes the code states. Where an iteration limit is set
+//! (`super::loop_limit`), the lowering leaves it off such a loop: the limit is for a loop whose end
 //! depends on data, and it cut these short where the title counts past it
 //! (three pixel programs that take 1,024 samples a pixel were left after
 //! 128: a run's loop report).

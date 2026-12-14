@@ -51,8 +51,6 @@ $opt = @{
     dlss_preset         = 'default'
     ray_reconstruction  = 'default'
     descriptor_stripes  = '1'
-    pipeline_wait_ms    = '0'
-    pipeline_drop_ms    = '0'
     hot_pipelines       = 'default'
     bg_prewarm          = 'off'
     bg_prewarm_threads  = '2'
@@ -182,8 +180,6 @@ if ($opt['descriptor_stripes'] -and $opt['descriptor_stripes'] -ne 'default') { 
 if ($opt['frame_rate'] -and $opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 if ($opt['resolution'] -and $opt['resolution'] -ne 'default') { $env:LARP_RESOLUTION = $opt['resolution'] }
 if ($opt['recording_threads'] -ne 'default') { $env:LARP_SUBRENDER_WORKERS = $opt['recording_threads'] }
-if ($opt['pipeline_wait_ms'] -ne '0' -and $opt['pipeline_wait_ms'] -ne 'default') { $env:LARP_PIPELINE_WAIT_MS = $opt['pipeline_wait_ms'] }
-if ($opt['pipeline_drop_ms'] -ne '0' -and $opt['pipeline_drop_ms'] -ne 'default') { $env:LARP_PIPELINE_DROP_MS = $opt['pipeline_drop_ms'] }
 if ($opt['hot_pipelines'] -and $opt['hot_pipelines'] -ne 'default') { $env:LARP_HOT_PIPELINES = $opt['hot_pipelines'] }
 if ($opt['bg_prewarm'] -and $opt['bg_prewarm'] -ne 'default') { $env:LARP_BG_PREWARM = $opt['bg_prewarm'] }
 if ($opt['bg_prewarm_threads'] -and $opt['bg_prewarm_threads'] -ne 'default') { $env:LARP_BG_PREWARM_THREADS = $opt['bg_prewarm_threads'] }
@@ -206,7 +202,7 @@ if ($opt['audio_gain'] -ne 'default') { $env:LARP_DSP_GAIN = $opt['audio_gain'] 
 if ($opt['audio_lock'] -eq 'on') { $env:LARP_AUDIO_LOCK = '1' }
 if ($opt['display_mode'] -eq 'borderless') { $env:LARP_DISPLAY_MODE = 'borderless' }
 if ($opt['vsync'] -eq 'on') { $env:LARP_VSYNC = '1' }
-if ($opt['shader_wait'] -eq 'skip') { $env:LARP_PIPELINE_WAIT = '0' }
+if ($opt['shader_wait'] -eq 'skip') { $env:LARP_WAIT_PIPELINES = '0' }
 if ($opt['dualsense_triggers'] -eq 'on') { $env:LARP_DS_TRIGGERS = '1' }
 if ($opt['no_vignette'] -eq 'on') { $env:LARP_NO_VIGNETTE = '1' }
 if ($opt['no_aim_vignette'] -eq 'on') { $env:LARP_NO_AIM_VIGNETTE = '1' }
@@ -320,7 +316,7 @@ $misplaced = @($misplaced | Select-Object -Unique)
 Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
 Write-Host "  game:       $title ($(if ($SeriesS) { 'Series S' } else { 'Series X' }))"
 Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']), vsync=$($opt['vsync']))"
-Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_threads']), fg=$(if ($env:LARP_FG_BACKEND) { $env:LARP_FG_BACKEND } else { 'ngx-builtin' }), wait=$($opt['pipeline_wait_ms'])ms/drop=$($opt['pipeline_drop_ms'])ms"
+Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_threads']), fg=$(if ($env:LARP_FG_BACKEND) { $env:LARP_FG_BACKEND } else { 'ngx-builtin' }), shader_wait=$($opt['shader_wait'])"
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
 Write-Host "  log:        $log"

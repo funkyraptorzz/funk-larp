@@ -55,7 +55,7 @@ struct MeshDynamicPlan {
     /// threadgroup-uniform.
     broadcast_slot: Option<u32>,
     /// Loops before `pre_b` whose latch is an unconditional back edge: their
-    /// iteration limit ([`LOOP_LIMIT`]) would otherwise end the lane at the
+    /// iteration limit ([`super::loop_limit`]) would otherwise end the lane at the
     /// latch (`abort_block`), skipping `setMeshOutputCounts` and its barrier.
     /// Instead the limit stops the lane at an exiting branch that dominates
     /// every latch, so it leaves the loop by the program's own exit and still
@@ -373,7 +373,12 @@ fn find_mesh_dynamic_plan(
         }
     }
     let back = |u: usize, t: usize| ir_rpo[t] <= ir_rpo[u];
-    let (limit_exits, soft_latches) = mesh_limit_exits(st, &pre, &st_idom, &st_preds, &back)?;
+    // (without a limit no lane can be stopped in a loop, and there is nothing to place)
+    let (limit_exits, soft_latches) = if super::loop_limit() == 0 {
+        Default::default()
+    } else {
+        mesh_limit_exits(st, &pre, &st_idom, &st_preds, &back)?
+    };
     if pre_insts
         .iter()
         .any(|i| matches!(i.fields, Fields::Exp { .. }))
@@ -1661,14 +1666,15 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
-    /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
+    /// Loop headers' iteration counters (see [`super::loop_limit`]; none
+    /// without a limit): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
-    /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
+    /// The block a loop stopped by [`super::loop_limit`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
@@ -1815,15 +1821,6 @@ struct Span {
     /// register's old value for a VGPR (its lanes keep it), zero for a scalar.
     written: Vec<(Value, V)>,
 }
-
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
-/// its data says; data the host has not mirrored yet (a null view reads
-/// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -4910,13 +4907,16 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
-        // that count to a literal (`super::counted`): they end by what
-        // the code states.
+        // With an iteration limit (`super::loop_limit`, none by default) loop
+        // headers count iterations, but those of loops that count to a literal
+        // (`super::counted`): they end by what the code states. Without one
+        // there are no counts, so nothing below caps a loop or leaves from it.
+        let limited = super::loop_limit() != 0;
         let mut counted = None;
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
+            let header = limited
+                && p.blocks[b].preds.iter().any(|&q| back(q))
                 && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
             if header {
                 let blk = self.block[b].expect("reachable");
@@ -8331,7 +8331,7 @@ impl<'a> Lower<'a> {
     /// first lane's value, run the lanes with that value, take them out of EXEC) serves helper
     /// lanes too. On the host, wave operations leave helper lanes out: once only helper lanes
     /// are left in such a loop, `WaveReadLaneFirst` reads no lane, no lane matches, and the loop
-    /// runs to [`LOOP_LIMIT`] in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
+    /// runs to the iteration limit (where one is set) in every such lane: draws of 0.3 to 1.3 s each, then DEVICE_HUNG.
     /// With its own value a helper lane matches in the first pass and leaves; what a helper lane
     /// computes only feeds derivatives, and its stores are dropped.
     fn helper_reads_own(&mut self, own: V, first: V) -> V {
@@ -16801,7 +16801,7 @@ impl<'a> Lower<'a> {
                         unreachable!("a branch")
                     };
                     let out = if out_taken { t0 } else { f0 };
-                    let limit = self.s.m.i32(self.loop_limit());
+                    let limit = self.s.m.i32(super::loop_limit());
                     if out == taken {
                         let stop = self.s.m.cmp(self.cur, pred::IUGE, phi, limit);
                         cond = self.s.m.bin(self.cur, Bin::Or, cond, stop);
@@ -16857,7 +16857,7 @@ impl<'a> Lower<'a> {
 
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
-    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+    /// [`super::loop_limit`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let (over, next) = self.count_ahead(to, p);
         if super::loop_report() {
@@ -16928,7 +16928,7 @@ impl<'a> Lower<'a> {
 
     /// Whether count `next` is at or above the iteration limit, in the current block.
     fn over_limit(&mut self, next: V) -> V {
-        let limit = self.s.m.i32(self.loop_limit());
+        let limit = self.s.m.i32(super::loop_limit());
         self.s.m.cmp(self.cur, pred::IUGE, next, limit)
     }
 
@@ -16939,33 +16939,12 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = self.s.m.i32(self.loop_limit());
+        let limit = self.s.m.i32(super::loop_limit());
         let over = self.s.m.cmp(c, p, next, limit);
         (over, next)
     }
 
-    /// The iteration limit of this stage's loops (see `count_iteration`).
-    fn loop_limit(&self) -> u32 {
-        match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        }
-    }
-
-    /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
+    /// The block a lane stopped by [`super::loop_limit`] leaves through.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
             return a;
@@ -18408,6 +18387,48 @@ mod int_image_load_tests {
         .expect("lower")
     }
 
+    /// The default (no limit): a loop gets no count, no compare against a cap and no way out
+    /// of the program but its own, with either form of `LARP_LOOP_EXIT`.
+    #[test]
+    fn without_a_limit_a_loop_has_no_count_and_no_abort() {
+        assert_eq!(super::super::DEFAULT_LOOP_LIMIT, 0);
+        for value in [None, Some(""), Some("0"), Some("0x0"), Some("soon")] {
+            assert_eq!(super::super::parse_loop_limit(value), 0, "{value:?}");
+        }
+        assert_eq!(super::super::parse_loop_limit(Some(" 64 ")), 64);
+        assert_eq!(super::super::parse_loop_limit(Some("0x40")), 64);
+
+        let loop_words = [
+            s_mov_b32(30, 128),
+            0x8000_0000 | 30 << 16 | 129 << 8 | 30, // s_add_u32 s30, s30, 1
+            0xBF00_0000 | 0x09 << 16 | 30,          // s_cmp_ge_u32 s30, s0
+            0xBF85_0001,                            // s_cbranch_scc1 +1 (OUT)
+            0xBF82_FFFC,                            // s_branch -4 (L)
+        ];
+        // (returns, compares, joins) of the lowered function
+        let counted = |limit| {
+            let lowered = super::super::with_loop_limit(limit, || {
+                lower_image_cs_with(&loop_words, image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)])
+            });
+            let mut n = (0, 0, 0);
+            dxil_records(&lowered.dxil, |block, code, _| {
+                // LLVM function block: INST_RET, INST_CMP2, INST_PHI.
+                match (block, code) {
+                    (Some(12), 10) => n.0 += 1,
+                    (Some(12), 28) => n.1 += 1,
+                    (Some(12), 16) => n.2 += 1,
+                    _ => {}
+                }
+            });
+            n
+        };
+        let (rets, compares, phis) = counted(super::super::DEFAULT_LOOP_LIMIT);
+        let limited = counted(128);
+        assert_eq!(rets, 1, "no abort block");
+        assert!(compares < limited.1, "{compares} compares, {} with a limit", limited.1);
+        assert!(phis < limited.2, "{phis} joins, {} with a limit", limited.2);
+    }
+
     /// `LARP_LOOP_EXIT` (on by default on Windows): a loop whose latch is a block of its own
     /// (`L: s_add s30; s_cmp_ge_u32 s30, s0; s_cbranch_scc1 OUT; s_branch L`) meets its
     /// iteration limit in the branch before the latch and leaves through the loop's own exit,
@@ -18423,7 +18444,9 @@ mod int_image_load_tests {
             0xBF85_0001,                            // s_cbranch_scc1 +1 (OUT)
             0xBF82_FFFC,                            // s_branch -4 (L)
         ];
-        let lowered = lower_image_cs_with(&loop_words, image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
+        let lowered = super::super::with_loop_limit(128, || {
+            lower_image_cs_with(&loop_words, image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)])
+        });
         let mut rets = 0;
         dxil_records(&lowered.dxil, |block, code, _| {
             // LLVM function block, INST_RET.
@@ -19425,6 +19448,10 @@ mod mesh_dynamic_tests {
     /// counts' barrier), one lane's count broadcast through LDS.
     #[test]
     fn a_loop_before_the_request_keeps_dynamic_counts_with_its_limit_at_the_exit() {
+        super::super::with_loop_limit(256, a_limited_loop_before_the_request);
+    }
+
+    fn a_limited_loop_before_the_request() {
         let words = program(&[], true);
         let plan = plan_of(&words).expect("dynamic counts");
         assert_eq!(plan.soft_latches.len(), 1, "{plan:?}");
@@ -19440,10 +19467,22 @@ mod mesh_dynamic_tests {
     /// The same with a count the whole group shares: no broadcast, no barrier.
     #[test]
     fn a_loop_before_the_request_with_a_group_count_needs_no_barrier() {
-        let words = program(&[], false);
+        super::super::with_loop_limit(256, || {
+            let words = program(&[], false);
+            let plan = plan_of(&words).expect("dynamic counts");
+            assert_eq!(plan.soft_latches.len(), 1, "{plan:?}");
+            assert!(plan.broadcast_slot.is_none(), "{plan:?}");
+            emits(&words);
+        });
+    }
+
+    /// Without a limit (the default) no lane can be stopped in the loop, so nothing is
+    /// placed for it.
+    #[test]
+    fn a_loop_before_the_request_places_nothing_without_a_limit() {
+        let words = program(&[], true);
         let plan = plan_of(&words).expect("dynamic counts");
-        assert_eq!(plan.soft_latches.len(), 1, "{plan:?}");
-        assert!(plan.broadcast_slot.is_none(), "{plan:?}");
+        assert!(plan.soft_latches.is_empty() && plan.limit_exits.is_empty(), "{plan:?}");
         emits(&words);
     }
 
