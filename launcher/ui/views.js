@@ -75,7 +75,7 @@ function launchInfo(){
  const names=Object.fromEntries(set.presets.map(p=>[p.id,p.label]));
  const presets=[...set.presets.map(p=>p.id),'custom'];
  return `<div class="row status"><span class="dot ${st.bad?'error':''}"></span>${esc(st.text)}${st.fix?btn(st.fix[0],st.fix[1],'','link fix'):''}<span class="divider"></span>${select('console','Console profile',['series-x','series-s'],set.console,pretty,'console',s.running)}</div>
- <div class="row"><button class="primary play" data-do="play" title="Play (Enter)" ${s.running||S.busy?'disabled':''}>${icon('play')}${s.running?'PLAYING':'PLAY'}</button>${select('preset','Active preset',presets,set.preset,x=>names[x]||'Custom','preset',s.running||!s.root)}</div>`
+ <div class="row"><button class="primary play" data-do="play" title="Play (Enter)" ${s.running||S.busy?'disabled':''}>${icon('play')}${s.running?'PLAYING':'PLAY'}</button><button class="prepare" data-do="prepare" title="Compile the game's shaders now, so the first launch does not stall" ${s.running||S.busy||!s.root||!s.game_ok?'disabled':''}>${icon('layers')}Prepare Shaders</button>${select('preset','Active preset',presets,set.preset,x=>names[x]||'Custom','preset',s.running||!s.root)}</div>`
 }
 function home(){
  const s=S.snap,save=s.last_save;
@@ -88,7 +88,7 @@ function home(){
 }
 function settings(){
  const set=S.snap.settings,off=S.snap.running||!S.snap.root;
- return `<section class="page"><div class="spread"><h1>Settings</h1><div class="tools">${set.can_undo?btn('undo','Undo','','',false,'',off):''}${btn('import','Load INI','upload','',false,'',off)}${btn('ini:options','View & export','download','',false,'',!S.snap.root)}${btn('defaults','Reset','','',false,'',off)}</div></div>
+ return `<section class="page"><div class="spread"><h1>Settings</h1><div class="tools">${set.can_undo?btn('undo','Undo','','',false,'',off):''}${btn('reload','Reload INI','updates','',false,'',!S.snap.root)}${btn('resettab','Reset tab','','',false,'',off)}${btn('import','Load INI','upload','',false,'',off)}${btn('ini:options','View & export','download','',false,'',!S.snap.root)}${btn('defaults','Reset','','',false,'',off)}</div></div>
  <div class="tabs">${groups.map((g,i)=>btn('tab:'+i,g,'',i===S.tab?'active':'')).join('')}</div>
  ${S.tab===4?advancedRows():`<div class="settings">${set.fields.filter(f=>f.group===S.tab).map(f=>row(`<span title="${esc(f.note+' · '+f.file+'.ini / '+f.key+' · '+f.when)}">${esc(f.name)}</span>`,esc(lockReason(f.key)||f.hint+(f.key==='frame_warp'?' Needs nvngx_latewarp.dll.':'')),f.free?folderControl(f):control(f.key))).join('')}</div>`}
  <p class="sub">${off?(S.snap.running?'The game is running. Close it to make changes.':'Choose the install folder to edit settings.'):'Written to options.ini and settings.ini, with a backup of each · Changes apply on next launch.'}</p></section>`
@@ -128,10 +128,14 @@ function benchmarks(){
  const file=p=>p.split(/[\\/]/).pop().replace(/\.cmd$/i,'');
  const chosen=cmds.includes(S.cmd)?S.cmd:d?.bench_cmd||cmds[0]||'';
  S.cmd=chosen;
- return `<section class="page"><div class="spread"><h1>Diagnostics & benchmarks</h1>${btn('support','Export Support ZIP','download','',false,'',!S.snap.root||S.busy)}</div>
+ const lens=S.btab==='lens';
+ const tabs=`<div class="tabs">${btn('btab:bench','Benchmarks','',lens?'':'active')}${btn('btab:lens','Lens','',lens?'active':'')}</div>`;
+ if(lens)return `<section class="page"><div class="spread"><h1>Diagnostics & benchmarks</h1></div>${tabs}${lensView()}</section>`;
+ return `<section class="page"><div class="spread"><h1>Diagnostics & benchmarks</h1>${btn('support','Export Support ZIP','download','',false,'',!S.snap.root||S.busy)}</div>${tabs}
  <div class="panel"><div class="group"><div><h2>Benchmark runs</h2><p class="sub">${b?.kit?esc(b.kit):'No activity-bench-kit results found.'}</p></div>
  <div class="tools">${cmds.length?select('cmd','Benchmark command',cmds,chosen,file,'benchcmd')+btn('runbench','Run benchmark','play','primary',false,'',S.snap.running):''}${btn('pickcmd','Choose .cmd','cmd')}${btn('pickkit','Kit folder','folder')}</div></div>
  ${b?.runs.length?`<div class="table runs"><table><thead><tr><th>Run</th><th>Scene</th><th>Avg FPS</th><th>1% Low</th><th>Prep ms</th></tr></thead><tbody>${b.runs.map(r=>`<tr><td>${esc(r.run)}</td><td>${esc(r.scene)}${r.crashed?' <span class="error">crashed</span>':''}</td><td>${esc(r.avg_fps)}</td><td>${esc(r.low1_fps)}</td><td>${esc(r.prep_ms)}</td></tr>`).join('')}</tbody></table></div>`:`<div class="entry muted">${d?'No runs to show.':'Loading…'}</div>`}</div>
+ ${passportPanel()}
  ${pcSetup()}
  <div class="grid"><section class="panel"><div class="group"><h2>Hardware preflight</h2>${btn('recheck','Check again','updates','link')}</div>
  <div class="entry">${icon('gpu')}<div><b>${esc(c?.gpu?.name||(c?'Unknown GPU':'Checking…'))}</b><div class="sub">${c?.gpu?'Driver '+esc(c.gpu.driver||'unknown'):''}</div></div></div>

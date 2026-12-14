@@ -28,6 +28,7 @@ function render(){
  hero.hidden=S.page!=='home';
  $('nav').innerHTML=screens.map((s,i)=>`<button data-do="go:${s}" aria-label="${labels[i]}" title="${labels[i]} (Alt+${i+1})" ${s===S.page?'aria-current="page"':''}>${icon(s==='home'?'play':s)}${labels[i]}</button>`).join('');
  $('#footlinks').innerHTML=btn('open:root','Open folder','folder','link',false,'Open folder')+btn('classic','Classic .cmd','cmd','link',false,'Classic .cmd mode')+btn('about','About','info','preview',false,'About and shortcuts');
+ $('#social').innerHTML=btn('link:discord','Discord','chat','link',false,'discord.gg/dvuUxj8F7')+btn('link:kofi','Ko-fi','heart','link',false,'ko-fi.com/funkyraptorz');
  $('#build').innerHTML=`<button class="link mono" data-do="copybuild" title="Copy build folder name"><span class="buildname">${esc(S.snap.build)}</span>${icon('copy')}</button>`;
  $('#launchinfo').innerHTML=launchInfo()+(S.snap.running?progressBar():'');
  view.innerHTML=({home,settings,controls,mods:modsView,saves,benchmarks,updates})[S.page]();
@@ -182,6 +183,7 @@ document.addEventListener('click',async e=>{
  case 'use':{const r=await call('use_build',{path:S.builds[Number(arg)].path});if(r.ok){S.check=null;await refresh();recheck();load('updates');toast('Build switched · Saves stay where they are')}break}
  case 'classic':modal('Classic .cmd mode','<p>Run one of the install folder’s command files in its own console.</p>'+S.snap.commands.map((n,i)=>row('<code>'+esc(n)+'</code>','',btn('cmdfile:'+i,'Run','','link',false,'',S.snap.running))).join('')+(S.snap.commands.length?'':'<p>No .cmd files in the install folder.</p>'),btn('open:root','Open folder','folder'));break;
  case 'cmdfile':runFile(S.snap.commands[Number(arg)],'Started '+S.snap.commands[Number(arg)]);break;
+ default:await passportAction(act,arg);break;
  case 'size':{
   const v=$('#size').value.trim().toLowerCase().replace('×','x').replace(/\s/g,'');
   const r=await call('set_setting',{key:'resolution',value:v});
@@ -204,6 +206,7 @@ document.addEventListener('change',e=>{
  if(key==='resolution'&&value==='custom'){
   render();modal('Custom resolution',`<p>Enter width × height from 1280×720 to 7680×4320.</p><label>Output size<input id="size" value="${esc(S.snap.settings.values.resolution)}" maxlength="11"></label><p class="bad" role="alert" id="invalid"></p>`,btn('size','Apply','','primary'),'Cancel');$('#size').select();return
  }
+ if(key.startsWith('lens'))return void lensChange(key,value);
  if(key==='cmd'){S.cmd=value;return}
  if(key.startsWith('ctl:'))return void bindWrite(key.slice(4),value);
  if(key==='console')change('set_console',{console:value});

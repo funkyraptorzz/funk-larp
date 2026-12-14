@@ -246,3 +246,56 @@ kbd.clash{border-color:#f18a98;color:#f18a98}
 .folder{display:flex;align-items:center;gap:8px;min-width:0;max-width:clamp(180px,34vw,420px)}
 .folder code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .ok{color:var(--a)}.warn{color:#e0b45c}
+
+/* Prepare Shaders, community links */
+.prepare{height:48px;padding:0 16px;font-weight:600}
+.prepare .i{width:18px;height:18px}
+#social{display:flex;gap:4px;margin:0 20px;padding:0 0 16px}
+#social button{flex:1;height:34px;padding:0 8px;font-size:13px;color:var(--muted);justify-content:flex-start}
+#social button:hover{color:var(--a);background:none}
+.vodka{margin-bottom:18px}
+.vodka h3{margin:14px 0 2px;font-size:13px;font-weight:600;letter-spacing:.4px;text-transform:uppercase;color:var(--a)}
+
+/* Funk Passport */
+dialog.wide{width:min(880px,95vw)}
+dialog .poster{display:block;width:100%;height:auto;border:1px solid var(--line);margin:14px 0}
+.diffhead{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:14px 0}
+.diffhead>div{display:flex;flex-direction:column;background:var(--bg);border-left:3px solid var(--a);padding:10px 12px}
+.diffhead>div+div{border-left-color:var(--line)}
+.diff{max-height:42vh;overflow:auto;margin:12px 0}
+.diff table{width:100%;border-collapse:collapse}
+.diff th,.diff td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line)}
+.diff th{position:sticky;top:0;background:var(--panel);color:var(--muted);font-weight:500}
+.diff tr.same td,.diff tr.skipped td{color:var(--muted)}
+.diff tr.differs td:nth-child(2){color:var(--a)}
+.check-row{display:flex;align-items:center;gap:10px;margin:8px 0;color:#c3d0db}
+.check-row input{width:auto;min-height:0}
+
+/* Funk Lens */
+.lensbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0 10px}
+.seg{display:inline-flex}
+.seg button{border-radius:0}
+.seg button:first-child{border-radius:4px 0 0 4px}
+.seg button:last-child{border-radius:0 4px 4px 0}
+.seg button+button{margin-left:-1px}
+.lensbar .on{background:var(--a);color:var(--ink);border-color:var(--a)}
+.lens{position:relative;height:clamp(300px,58vh,720px);background:var(--bg);border:1px solid var(--line);overflow:hidden;touch-action:none;cursor:grab;user-select:none}
+.lens:active{cursor:grabbing}
+.lens .lyr{position:absolute;inset:0;overflow:hidden}
+.lens .nopt{pointer-events:none}
+.lens .inner{position:absolute;inset:0;transform-origin:0 0}
+.lens img,.lens #lensDiff{position:static;display:block;width:100%;height:100%;object-fit:contain;z-index:auto}
+.lens #lensDiff{position:absolute;inset:0}
+.lens .empty{height:100%;display:grid;place-items:center;color:var(--muted)}
+.lens.idle .lyr+.lyr .empty{display:none}
+.split{position:absolute;top:0;bottom:0;width:22px;margin-left:-11px;cursor:ew-resize;z-index:3;display:grid;place-items:center}
+.split:before{content:'';position:absolute;top:0;bottom:0;left:10px;width:2px;background:var(--a)}
+.split i{position:relative;width:14px;height:44px;background:var(--a);border-radius:3px}
+.split:focus-visible{outline-offset:-2px}
+.lensnames{display:flex;justify-content:space-between;gap:12px;margin-top:8px;color:var(--muted)}
+.lensruns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+.lensruns label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:13px;min-width:0}
+.lensruns select{width:100%}
+.badges{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;min-height:26px}
+.badge{background:var(--field);border:1px solid var(--line);border-radius:3px;padding:3px 10px;font:13px var(--mono)}
+.badge.hot{background:var(--a);border-color:var(--a);color:var(--ink);font-weight:650}

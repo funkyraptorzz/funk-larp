@@ -143,11 +143,14 @@ function advancedRows(){
   return `<details class="fold" ${open||q?'open':''}><summary><b>${title}</b> <small>${fs.length}</small></summary><p class="sub">${note}</p><div class="settings">${fs.map(one).join('')}</div></details>`
  };
  return `<div class="tools"><input class="find" data-find type="search" placeholder="Search advanced settings" aria-label="Search advanced settings" value="${esc(S.q||'')}"></div>
- <div class="settings">${set.fields.filter(f=>f.group===4&&hit(f)).map(one).join('')}</div>
+ ${vodka(set.fields.filter(f=>vodkaKeys.includes(f.key)&&hit(f)),one)}
+ <div class="settings">${set.fields.filter(f=>f.group===4&&!vodkaKeys.includes(f.key)&&hit(f)).map(one).join('')}</div>
  ${part(5,'Engine settings (the F10 menu)','The same options the in-game F10 menu offers, written to settings.ini. Default leaves the choice to the game.',false)}
  ${part(6,'Untested engine settings','Options the engine lists as untested or not read by the title. They may do nothing or misbehave.',false)}`
 }
+const vodkaKeys=['ultimate_edition','vice_city_pack','mfg_dll','shader_replace_dir','dlss_int8','dlss_sharpener','shader_prep','lazy_pipelines'];
+const vodka=(fs,one)=>fs.length?`<div class="settings vodka"><h3>Editions, DLSS and shader preparation</h3>${fs.map(one).join('')}</div>`:'';
 function folderControl(f){
- const v=S.snap.settings.values[f.key]??f.default,off=S.snap.running||!S.snap.root;
- return `<span class="folder"><code title="${esc(v)}">${esc(v)}</code>${btn('pickfolder:'+f.key,'Browse','folder','',false,'',off)}${btn('setdefault:'+f.key,'Default','','link',false,'',off||v==='default')}</span>`
+ const v=S.snap.settings.values[f.key]??f.default,off=S.snap.running||!S.snap.root||S.snap.settings.unsupported.includes(f.key);
+ return `<span class="folder"><code title="${esc(v)}">${esc(v)}</code>${btn((f.key==='mfg_dll'?'pickfile:':'pickfolder:')+f.key,'Browse','folder','',false,'',off)}${btn('setdefault:'+f.key,'Default','','link',false,'',off||v==='default')}</span>`
 }

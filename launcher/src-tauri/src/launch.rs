@@ -114,6 +114,52 @@ pub fn start(
         .map_err(|e| format!("Cannot start PowerShell: {e}"))
 }
 
+/// `larp translate` workers for a shader preparation mode: Full uses every
+/// core, Balanced half of them, Fast two.
+pub fn prep_jobs(mode: &str, cores: usize) -> Result<Option<usize>, String> {
+    match mode {
+        "full" | "default" => Ok(None),
+        "balanced" => Ok(Some((cores / 2).max(1))),
+        "fast" => Ok(Some(2.min(cores.max(1)))),
+        _ => Err("Unknown shader preparation mode".into()),
+    }
+}
+
+/// Runs `bin\larp.exe translate` over the game folder, with the install's
+/// cache and data folders, in a console of its own that waits to be closed.
+pub fn prepare_shaders(install: &Install, mode: &str) -> Result<Child, String> {
+    let exe = install.bin().join("larp.exe");
+    if !exe.is_file() {
+        return Err("bin\\larp.exe is missing from the install folder".into());
+    }
+    let game = paths::read_game_dir(&install.root).ok_or("Choose the game folder first")?;
+    let game = install.root.join(game);
+    if !game.join(paths::GAME_EXE).is_file() {
+        return Err(format!("{} is not in {}", paths::GAME_EXE, game.display()));
+    }
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut call = format!("& {} translate", quote(&exe.display().to_string()));
+    if let Some(jobs) = prep_jobs(mode, cores)? {
+        call.push_str(&format!(" --jobs {jobs}"));
+    }
+    call.push(' ');
+    call.push_str(&quote(&game.display().to_string()));
+    let text = format!(
+        "$env:LARP_CACHE_DIR = {}; $env:LARP_DATA_DIR = {}; \
+         try {{ {call}; $c = $LASTEXITCODE }} catch {{ Write-Host $_ -ForegroundColor Red; $c = 1 }}; \
+         Read-Host 'Shader preparation finished. Press Enter to close' | Out-Null; exit $c",
+        quote(&install.cache.display().to_string()),
+        quote(&install.data.display().to_string()),
+    );
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &text])
+        .current_dir(&install.root);
+    crate::process::in_new_console(&mut command)
+        .spawn()
+        .map_err(|e| format!("Cannot start PowerShell: {e}"))
+}
+
 /// The `.cmd` files in the install folder.
 pub fn classic_commands(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(root)
@@ -165,6 +211,30 @@ mod tests {
         );
         assert!(script_args("series-z", &ok).is_err());
         assert!(script_args("series-x", &values(&[("cores", "fast; calc")])).is_err());
+    }
+
+    #[test]
+    fn shader_preparation_modes_pick_the_workers() {
+        assert_eq!(prep_jobs("full", 16), Ok(None));
+        assert_eq!(prep_jobs("balanced", 16), Ok(Some(8)));
+        assert_eq!(prep_jobs("balanced", 1), Ok(Some(1)));
+        assert_eq!(prep_jobs("fast", 16), Ok(Some(2)));
+        assert_eq!(prep_jobs("fast", 1), Ok(Some(1)));
+        assert!(prep_jobs("full; calc", 4).is_err());
+    }
+
+    #[test]
+    fn preparing_needs_the_program_and_the_game() {
+        let tmp = TempDir::new("prep");
+        let install = Install {
+            root: tmp.path().into(),
+            data: tmp.path().join("d"),
+            cache: tmp.path().join("c"),
+        };
+        assert!(prepare_shaders(&install, "full").unwrap_err().contains("larp.exe"));
+        fs::create_dir_all(tmp.path().join("bin")).unwrap();
+        fs::write(tmp.path().join("bin/larp.exe"), "x").unwrap();
+        assert!(prepare_shaders(&install, "full").unwrap_err().contains("game folder"));
     }
 
     #[test]

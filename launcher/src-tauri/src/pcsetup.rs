@@ -73,7 +73,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// The data of `name` under `key`, as `reg query` prints it.
-fn reg_value(key: &str, name: &str) -> Option<String> {
+pub fn reg_value(key: &str, name: &str) -> Option<String> {
     parse_reg_value(&run("reg.exe", &["query", key, "/v", name])?, name)
 }
 

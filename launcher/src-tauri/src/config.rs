@@ -385,13 +385,44 @@ pub const FIELDS: &[Field] = &[
     hint(set(1, "frame_warp", "Reflex 2 Frame Warp", "Warp each frame to the latest camera aim just before display. Needs nvngx_latewarp.dll and a build with Reflex 2.", &["default", "off", "on"], "picture"), "Experimental. NVIDIA only."),
 ];
 
+/// An `options.ini` key that takes a file or folder inside the install, or
+/// `default` for the place named in `note`.
+const fn place_opt(key: &'static str, name: &'static str, note: &'static str, hint: &'static str) -> Field {
+    let mut f = opt(4, key, name, note, &["default"], "default");
+    f.free = true;
+    f.hint = hint;
+    f
+}
+
+/// The advanced options of the VODKA launch script. A script that does not
+/// list a key leaves its control off (`Settings::unsupported`), and `apply`
+/// refuses to write it, so an older script is never given a key it rejects.
+/// They are kept apart from `FIELDS`, whose keys the repository's own script
+/// must all accept.
+#[rustfmt::skip]
+pub const VODKA_FIELDS: &[Field] = &[
+    opt(4, "ultimate_edition", "Ultimate Edition", "Own the Ultimate Edition: adds its entitlement to LARP_OWNED at launch.", TOGGLE, "off"),
+    opt(4, "vice_city_pack", "Vice City Pack", "Own the Vice City Pack: adds its entitlement to LARP_OWNED at launch.", TOGGLE, "off"),
+    place_opt("mfg_dll", "Custom MFG-Unlocker DLL", "A DLL for multi frame generation. default is mfg\\MFGUnlocker.dll beside the launcher.", "Default: mfg\\MFGUnlocker.dll"),
+    place_opt("shader_replace_dir", "Shader replacements folder", "Folder of replacement shaders. default is shader-replace\\ beside the launcher.", "Default: shader-replace\\"),
+    hint(opt(4, "dlss_int8", "DLSS INT8 acceleration", "Use INT8 math for DLSS on RTX 20 and 30 series GPUs.", TOGGLE, "off"), "RTX 20 and 30 series."),
+    opt(4, "dlss_sharpener", "DLSS sharpener", "Sharpen the DLSS picture with RCAS or CAS.", &["off", "rcas", "cas"], "off"),
+    opt(4, "shader_prep", "Shader preparation", "How much of the CPU shader preparation may use. Full uses every core, Balanced half, Fast two workers.", &["full", "balanced", "fast"], "full"),
+    opt(4, "lazy_pipelines", "Lazy pipeline compilation", "Compile pipelines when first drawn instead of during preparation.", TOGGLE, "off"),
+];
+
 /// Every field the launcher can edit: the hand-written ones, then the
 /// engine's own settings that none of them covers.
 pub fn all_fields() -> &'static [Field] {
     static ALL: OnceLock<Vec<Field>> = OnceLock::new();
     ALL.get_or_init(|| {
-        let taken: Vec<&str> = FIELDS.iter().map(|f| f.key).collect();
+        let taken: Vec<&str> = FIELDS
+            .iter()
+            .chain(VODKA_FIELDS)
+            .map(|f| f.key)
+            .collect();
         let mut all = FIELDS.to_vec();
+        all.extend_from_slice(VODKA_FIELDS);
         all.extend(crate::advanced::engine_fields(&taken));
         all
     })
@@ -410,6 +441,13 @@ fn valid_free_text(key: &str, value: &str) -> bool {
     }
     if v.chars().any(|c| c.is_control() || matches!(c, ';' | '#' | '"' | '<' | '>' | '|' | '*' | '?')) {
         return false;
+    }
+    if matches!(key, "mfg_dll" | "shader_replace_dir") {
+        // `default`, or a path (relative to the install or absolute) with no `..`.
+        return v == "default"
+            || !Path::new(v)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
     }
     if matches!(key, "data_dir" | "cache_dir") {
         return matches!(v, "default" | "portable" | "local") || Path::new(v).is_absolute();
@@ -829,6 +867,44 @@ mod tests {
                 f.key
             );
             assert_eq!(defaults[f.key], f.default, "{}", f.key);
+        }
+    }
+
+    #[test]
+    fn vodka_options_are_listed_once_and_only_take_safe_values() {
+        let mut keys: Vec<&str> = all_fields().iter().map(|f| f.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), all_fields().len(), "a key is listed twice");
+        for f in VODKA_FIELDS {
+            assert_eq!(f.file, FileKind::Options);
+            assert!(accepts(f, f.default), "{}", f.key);
+            assert!(field(f.key).is_some());
+        }
+        let dll = field("mfg_dll").unwrap();
+        assert!(accepts(dll, "default"));
+        assert!(accepts(dll, r"C:\mods\MFGUnlocker.dll"));
+        assert!(accepts(dll, "mfg/MFGUnlocker.dll"));
+        assert!(!accepts(dll, r"..\evil.dll"));
+        assert!(!accepts(dll, "a;b"));
+        assert!(!accepts(dll, ""));
+        assert!(!accepts(field("shader_replace_dir").unwrap(), "x\"y"));
+        assert!(accepts(field("dlss_sharpener").unwrap(), "rcas"));
+        assert!(!accepts(field("dlss_sharpener").unwrap(), "fxaa"));
+        assert!(!accepts(field("shader_prep").unwrap(), "slow"));
+    }
+
+    #[test]
+    fn the_repository_script_does_not_list_the_vodka_options_yet() {
+        // Until the script has them they stay off (`unsupported`) instead of
+        // being written into a file the script would refuse.
+        let defaults = script_defaults(include_str!("../../../scripts/launch-funk.ps1"));
+        for f in VODKA_FIELDS {
+            assert!(
+                !defaults.contains_key(f.key) || defaults[f.key] == f.default,
+                "{} default differs from the script's",
+                f.key
+            );
         }
     }
 }

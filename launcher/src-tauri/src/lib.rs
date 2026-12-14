@@ -7,7 +7,9 @@ mod controls;
 mod crash;
 mod diagnostics;
 mod launch;
+mod lens;
 mod mods;
+mod passport;
 mod paths;
 mod pcsetup;
 mod preflight;
@@ -376,6 +378,47 @@ fn reset_settings(app: State<'_, App>) -> Result<(), String> {
         .map(|f| (f.key.to_owned(), config::default_of(f, &defaults)))
         .collect();
     apply(&app, &changes, None)
+}
+
+/// Puts one settings tab back to its defaults. The save and cache folders stay
+/// (moving them would point the game away from its saves); the Advanced tab
+/// also covers the engine groups listed under it.
+#[tauri::command(async)]
+fn reset_tab(app: State<'_, App>, tab: u8) -> Result<(), String> {
+    let groups: &[u8] = match tab {
+        0..=3 => &[tab],
+        4 => &[4, advanced::GROUP_ENGINE, advanced::GROUP_UNTESTED],
+        _ => return Err("Unknown settings tab".into()),
+    };
+    let defaults = script_defaults(&app.install()?);
+    let changes: Vec<(String, String)> = config::all_fields()
+        .iter()
+        .filter(|f| groups.contains(&f.group) && !matches!(f.key, "data_dir" | "cache_dir"))
+        .filter(|f| {
+            f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key)
+        })
+        .map(|f| (f.key.to_owned(), config::default_of(f, &defaults)))
+        .collect();
+    apply(&app, &changes, None)
+}
+
+/// The two community links. The page names one; the address is fixed here.
+const LINKS: [(&str, &str); 2] = [
+    ("discord", "https://discord.gg/dvuUxj8F7"),
+    ("kofi", "https://ko-fi.com/funkyraptorz"),
+];
+
+#[tauri::command(async)]
+fn open_link(which: String) -> Result<(), String> {
+    let (_, url) = LINKS
+        .iter()
+        .find(|(name, _)| *name == which)
+        .ok_or("Unknown link")?;
+    std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -1161,6 +1204,221 @@ fn release_history(app: State<'_, App>) -> Result<release::History, String> {
     Ok(release::history(&app.install()?.root))
 }
 
+// ---------------------------------------------------------------------------
+// Funk Passport, Funk Lens, Prepare Shaders, file settings
+// ---------------------------------------------------------------------------
+
+fn hardware() -> passport::Hardware {
+    let gpu = preflight::gpu();
+    passport::Hardware {
+        vram_mb: gpu
+            .as_ref()
+            .map(|g| g.dedicated_vram_bytes >> 20)
+            .filter(|m| *m > 0),
+        driver: gpu.as_ref().map(|g| g.driver.clone()).unwrap_or_default(),
+        gpu: gpu.map(|g| g.name).unwrap_or_default(),
+        cpu: pcsetup::reg_value(
+            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "ProcessorNameString",
+        )
+        .unwrap_or_default(),
+        ram_gb: preflight::ram_bytes().map(|b| (b + (1 << 29)) >> 30),
+    }
+}
+
+#[derive(Serialize)]
+struct Exported {
+    json: PathBuf,
+    svg: PathBuf,
+    png: PathBuf,
+    svg_text: String,
+    card: passport::Passport,
+}
+
+/// Where the last exported card's files are, minus the extension, so the page
+/// can add its PNG next to them and nowhere else.
+static LAST_CARD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Builds this PC's card from the settings and the benchmark kit, asks where
+/// to keep it and writes `.funk-passport.json` and the SVG poster.
+#[tauri::command(async)]
+fn passport_export(handle: AppHandle, app: State<'_, App>) -> Result<Option<Exported>, String> {
+    let install = app.install()?;
+    let (settings, error) = settings_of(&app, Some(&install));
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let prefs = app.prefs();
+    let console = prefs.console();
+    let (perf, frames) = diagnostics::find_kit(prefs.bench_kit.as_deref(), &app.env)
+        .map(|kit| passport::perf_from_kit(&kit, console))
+        .unwrap_or_default();
+    let now = chrono::Local::now();
+    let card = passport::build(
+        &hardware(),
+        passport::Meta {
+            build: &install.root.file_name().unwrap_or_default().to_string_lossy(),
+            console,
+            preset: settings.preset,
+            created: now.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        },
+        &settings.values,
+        perf,
+        frames,
+    );
+    let Some(dest) = handle
+        .dialog()
+        .file()
+        .set_file_name(format!("funk-passport-{}.funk-passport.json", now.format("%Y%m%d")))
+        .add_filter("Funk Passport", &["json"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let dest = dest.into_path().map_err(|e| e.to_string())?;
+    let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = name
+        .strip_suffix(".json")
+        .unwrap_or(&name)
+        .trim_end_matches(".funk-passport");
+    let stem = if stem.is_empty() { "funk-passport" } else { stem };
+    let dir = dest.parent().ok_or("Choose a file in a folder")?;
+    let base = dir.join(stem);
+    let (json, svg, png) = (
+        dir.join(format!("{stem}.funk-passport.json")),
+        dir.join(format!("{stem}.svg")),
+        dir.join(format!("{stem}.png")),
+    );
+    let svg_text = passport::render_svg(&card);
+    config::write_atomic(
+        &json,
+        serde_json::to_string_pretty(&card)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    )?;
+    config::write_atomic(&svg, svg_text.as_bytes())?;
+    if let Ok(mut last) = LAST_CARD.lock() {
+        *last = Some(base);
+    }
+    Ok(Some(Exported { json, svg, png, svg_text, card }))
+}
+
+/// The PNG of the card just exported, rendered by the page from the SVG.
+#[tauri::command(async)]
+fn passport_save_png(bytes: Vec<u8>) -> Result<PathBuf, String> {
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G']) || bytes.len() > 32 << 20 {
+        return Err("That is not a PNG".into());
+    }
+    let base = LAST_CARD
+        .lock()
+        .ok()
+        .and_then(|l| l.clone())
+        .ok_or("Export the card first")?;
+    let mut name = base.file_name().unwrap_or_default().to_os_string();
+    name.push(".png");
+    let path = base.with_file_name(name);
+    config::write_atomic(&path, &bytes)?;
+    Ok(path)
+}
+
+/// Reads a card and shows how it differs from this install. Nothing is
+/// written until `passport_apply`.
+#[tauri::command(async)]
+fn passport_import(handle: AppHandle, app: State<'_, App>) -> Result<Option<passport::Diff>, String> {
+    let Some(file) = handle
+        .dialog()
+        .file()
+        .add_filter("Funk Passport", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    if fs::metadata(&path).map_or(true, |m| m.len() > passport::MAX_BYTES) {
+        return Err("Choose a Funk Passport file up to 1 MB".into());
+    }
+    let card = passport::parse(&fs::read_to_string(&path).map_err(|e| e.to_string())?)?;
+    let install = app.install()?;
+    let (settings, error) = settings_of(&app, Some(&install));
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let diff = passport::diff(&card, &settings.values, &hardware(), &script_defaults(&install));
+    passport::hold(card, diff.clone());
+    Ok(Some(diff))
+}
+
+/// Applies the card that was shown (both INI files are backed up first, and
+/// Undo restores them).
+#[tauri::command(async)]
+fn passport_apply(app: State<'_, App>, skip_risky: bool) -> Result<usize, String> {
+    let (card, diff) = passport::held().ok_or("Open a Funk Passport first")?;
+    let changes = passport::changes(&diff, skip_risky);
+    let console = matches!(card.console.as_str(), "series-s" | "series-x").then_some(card.console.as_str());
+    if changes.is_empty() && console.is_none_or(|c| c == app.prefs().console()) {
+        return Err("Nothing to change: this install already matches".into());
+    }
+    apply(&app, &changes, console)?;
+    passport::release();
+    Ok(changes.len())
+}
+
+#[tauri::command(async)]
+fn passport_cancel() {
+    passport::release();
+}
+
+/// A file setting's Browse picker (the MFG-Unlocker DLL).
+#[tauri::command(async)]
+fn choose_setting_file(handle: AppHandle, app: State<'_, App>, key: String) -> Result<bool, String> {
+    if key != "mfg_dll" {
+        return Err("That setting is not a file".into());
+    }
+    let Some(file) = handle
+        .dialog()
+        .file()
+        .add_filter("DLL", &["dll"])
+        .blocking_pick_file()
+    else {
+        return Ok(false);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    apply(&app, &[(key, path.to_string_lossy().into_owned())], None)?;
+    Ok(true)
+}
+
+/// Runs shader preparation over the game folder in its own console.
+#[tauri::command(async)]
+fn prepare_shaders(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
+    let _work = app.work();
+    if app.running() {
+        return Err("Close the game first".into());
+    }
+    let install = app.install()?;
+    let values = install.files().values(&script_defaults(&install))?;
+    let mode = values.get("shader_prep").map_or("full", String::as_str);
+    let mut child = launch::prepare_shaders(&install, mode)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = handle.emit("checks-changed", ());
+    });
+    Ok(())
+}
+
+/// A screenshot for the Lens view.
+#[tauri::command(async)]
+fn lens_pick(handle: AppHandle) -> Result<Option<lens::Shot>, String> {
+    let Some(file) = handle
+        .dialog()
+        .file()
+        .add_filter("Screenshot", &["png", "jpg", "jpeg"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    lens::load(&file.into_path().map_err(|e| e.to_string())?).map(Some)
+}
+
 #[tauri::command(async)]
 fn set_motion_paused(app: State<'_, App>, paused: bool) -> Result<(), String> {
     app.update_prefs(|p| p.motion_paused = paused)
@@ -1309,7 +1567,29 @@ pub fn run() {
             release_install,
             release_rollback,
             release_history,
+            reset_tab,
+            open_link,
+            passport_export,
+            passport_save_png,
+            passport_import,
+            passport_apply,
+            passport_cancel,
+            choose_setting_file,
+            prepare_shaders,
+            lens_pick,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Funk Launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_community_links_are_fixed_and_https() {
+        assert_eq!(LINKS[0], ("discord", "https://discord.gg/dvuUxj8F7"));
+        assert_eq!(LINKS[1], ("kofi", "https://ko-fi.com/funkyraptorz"));
+        assert!(open_link("https://evil.example".into()).is_err());
+    }
 }
