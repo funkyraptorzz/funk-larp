@@ -3589,6 +3589,11 @@ fn record_jobs(
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The bottom levels' table and offsets as last uploaded for this batch, with their card
+    // addresses (the `Live` held: its address stands for its contents), and whether the pass
+    // is bound.
+    let mut uploaded: Option<(Arc<Live>, u64, u64)> = None;
+    let mut bound = false;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3607,15 +3612,27 @@ fn record_jobs(
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        let (table_gpu, offsets_gpu) = match &uploaded {
+            Some((of, table_gpu, offsets_gpu)) if Arc::ptr_eq(of, &live) => (*table_gpu, *offsets_gpu),
+            _ => {
+                let bytes = (table.len() as u64 * 8).max(16);
+                let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the table fits.
+                unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+                let bytes = (offsets.len() as u64 * 4).max(16);
+                let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+                unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+                uploaded = Some((live.clone(), table_gpu, offsets_gpu));
+                (table_gpu, offsets_gpu)
+            }
+        };
+        // Nothing else is bound between the dispatches of this loop.
+        if !bound {
+            ready.copies.instances.bind(l);
+            l.keep(&ready.counts);
+            bound = true;
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -3639,7 +3656,6 @@ fn record_jobs(
             l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));

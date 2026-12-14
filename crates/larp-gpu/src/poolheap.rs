@@ -192,8 +192,6 @@ pub(crate) fn refused() {
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -204,6 +202,18 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// The private data a resource placed in the pool's heap holds the heap by ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether `resource` was placed in the pool's heap ([`hold`]): memory it may
+/// share with other members.
+pub(crate) fn in_heap(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query on a live object; no data is written.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size > 0
 }
 
 /// The description of a host buffer of `size` bytes, as

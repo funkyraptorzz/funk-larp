@@ -96,7 +96,15 @@
     // (s62) and each round of the decal loop (0x1c98) compares it with the count of lanes
     // still there (0x1ca8-0x1ccc) for the same two masks as the vectorized program. The
     // upper half-wave's first lane is lane 32, another pixel with other data.
-    (0xe4a9f58e3acfcf7b, Rule::ConsoleBranches),
+    // Lane pairs keep the whole 64-lane console wave in one host wave (two console lanes to a
+    // thread) with its own control flow; as two exchanging host waves the loops at 0x9e0 and
+    // 0x1598 ran to the iteration limit on 32-lane hosts (Mothercore a53273c).
+    (0xe4a9f58e3acfcf7b, Rule::LanePairs),
+    // CS_ProjDecalReduceClassification_Scalarized (64 x 1 x 1). Lane pairs, tried before the
+    // stripped form `STRIPPED_GONE` marks (kept for where lane pairs refuse it): without its
+    // skips the loop at 0x1198 ran to the iteration limit on the inactive lanes of a 32-lane
+    // host (Mothercore a53273c).
+    (0x1f1fbd86759b3da2, Rule::LanePairs),
     // CS_GatherDensityAreaForReadBack (4 x 4 x 4). Each step of the march (0x5e8-0x13e4, left
     // when no lane is still marching: SCC of `s_andn2_b64 s[78:79]`) ORs the two words of
     // light bits the lanes loaded for their own cells over the wave (0xe20, 0x10d4: DPP ORs,
@@ -132,7 +140,9 @@
     // in EXEC. The other first-lane reads are of values made of scalars (light records read
     // with `s_buffer_load`, squared, normalised and converted in VGPRs: 0x35b8, 0x3824-0x3854,
     // 0x38a0, 0x3960, 0x3980, 0x3ab0-0x3b00, 0x401c, 0x414c, 0x4168).
-    (0x2561_af95_77c4_7289, Rule::WaveWideMade),
+    // Lane pairs give all of these from one host wave; as two exchanging host waves the loop at
+    // 0x3978 ran to the iteration limit on 32-lane hosts (Mothercore a53273c).
+    (0x2561_af95_77c4_7289, Rule::LanePairs),
     // CS_DeferredFallbacksAlpha_SkyProbe (8 x 8 x 1). Wave-wide values: the OR over the wave of
     // the lanes' probe-mask words (0x1ff0 and 0x2d38: `WaveActiveBitOr` expanded, over the word
     // loop s59 = 0, 1), whose set bits the wave walks (0x2068-0x2324, 0x2db0-0x3054) with every

@@ -1420,6 +1420,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1437,8 +1438,15 @@ pub(crate) fn forget(resource: usize) {
         log_ended(&mut ended, (ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        if stage::forgot(i, generation) {
+            kept.push((i, generation));
+        }
     }
+    // Their kept views go now, with the locks let go (a making holds an
+    // entry's lock and then takes the views').
+    drop(ended);
+    drop(views);
+    stage::let_go_released(&kept);
 }
 
 /// The view record words `(i, generation)` at `handle`, if `handle` holds one.
