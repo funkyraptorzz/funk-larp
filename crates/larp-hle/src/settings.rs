@@ -38,6 +38,7 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, UPSCALE, from_pad,
     input_with_state, is_open,
 };
+pub(crate) use menu::{CLOSING_ESC, CLOSING_F10, closing_inputs, closing_pad_buttons};
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
 
@@ -387,6 +388,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
             }
         }
+        Target::NeuralRendering | Target::NeuralRenderingScale => None,
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -428,6 +430,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(f64::from(larp_gpu::dlss::DEFAULT_SCALE))),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::ColorPreset => larp_gpu::planes::ask_color_preset(value.unwrap_or(0.0) as u32),
         Target::ColorTemperature => larp_gpu::planes::ask_color_temperature(value.unwrap_or(0.0)),
@@ -500,6 +504,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::ColorPreset
         | Target::ColorTemperature
@@ -1091,6 +1096,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::NeuralRendering
+            | Target::NeuralRenderingScale
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1149,6 +1156,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::NeuralRendering
+            | Target::NeuralRenderingScale
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1866,5 +1875,35 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod nr_settings_tests {
+    use super::*;
+
+    #[test]
+    fn neural_rendering_is_off_by_default() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRendering).unwrap();
+        assert_eq!(def.key, "neural_rendering");
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(def.choices[0].text, "off");
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "off"), Some(Some(0)));
+        assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "unknown"), None);
+    }
+
+    #[test]
+    fn neural_rendering_resolution_defaults_to_full() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRenderingScale).unwrap();
+        assert_eq!(def.key, "neural_rendering_scale");
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.choices[0].text, "100%");
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5)] {
+            let pick = parse(def, text).unwrap().expect("one of the choices");
+            assert_eq!(def.choices[pick].value, scale);
+        }
+        assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
     }
 }

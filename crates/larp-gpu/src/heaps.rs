@@ -453,10 +453,33 @@ fn release(kind: Kind, released: Option<Heap>) {
 /// How long a card heap stands wholly free before [`trim_idle_card_spare`]
 /// may release it.
 const SPARE_IDLE_MS: u64 = 5_000;
+/// VGLALALA's vodka-rdna 9cd83d07 (VODKA v0.7.2): one sweep interval past
+/// the budget.
+const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 
 /// Whether a heap wholly free since `empty_since` is idle at `now`.
+#[cfg(test)]
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// How long a card spare must stand empty before it goes, or None while the
+/// card has room: [`OVER_BUDGET_IDLE_MS`] past the budget, [`SPARE_IDLE_MS`]
+/// at or past the target.
+fn card_spare_idle_ms(f: crate::cardmem::Figures) -> Option<u64> {
+    if f.over_budget() {
+        Some(OVER_BUDGET_IDLE_MS)
+    } else if card_over_target(f.used, f.target()) {
+        Some(SPARE_IDLE_MS)
+    } else {
+        None
+    }
+}
+
+/// Adapted from hodenbaer's VODKA #1541. A pool that cannot grow may still
+/// be able to serve the next allocation from its spare: keep it then.
+fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
 /// Whether the card's use asks for idle spares to go: at or past the
@@ -475,22 +498,54 @@ fn card_over_target(used: u64, target: u64) -> bool {
 /// covers the age check and the removal, so a take racing it either cut
 /// from the heap first (and cleared its age) or finds another.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::figures().is_some_and(|f| card_over_target(f.used, f.target())) {
-        return;
-    }
+    let Some(idle_ms) = crate::cardmem::figures().and_then(card_spare_idle_ms) else { return };
     let now = crate::host::now_ms();
     // The tiles' heaps' spare too (Clancy `SPARE_TRIM`): on a small card a
     // 4 MiB heap held empty is memory the textures want as well.
-    for kind in [Kind::Card, Kind::CardTilesFixed] {
+    for kind in CARD_KINDS {
         let released = {
             let mut pools = pools();
-            pools[kind as usize]
-                .heaps
+            let pool = &mut pools[kind as usize];
+            let growth = pool.growth;
+            pool.heaps
                 .iter_mut()
-                .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
+                .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
                 .and_then(Option::take)
         };
         release(kind, released);
+    }
+}
+
+/// The heap kinds on the card.
+const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
+
+/// Whether the PC is short of RAM: commit or physical headroom under 2 GiB,
+/// until both are back over 3 GiB (JamesCicada's #1675, VODKA v0.7.2). Read
+/// by the adaptive mip limits (`crate::frame::mip_limits`).
+static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn low_ram() -> bool {
+    LOW_RAM.load(Ordering::Relaxed)
+}
+
+fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
+    let Some((commit, physical)) = headroom else { return previous };
+    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+}
+
+/// Commit headroom (`ullAvailPageFile`) and free physical RAM.
+fn ram_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the length describes the writable structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// Once a second (the host's frame line): samples the PC's RAM headroom.
+pub(crate) fn second() {
+    let low = ram_pressure(low_ram(), ram_headroom());
+    if LOW_RAM.swap(low, Ordering::Relaxed) != low {
+        tracing::info!(low, "host memory: RAM headroom {}", if low { "low" } else { "recovered" });
     }
 }
 

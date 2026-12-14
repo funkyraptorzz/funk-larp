@@ -37,13 +37,87 @@
 //! times; each look one `VirtualQuery` walk of the address space and one
 //! `QueryWorkingSetEx` per 64 MiB of the views (printed in ms).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// Looks for views, then the thread ends.
+/// Scheduled looks, independent of uncached pipeline notifications.
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
+
+// A warm startup can leave DXCache unmapped until the first in-world
+// compilation. The persistent worker is published only when trimming is on.
+static WORKER: OnceLock<std::thread::Thread> = OnceLock::new();
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+fn request_check(pending: &AtomicBool) -> bool {
+    !pending.swap(true, Relaxed)
+}
+
+/// Proactive trim after an in-world PSO burst (VODKA v0.7.2): the worker
+/// coalesces completions and takes only newly mapped views out. Off when
+/// `LARP_DRIVER_CACHE_TRIM` is unset or in report mode.
+pub(crate) fn uncached_pipeline_created() {
+    if let Some(worker) = WORKER.get()
+        && request_check(&PENDING)
+    {
+        worker.unpark();
+    }
+}
+
+// Coalesce a burst from its first completion, without letting continuous
+// compilation push the deadline back. A completion during a scan requests
+// one more pass after the cooldown. Only the idle worker owns this timer.
+#[derive(Default)]
+struct BurstTimer {
+    due: Option<Instant>,
+    allowed: Option<Instant>,
+}
+
+impl BurstTimer {
+    const DEBOUNCE: Duration = Duration::from_millis(150);
+    const COOLDOWN: Duration = Duration::from_secs(5);
+
+    fn delay(&mut self, now: Instant, pending: bool) -> Option<Duration> {
+        if !pending {
+            return None;
+        }
+        let due = *self.due.get_or_insert_with(|| {
+            let first = now + Self::DEBOUNCE;
+            self.allowed.map_or(first, |allowed| allowed.max(first))
+        });
+        Some(due.saturating_duration_since(now))
+    }
+
+    fn completed(&mut self, now: Instant) {
+        self.due = None;
+        self.allowed = Some(now + Self::COOLDOWN);
+    }
+
+    // A proactive pass neither consumes a scheduled look nor restarts the
+    // pressure sample interval. After the last look, park until notified.
+    fn wait(&mut self, until: Option<Instant>, mut inspect: impl FnMut()) {
+        loop {
+            let now = Instant::now();
+            if until.is_some_and(|end| now >= end) {
+                return;
+            }
+            let delay = self.delay(now, PENDING.load(Relaxed));
+            if delay == Some(Duration::ZERO) {
+                PENDING.store(false, Relaxed);
+                inspect();
+                self.completed(Instant::now());
+                continue;
+            }
+            match (delay, until.map(|end| end - now)) {
+                (Some(a), Some(b)) => std::thread::park_timeout(a.min(b)),
+                (Some(dt), None) | (None, Some(dt)) => std::thread::park_timeout(dt),
+                (None, None) => std::thread::park(),
+            }
+        }
+    }
+}
 
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
@@ -87,19 +161,27 @@ pub(crate) fn start() {
         if trim { "taken out of the working set once each" } else { "measured, not taken out (report)" }
     );
     crate::stall::on_exit(at_exit);
-    let _ = std::thread::Builder::new().name("larp driver cache".into()).spawn(move || run(every, trim));
+    let handle = std::thread::Builder::new().name("larp driver cache".into()).spawn(move || run(every, trim));
+    match handle {
+        Ok(handle) if trim => {
+            let _ = WORKER.set(handle.thread().clone());
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not start the driver cache trimmer"),
+    }
 }
 
 fn run(every: u64, trim: bool) {
     let mut done: Vec<(usize, usize)> = Vec::new();
-    for look in 1..=LOOKS {
-        std::thread::sleep(Duration::from_secs(every));
+    let mut inspect = |look: Option<u32>| {
         let t0 = Instant::now();
         let views = find();
         let mapped: u64 = views.iter().map(|v| v.1 as u64).sum();
         // What came back in views taken out at earlier looks (still mapped).
         let back: u64 = done.iter().filter(|d| views.contains(d)).map(|&(b, l)| resident(b, l)).sum();
-        FIG[4].fetch_add(back, Relaxed);
+        if look.is_some() {
+            FIG[4].fetch_add(back, Relaxed);
+        }
         let fresh: Vec<(usize, usize)> = views.iter().filter(|v| !done.iter().any(|d| d.0 == v.0)).copied().collect();
         let before: u64 = fresh.iter().map(|&(b, l)| resident(b, l)).sum();
         let ws_before = working_set();
@@ -115,13 +197,25 @@ fn run(every: u64, trim: bool) {
             FIG[5].fetch_add(skipped, Relaxed);
         }
         let ws_after = working_set();
+        let mb = |b: u64| b >> 20;
+        let Some(look) = look else {
+            if !fresh.is_empty() {
+                tracing::info!(
+                    mapped_mb = mb(mapped),
+                    new_views = fresh.len(),
+                    skipped,
+                    elapsed_ms = t0.elapsed().as_millis(),
+                    "driver shader cache: checked new views after uncached pipeline creation"
+                );
+            }
+            return;
+        };
         // Every view is either new at this look or taken out earlier.
         let all_resident = back + after;
         FIG[0].store(views.len() as u64, Relaxed);
         FIG[1].store(mapped, Relaxed);
         FIG[2].store(all_resident, Relaxed);
         LOOKED.store(u64::from(look), Relaxed);
-        let mb = |b: u64| b >> 20;
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
              with {} MB in the working set{}; views taken out earlier back in the working set {} MB; working set {} -> \
@@ -143,6 +237,20 @@ fn run(every: u64, trim: bool) {
             skipped,
             t0.elapsed().as_millis(),
         );
+    };
+    let proactive = trim;
+    let mut bursts = BurstTimer::default();
+    for look in 1..=LOOKS {
+        let delay = Duration::from_secs(every);
+        if proactive {
+            bursts.wait(Some(Instant::now() + delay), || inspect(None));
+        } else {
+            std::thread::sleep(delay);
+        }
+        inspect(Some(look));
+    }
+    if proactive {
+        bursts.wait(None, || inspect(None));
     }
 }
 
@@ -277,6 +385,40 @@ pub(crate) fn take_out(base: usize, len: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncached_completions_wake_once_per_gameplay_burst() {
+        let pending = AtomicBool::new(false);
+        assert!(request_check(&pending));
+        for _ in 0..100 {
+            assert!(!request_check(&pending));
+        }
+        // The worker clears the request before it scans, so a completion
+        // during a slow scan can still request another pass.
+        pending.store(false, Relaxed);
+        assert!(request_check(&pending));
+    }
+
+    #[test]
+    fn uncached_bursts_have_a_fixed_deadline_and_a_trailing_check() {
+        let mut timer = BurstTimer::default();
+        let start = Instant::now();
+        let first = start + BurstTimer::DEBOUNCE;
+        assert_eq!(timer.delay(start, false), None);
+        assert_eq!(timer.delay(start, true), Some(BurstTimer::DEBOUNCE));
+        // A pressure sample or scheduled look may interrupt the debounce.
+        let midway = start + BurstTimer::DEBOUNCE / 2;
+        assert_eq!(timer.delay(midway, true), Some(first - midway));
+        assert_eq!(timer.delay(first, true), Some(Duration::ZERO));
+        let finish = first + Duration::from_secs(1);
+        timer.completed(finish);
+        assert_eq!(timer.delay(finish, true), Some(BurstTimer::COOLDOWN));
+        let next = finish + BurstTimer::COOLDOWN;
+        assert_eq!(timer.delay(next, true), Some(Duration::ZERO));
+        timer.completed(next);
+        assert_eq!(timer.delay(next, false), None);
+        assert_eq!(timer.delay(next + Duration::from_secs(600), true), Some(BurstTimer::DEBOUNCE));
+    }
 
     #[test]
     fn names_the_driver_cache() {

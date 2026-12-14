@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+pub mod mip_limits;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -33,6 +35,8 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// Adaptive mip-limit pacing sample (`frame::mip_limits`).
+    mip_sample: Option<mip_limits::Sample>,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -83,12 +87,9 @@ pub fn set_rate_floor(fps: u32) {
                 .map(|t| t.load(Ordering::Relaxed))
                 .max()
                 .unwrap_or(0);
-            *c = Clock {
-                start: Instant::now(),
-                asked_interval: c.asked_interval,
-                interval,
-                first,
-            };
+            c.start = Instant::now();
+            c.interval = interval;
+            c.first = first;
             tracing::info!(
                 fps,
                 asked = ?c.asked_interval,
@@ -145,6 +146,7 @@ pub(crate) extern "system" fn set_interval(
         asked_interval,
         interval,
         first,
+        mip_sample: None,
     });
     S_OK
 }
@@ -185,6 +187,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
             asked_interval: SIXTIETH,
             interval: effective_interval(SIXTIETH, floor_us),
             first: 0,
+            mip_sample: None,
         }
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -273,6 +276,7 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        mip_limits::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

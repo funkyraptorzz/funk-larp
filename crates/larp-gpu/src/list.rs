@@ -1189,6 +1189,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// Configured Windows priority of the list translators (local fallback: above normal),
+/// used by `LARP_DSTORAGE_PRIORITY=match`.
+pub fn translator_priority() -> i32 {
+    1
+}
+
 /// A command of the title's about to be recorded into the list uses
 /// title texture `resource` in a way that needs legacy state `state`
 /// (`crate::host::HostList::uses`): nothing for a resource with no host

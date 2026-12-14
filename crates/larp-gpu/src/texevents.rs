@@ -662,6 +662,18 @@ impl Hosted {
         }
     }
 
+    /// For the compaction refusal tests (`crate::mips`): a described-but-unmade
+    /// hosted texture whose heap identity is `heap`.
+    #[cfg(test)]
+    pub(crate) fn for_compaction_test(heap: u64) -> Arc<Hosted> {
+        // SAFETY: a zeroed D3D12_RESOURCE_DESC is plain old data; the tests
+        // never open this texture on a device.
+        let desc: D3D12_RESOURCE_DESC = unsafe { std::mem::zeroed() };
+        let hosted = Self::described(desc, [0; 14], 0);
+        hosted.heap.store(heap, Relaxed);
+        Arc::new(hosted)
+    }
+
     /// A copy of this one in `texture` (`bytes` on the card, placed in a
     /// fuller heap by `crate::texheap::relocate`, in the copy-destination
     /// state): the same description and resting state, made already, never

@@ -550,14 +550,58 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+fn menu_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
     use crate::settings as menu;
     let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    menu::input_with_state(held, pad_buttons, &raw_vks)
+    let blocked = menu::input_with_state(held, pad_buttons, &raw_vks);
+    if !blocked {
+        filter_closing_inputs(pads, keys, menu::closing_inputs(), menu::closing_pad_buttons());
+    }
+    blocked
+}
+
+/// After the bounded post-close grace, keep only the closing F10/Esc/B
+/// inputs themselves from reaching the title until they are released.
+fn filter_closing_inputs(
+    pads: &mut [Option<PadState>; PADS],
+    keys: &mut Vec<KeyState>,
+    closing: u32,
+    pad_closing: u32,
+) {
+    use crate::settings as menu;
+    if closing != 0 {
+        keys.retain(|key| {
+            !(key.virtual_key == 0x79 && closing & menu::CLOSING_F10 != 0)
+                && !(key.virtual_key == 0x1b && closing & menu::CLOSING_ESC != 0)
+        });
+    }
+    if pad_closing != 0 {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !pad_closing;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_menu_filters_only_continuous_closing_inputs() {
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let mut pads = [Some(PadState { buttons: A | B, ..Default::default() }), None, None, None];
+    let mut keys = vec![key(0x79), key(0x1b), key(b'W'), key(0x76)];
+    filter_closing_inputs(&mut pads, &mut keys, crate::settings::CLOSING_F10, 0);
+    assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![0x1b, b'W', 0x76]);
+    assert_eq!(pads[0].unwrap().buttons, A | B);
+    let mut keys = vec![key(0x79), key(0x1b), key(b'W')];
+    filter_closing_inputs(&mut pads, &mut keys, crate::settings::CLOSING_ESC, B);
+    assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![0x79, b'W']);
+    assert_eq!(pads[0].unwrap().buttons, A);
+    let mut keys = vec![key(0x79), key(0x1b), key(b'W')];
+    filter_closing_inputs(&mut pads, &mut keys, 0, 0);
+    assert_eq!(keys.len(), 3);
 }
 
 #[cfg(test)]
@@ -1056,7 +1100,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, kinds, keys) = {
+        let (mut pads, kinds, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1077,7 +1121,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let keys = perf_key(keys);
+        let mut keys = perf_key(keys);
         if let Some(style) = lock(&self.prompts).observe(
             Instant::now(),
             mouse::controls_mode(),
@@ -1093,7 +1137,7 @@ impl Hub {
         }
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let blocked = menu_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
         larp_gpu::framewarp::set_menu_locked(blocked);
         if !blocked {
             if larp_gpu::framewarp::active() {
@@ -1104,6 +1148,7 @@ impl Hub {
             }
         }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
+        // (pads and keys already filtered of closing keys after the grace)
         stats::polled();
         self.deliver(events);
     }

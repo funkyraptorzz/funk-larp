@@ -455,6 +455,15 @@ impl Locked {
         // SAFETY: as above.
         unsafe { (self.0.used as *mut u64).write_volatile(v) }
     }
+    // Adapted from borxR's #1689 (VODKA v0.7.2). A bad counter must never
+    // turn a release into a near-u64::MAX charge.
+    fn release_used(&self, bytes: u64) {
+        let used = self.used();
+        if bytes > used {
+            breach(format_args!("release of {bytes} bytes exceeds the {used} bytes charged"));
+        }
+        self.set_used(used.saturating_sub(bytes));
+    }
     fn budget(&self) -> u64 {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
@@ -676,8 +685,10 @@ fn order_for(bytes: u64) -> usize {
     pages.next_power_of_two().trailing_zeros() as usize
 }
 
-fn round64k(bytes: u64) -> u64 {
-    bytes.wrapping_add(0xFFFF) & !0xFFFF
+/// `bytes` rounded up to whole 64 KiB pages; None where that overflows
+/// (a malformed chunk size must not wrap to a small charge, #1689).
+fn round64k(bytes: u64) -> Option<u64> {
+    bytes.checked_add(0xFFFF).map(|n| n & !0xFFFF)
 }
 
 struct State {
@@ -846,23 +857,27 @@ impl State {
         COMMITTED.fetch_sub(len as u64, Relaxed);
     }
 
-    /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
-    /// (a multiple of 64 KiB).
+    /// A block that holds `bytes`, handed out as `kind`. The buddy reserves
+    /// a power of two, but only whole pages covering the chunk are committed
+    /// and counted (#1689).
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
+        let pages = bytes.div_ceil(PAGE as u64);
+        let charged = pages.saturating_mul(PAGE as u64);
         let order = order_for(bytes);
         self.settle();
         let Some(page) = self.buddy.take(order) else {
-            refuse(REFUSED_ROOM, round64k(bytes));
+            refuse(REFUSED_ROOM, charged);
             return None;
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
+        // A successful buddy take bounds this by 2^MAX_ORDER.
+        let committed = pages as u32;
         if !self.commit(page, committed) {
             self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
+            refuse(REFUSED_ROOM, charged);
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
-        self.counted += round64k(bytes);
+        self.counted += u64::from(committed) * PAGE as u64;
         Some(self.address(page))
     }
 
@@ -874,18 +889,21 @@ impl State {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
             return None;
         };
-        if b.kind != kind || (PAGE << b.order) < round64k(bytes) as usize {
+        // Compare page counts before removal (#1689). Rounding a malformed
+        // byte count up to a byte boundary could wrap.
+        let charged = u64::from(b.committed) * PAGE as u64;
+        if b.kind != kind || bytes.div_ceil(PAGE as u64) != u64::from(b.committed) {
             breach(format_args!(
                 "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
                  nothing is given back",
                 b.kind,
-                PAGE << b.order
+                charged
             ));
             return None;
         }
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -1007,7 +1025,7 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        t.release_used(PAGE as u64);
         self.counted = self.counted.saturating_sub(PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
@@ -1297,15 +1315,22 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let (mut slots, mut blocks) = (0u32, 0u64);
     for i in 0..count {
         let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
+        if s.checked_add(4095).is_some_and(|n| n < 0x10000) {
             slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        } else if let Some(total) = round64k(s).and_then(|r| blocks.checked_add(r)) {
+            blocks = total;
         } else {
-            blocks = blocks.wrapping_add(round64k(s));
+            // A size that wraps the title's estimate (#1689): refused.
+            t.starve();
+            refuse(REFUSED_BUDGET, u64::MAX);
+            drop(t);
+            backoff_refusal(RefusalKind::Budget);
+            return false;
         }
     }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let total = blocks.saturating_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     t.repay();
-    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
+    if t.used().saturating_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         drop(t);
@@ -1324,7 +1349,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let at = if s < BIG {
             st.slots(&t, slots_for(s), gpu)
         } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            st.block(s, if gpu { Kind::Gpu } else { Kind::Cpu })
         };
         let Some(at) = at else { break };
         // SAFETY: as above.
@@ -1343,7 +1368,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
             }
         }
         add(REFUSED_MAPS, 1);
@@ -1356,7 +1381,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
+            // Bounded by the estimate checked above.
+            t.set_used(t.used() + s.div_ceil(PAGE as u64) * PAGE as u64);
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1375,7 +1401,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
 /// one, so that its address is its own.
 fn slots_for(size: u64) -> u32 {
-    (size.wrapping_add(4095) >> 12).clamp(1, 16) as u32
+    size.div_ceil(SLOT as u64).clamp(1, 16) as u32
 }
 
 /// In place of `xmem_pager_free_resource_map(cmds, map)`: the map's chunks
@@ -1423,11 +1449,13 @@ pub unsafe fn free_map(map: *mut u8) {
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
-        let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        let kind = if gpu { Kind::Gpu } else { Kind::Cpu };
+        let Some(block) = st.unblock(at, size, kind, "a map's chunk") else {
             continue;
-        }
-        t.set_used(t.used().wrapping_sub(bytes));
+        };
+        // What the block was charged, never a rounding of the title's size.
+        let bytes = u64::from(block.committed) * PAGE as u64;
+        t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
@@ -1447,8 +1475,6 @@ pub unsafe fn free_map(map: *mut u8) {
 /// Returns any resulting free slot run on the touched small-page class.
 fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
     add(TRIMS, 1);
-    let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
-    let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
@@ -1458,7 +1484,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
             return FreedSlots::default();
         };
-        if b.order != 0 || gone != 0 {
+        if b.kind != Kind::Cpu || b.order != 0 || size > PAGE as u64 || kept > 16 {
             // The title's trim writer trims chunks of at most 64 KiB, which
             // are one page.
             breach(format_args!(
@@ -1477,7 +1503,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
     // bytes the title's own arithmetic would also give back a range of
     // pages that is not there (its 64 KiB rounding of the size is 0 and of
     // the kept slots is not).
-    if gone != 0 {
+    if size <= 15 * SLOT as u64 || kept > 16 {
         breach(format_args!(
             "a trim of the small chunk {at:#x}+{size:#x} to {kept} slots, which the title's release would mishandle; \
              its slots past those go back"
