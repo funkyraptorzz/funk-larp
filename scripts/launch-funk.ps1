@@ -174,7 +174,8 @@ if ($opt['upscaler_mode'] -and $opt['upscaler_mode'] -ne 'default') {
     if ($allowed -notcontains $opt['upscaler_mode']) { throw "${ini}: upscaler_mode must be default or one of: $($allowed -join ', ')" }
     $env:LARP_UPSCALER_SCALE = $opt['upscaler_mode']
 }
-if ($opt['hdr'] -eq 'on') { $env:LARP_HDR = '1' }
+if ($opt['hdr'] -eq 'on' -or $opt['hdr'] -eq 'auto') { $env:LARP_HDR = '1' }
+elseif ($opt['hdr'] -ne 'off') { throw "${ini}: hdr must be auto, on or off" }
 if ($opt['hdr_paper_white'] -and $opt['hdr_paper_white'] -ne 'default') { $env:LARP_HDR_PAPER_WHITE = $opt['hdr_paper_white'] }
 if ($opt['alias_share'] -eq 'off') { $env:LARP_ALIAS_SHARE = '0' } elseif ($opt['alias_share'] -eq 'on') { $env:LARP_ALIAS_SHARE = '1' } elseif ($opt['alias_share'] -ne 'default') { throw "${ini}: alias_share must be default, on or off" }
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
@@ -218,6 +219,41 @@ $logs = Join-Path $funkRoot 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play-funk.log'
 
+# --- Safe, non-destructive save detection & one-step import -----------------
+# FUNK reads the same 7952987A save folder as upstream larp and other LARP
+# forks, so switching forks never costs your saves. If FUNK has no saves yet,
+# look for a sibling fork's saves and offer to COPY them in. The source folder
+# is never modified or removed.
+$funkSaveDir = Join-Path $env:LARP_DATA_DIR '7952987A'
+$funkHasSaves = (Test-Path -LiteralPath $funkSaveDir) -and
+    (Get-ChildItem -LiteralPath $funkSaveDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+$siblingSaves = @(@(
+    (Join-Path $env:APPDATA 'larp\data\7952987A'),
+    (Join-Path $env:APPDATA 'vodka\data\7952987A')
+) | Where-Object {
+    (Test-Path -LiteralPath $_ -PathType Container) -and
+    (Get-ChildItem -LiteralPath $_ -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+})
+if (-not $funkHasSaves -and $siblingSaves.Count -gt 0) {
+    Write-Host ''
+    Write-Host '  Saves found from another launcher/fork (FUNK reads the same 7952987A save folder):' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $siblingSaves.Count; $i++) {
+        Write-Host "    [$($i + 1)] $($siblingSaves[$i])" -ForegroundColor Cyan
+    }
+    Write-Host "  FUNK has no saves yet at: $funkSaveDir" -ForegroundColor Cyan
+    Write-Host '  Importing COPIES them there and never touches the original folder.' -ForegroundColor Yellow
+    $answer = ''
+    try { $answer = (Read-Host '  Import detected saves now? [y/N]').Trim() } catch { }
+    if ($answer -match '^(y|yes)$') {
+        foreach ($src in $siblingSaves) {
+            Copy-Item -LiteralPath $src -Destination $env:LARP_DATA_DIR -Recurse -Force
+        }
+        Write-Host "  Saves imported into $funkSaveDir" -ForegroundColor Green
+    } else {
+        Write-Host '  Skipped (nothing copied). See README > Quick Start to import manually.' -ForegroundColor Yellow
+    }
+}
+
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }
@@ -241,7 +277,9 @@ try {
 } catch {}
 
 # HDR and V-Sync come from options.ini only; settings.ini (F10) has no hdr or vsync key.
-$hdrNote = if ($opt['hdr'] -eq 'on') { 'on (needs Windows HDR turned on for this display)' } else { 'off (SDR)' }
+$hdrNote = if ($opt['hdr'] -eq 'auto') { 'auto (HDR10 when the Windows display is in HDR mode, otherwise SDR)' }
+    elseif ($opt['hdr'] -eq 'on') { 'on (same as auto; falls back to SDR if the display is not in HDR mode)' }
+    else { 'off (SDR)' }
 # Streamline's proxies present at sync interval 0, so V-Sync cannot apply while they are loaded.
 $vsyncIgnored = ($opt['vsync'] -eq 'on') -and ($env:LARP_FG_BACKEND -eq 'streamline')
 $vsyncNote = if ($vsyncIgnored) { 'on requested but IGNORED by Streamline (tearing possible)' }
@@ -273,7 +311,7 @@ if ($vsyncIgnored) {
 }
 if ($misplaced.Count -gt 0) {
     Write-Host "  NOTE: $settingsIni sets $($misplaced -join ', '), which it does not read." -ForegroundColor Yellow
-    Write-Host "        Set it in $ini instead (e.g. hdr = on / vsync = on)." -ForegroundColor Yellow
+    Write-Host "        Set it in $ini instead (e.g. hdr = auto / vsync = on)." -ForegroundColor Yellow
 }
 if ($nvHeapDefault) {
     Write-Host ''
