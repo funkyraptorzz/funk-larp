@@ -217,8 +217,9 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
+    /// wave and gives the wave-wide values itself. A group of one wave can keep its own
+    /// group memory and barriers. Larger groups use only the dword and initial barrier
+    /// the host waves count themselves with. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
@@ -404,9 +405,25 @@ fn lowering_of(h: u64) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
+        // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
+        // while AMD builds need it on to render shaded areas and tiles cleanly
+        // (larpcity/larp AMD build, iceboerg00/larp-amd 526e909, MiniXS).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT
+/// (`LARP_CLASSIFIER_UINT`, `1` on, `0` off): unset, on for an AMD host (read at each
+/// call, after the host device says its vendor), see [`lowering_of`].
+fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_CLASSIFIER_UINT").ok().map(|v| !matches!(v.trim(), "0" | "off"))
+    });
+    asked.unwrap_or_else(super::lower::host_is_amd)
 }
 
 thread_local! {

@@ -19124,6 +19124,14 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// The host adapter's PCI device id, or 0 where it cannot be asked.
+    pub(crate) fn device_id(&self) -> u32 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.DeviceId)
+    }
+
     /// Whether the host GPU adapter is an AMD RDNA 4 GPU (`0x1002:0x75xx`,
     /// RX 9000 / Radeon AI PRO R9000 series).
     pub(crate) fn is_amd_rdna4(&self) -> bool {
