@@ -101,9 +101,8 @@ function saves(){
  return `<section class="page"><div class="spread"><h1>Saves</h1><div class="tools">${btn('open:saves','Open save folder','folder','',false,'',!d.funk.summary)}${btn('backup','Back up Funk','saves','primary',false,'',busy||!d.funk.summary)}</div></div>
  ${S.snap.running?'<div class="notice">Close the game to back up, import or restore.</div>':''}
  <div class="panel"><div class="group"><h2>Funk <small> · ${info(d.funk.summary)}</small></h2><code class="muted">${esc(d.funk.path)}</code></div>
- ${d.entries.map(e=>row(esc(e.name),info(e),'','saves',`<time>${date(e.modified)}</time>`)).join('')||'<div class="entry muted">No save slots yet. They appear after the game saves.</div>'}
- <p class="sub">Choose the save slot in game.</p></div>
- <div class="panel"><div class="group"><h2>Other forks</h2><span class="sub">Copies the full save set. The source is never changed.</span></div>
+ ${d.entries.map(e=>row(esc(e.name),info(e),'','saves',`<time>${date(e.modified)}</time>`)).join('')||'<div class="entry muted">No save slots yet. They appear after the game saves.</div>'}</div>
+ <div class="panel"><div class="group"><h2>Other forks</h2></div>
  ${d.sources.map(s=>row(s.id,`<code>${esc(s.path)}</code>`,btn('askimport:'+s.id,'Copy into Funk','copy','',false,'',busy),'folder',`<time>${date(s.summary.modified)}</time>`)).join('')||'<div class="entry muted">No larp or vodka saves found in %APPDATA%.</div>'}</div>
  <div class="panel"><div class="group"><h2>Backups</h2>${btn('open:backups','Open folder','folder','link',false,'',!d.backups.length)}</div>
  ${d.backups.map(b=>row(esc(b.id),`${info(b.summary)} · <time>${date(b.summary.modified)}</time>`,btn('askrestore:'+b.id,'Restore','','',false,'',busy),'clock')).join('')||'<div class="entry muted">No backups yet.</div>'}</div></section>`
@@ -147,7 +146,7 @@ function benchmarks(){
 function updates(){
  const d=S.diag?.cache,builds=S.builds,rel=S.releases,busy=S.snap.running;
  return `<section class="page"><div class="spread"><h1>Updates & Cache</h1><div class="tools">${btn('open:root','Open folder','folder','',false,'',!S.snap.root)}${btn('classic','Classic .cmd mode','cmd','',false,'',!S.snap.root)}</div></div>
- <div class="split"><div><section class="panel" style="margin-top:0"><div class="group"><h2>Installed builds</h2>${btn('root','Choose folder','folder','link',false,'',busy)}</div>
+ <div class="cols"><div><section class="panel" style="margin-top:0"><div class="group"><h2>Installed builds</h2>${btn('root','Choose folder','folder','link',false,'',busy)}</div>
  ${(builds||[]).map(b=>row(esc(b.name),`<code>${esc(b.path)}</code>${b.portable_saves?' · <span class="warn">has its own saves in data\\</span>':''}`,b.current?'<span class="row ok">'+icon('ok')+'Current</span>':btn('use:'+builds.indexOf(b),'Use this build','','',false,'',busy),'box',`<time>${date(b.modified)}</time>`)).join('')||'<div class="entry muted">No install folder chosen.</div>'}
  <p class="sub">Switching only changes which folder the launcher starts. A different build can recompile shaders.</p></section>
  ${releasesPanel()}

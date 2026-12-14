@@ -79,7 +79,7 @@ function modsView(){
 const statusIcon={ok:'ok',warn:'warn',bad:'bad',info:'info'};
 function pcSetup(){
  const p=S.pc;
- return `<div class="panel"><div class="group"><div><h2>PC Setup</h2><p class="sub">Checks the settings that most often cause hangs and stutter, and fixes them with one click.</p></div>${btn('pcrefresh','Check again','updates','link',false,'',S.busy)}</div>
+ return `<div class="panel"><div class="group"><h2>PC Setup</h2>${btn('pcrefresh','Check again','updates','link',false,'',S.busy)}</div>
  ${!p?'<div class="entry muted">Checking…</div>':p.map(c=>row(esc(c.title),esc(c.detail),c.fix?btn('pcask:'+c.id,c.fix,'','',false,'',S.snap.running||S.busy):'',statusIcon[c.status]||'info')).join('')}</div>`
 }
 function askFix(id){
@@ -108,7 +108,7 @@ function releasesPanel(){
  ${p?`<div class="entry"><div class="grow"><b>${esc(p.message)}</b>${bar(p.bytes,p.total,p.message)}</div><span class="sub">${p.total?mb(p.bytes)+' / '+mb(p.total):mb(p.bytes)}</span></div>`:''}
  ${R.list.slice(0,8).map((r,i)=>{
   const same=norm(r.tag)===cur,newer=R.update===r.tag;
-  return row(esc(r.name||r.tag)+(same?' <span class="ok">· installed</span>':''),`<code>${esc(r.tag)}</code>${r.prerelease?' · pre-release':''} · ${size(r.asset_size)}`,btn('relnotes:'+i,'Notes','arrow','link')+btn('relask:'+i+':'+(same?'repair':newer?'update':'install'),same?'Repair':newer?'Update':'Install','',newer?'primary':'',false,'',busy),'box',`<time>${r.published_at?date(Date.parse(r.published_at)):''}</time>`)
+  return row(esc(r.name||r.tag),`<code>${esc(r.tag)}</code>${r.prerelease?' · pre-release':''} · ${size(r.asset_size)}`,btn('relnotes:'+i,'Notes','arrow','link')+btn('relask:'+i+':'+(same?'repair':newer?'update':'install'),same?'Repair':newer?'Update':'Install','',newer?'primary':'',false,'',busy),'box',`<time>${r.published_at?date(Date.parse(r.published_at)):''}</time>`)
  }).join('')||(R.error?'':'<div class="entry muted">No releases published.</div>')}
  <div class="group"><h2>History</h2>${R.rollback?btn('rollask','Roll back the last change','clock','',false,'',busy):''}</div>
  ${R.history.entries.slice().reverse().slice(0,8).map(h=>row(esc(h.action+(h.rolled_back?' (rolled back)':'')),`${esc(h.from||'—')} → ${esc(h.to||'—')} · ${h.files} files`,'','clock',`<time>${esc(h.at)}</time>`)).join('')||'<div class="entry muted">No changes made by the launcher yet.</div>'}</section>`

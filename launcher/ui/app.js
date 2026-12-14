@@ -3,7 +3,7 @@
 const $=s=>document.querySelector(s),view=$('#view'),dlg=$('dialog');
 const invoke=(cmd,args)=>window.__TAURI__.core.invoke(cmd,args);
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-let paused=false,noticeTimer;
+let paused=false,noticeTimer,seen={page:null,tab:null};
 
 function toast(text){clearTimeout(noticeTimer);$('#toast').textContent=text;$('#toast').hidden=false;noticeTimer=setTimeout(()=>$('#toast').hidden=true,4200)}
 // Runs a command and shows its error; `ok` tells a success from a failure.
@@ -32,10 +32,15 @@ function render(){
  $('#build').innerHTML=`<button class="link mono" data-do="copybuild" title="Copy build folder name"><span class="buildname">${esc(S.snap.build)}</span>${icon('copy')}</button>`;
  $('#launchinfo').innerHTML=launchInfo()+(S.snap.running?progressBar():'');
  view.innerHTML=({home,settings,controls,mods:modsView,saves,benchmarks,updates})[S.page]();
+ // Indicators draw in only when the page or tab actually changed, not on every re-render.
+ const moved=seen.page!==S.page;
+ if(moved)$('nav [aria-current]')?.setAttribute('data-new','');
  if(S.page==='settings'){
   const tabs=view.querySelector('.tabs'),active=tabs.querySelector('.active');
-  tabs.scrollLeft=active.offsetLeft-tabs.offsetLeft-(tabs.clientWidth-active.offsetWidth)/2
+  tabs.scrollLeft=active.offsetLeft-tabs.offsetLeft-(tabs.clientWidth-active.offsetWidth)/2;
+  if(moved||seen.tab!==S.tab)active.setAttribute('data-new','')
  }
+ seen={page:S.page,tab:S.tab};
  if(was&&!hero.hidden)resize();
  if(focused)document.querySelector(`[data-key="${focused}"]`)?.focus({preventScroll:true});
  else if(focusAct&&!dlg.open)document.querySelector(`[data-do="${focusAct}"]`)?.focus({preventScroll:true});
