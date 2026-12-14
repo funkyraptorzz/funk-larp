@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 44] = [
+const RUNTIME_ONLY: [&str; 45] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -74,6 +74,10 @@ const RUNTIME_ONLY: [&str; 44] = [
     // how many threads record, never a pipeline's description (a compute
     // pipeline runs on direct and compute lists alike).
     "LARP_ASYNC_COMPUTE",
+    // The layer's own dedicated acceleration-structure-build queue: it
+    // changes which queue the layer's AS builds run on, never a pipeline's
+    // description.
+    "LARP_ASYNC_AS",
     "LARP_SUBRENDER_WORKERS",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
@@ -756,6 +760,10 @@ mod tests {
             ("LARP_RR_PREWARM_SR", "0"),
             ("LARP_DLSS_KEEP_SR", "0"),
             ("LARP_TITLE_DENOISERS", "0"),
+            // The layer's dedicated async AS-build queue: a runtime knob
+            // whichever way it is set, so neither value changes the identity.
+            ("LARP_ASYNC_AS", "1"),
+            ("LARP_ASYNC_AS", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
