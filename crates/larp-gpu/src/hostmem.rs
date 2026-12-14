@@ -346,6 +346,46 @@ pub(crate) fn now() -> Account {
     Account { pools, free, streamed_free }
 }
 
+/// What the layer holds that it could give up or has spare on the card, in
+/// bytes (`crate::cardmem::lifeboat`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Disposable {
+    /// Kept mip textures (`crate::mips`), and their number: a cache, read
+    /// again from the title's memory when next asked for.
+    pub(crate) kept: u64,
+    pub(crate) kept_textures: usize,
+    /// Free space of the streamed textures' heaps and of the layer's other
+    /// heaps. A heap goes back to the system only when empty, so this is no
+    /// memory that can be given up as it stands.
+    pub(crate) streamed_free: u64,
+    pub(crate) other_free: u64,
+}
+
+impl Disposable {
+    /// What dropping caches would take out of use: the kept textures. Their
+    /// room is the next textures' at once; the system's count of the use
+    /// falls only as heaps empty.
+    pub(crate) fn reclaimable(&self) -> u64 {
+        self.kept
+    }
+
+    fn of(a: &Account, kept: Option<(u64, usize)>, last: Disposable) -> Disposable {
+        let (kept, kept_textures) = kept.unwrap_or((last.kept, last.kept_textures));
+        Disposable {
+            kept,
+            kept_textures,
+            streamed_free: a.streamed_free,
+            other_free: a.free[Place::Card as usize].saturating_sub(a.streamed_free),
+        }
+    }
+}
+
+/// [`Disposable`] now; the kept textures' figures are `last`'s where the mip
+/// handles are locked (it does not wait).
+pub(crate) fn disposable(last: Disposable) -> Disposable {
+    Disposable::of(&now(), crate::mips::try_kept(), last)
+}
+
 /// The title's write-combined heap's allocator object, 0 until named
 /// ([`title_wc_heap`]).
 static TITLE_WC_HEAP: AtomicU64 = AtomicU64::new(0);
@@ -471,4 +511,23 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_kept_textures_count_as_reclaimable() {
+        let mut free = [0; 2];
+        free[Place::Card as usize] = 700;
+        free[Place::Pc as usize] = 9_000;
+        let a = Account { pools: [[0; 2]; N], free, streamed_free: 500 };
+        let d = Disposable::of(&a, Some((300, 3)), Disposable::default());
+        assert_eq!(d, Disposable { kept: 300, kept_textures: 3, streamed_free: 500, other_free: 200 });
+        assert_eq!(d.reclaimable(), 300);
+        // Handles locked: the kept figures stand, the free space is fresh.
+        let held = Disposable::of(&a, None, Disposable { kept: 40, kept_textures: 1, ..Disposable::default() });
+        assert_eq!(held, Disposable { kept: 40, kept_textures: 1, streamed_free: 500, other_free: 200 });
+    }
 }

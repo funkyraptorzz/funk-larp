@@ -41,6 +41,9 @@
 //!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
+//!
+//! **Lifeboat** ([`lifeboat`], `LARP_LIFEBOAT`) watches how near the use is
+//! to the budget and how fast it closes, and says what it would give up.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -48,6 +51,7 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod lifeboat;
 pub(crate) mod placeline;
 pub(crate) mod reserve;
 
@@ -108,10 +112,21 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// The budget the layer goes by, of the system's: the lowest of it, the
+/// launch's where one is named, and the simulation's (`LARP_LIFEBOAT=8gb-sim`).
+fn budget_of(system: u64) -> u64 {
+    budget_under(system, ASKED.load(Relaxed), lifeboat::mode())
+}
+
+fn budget_under(system: u64, asked: u64, mode: lifeboat::Mode) -> u64 {
+    mode.budget(if asked == 0 { system } else { system.min(asked) })
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the system's, or the launch's or the simulation's where
+    /// that is lower ([`budget_of`]).
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
@@ -227,13 +242,9 @@ fn refresh_look(l: &mut Look) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
-    let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    });
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures { budget: budget_of(system), system, used });
     if let Some(f) = l.figures {
+        lifeboat::observe(f.budget, f.used);
         // The reservation with the system (LARP_CARD_RESERVE, LarpCity Neo).
         reserve::looked(host, f.system, f.target());
     }
@@ -250,12 +261,7 @@ fn refresh_look(l: &mut Look) {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let host = crate::host::host_if_initialized()?;
-    let asked = ASKED.load(Relaxed);
-    host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    })
+    host.video_memory().map(|[system, used, ..]| Figures { budget: budget_of(system), system, used })
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -481,6 +487,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     // its target (`crate::heaps`; VODKA v0.6.1), whatever the card's size.
     crate::heaps::trim_idle_card_spare();
     repromote_after_spill();
+    // Before the pager's sample: there is none until the title's pool is known.
+    lifeboat::tick();
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
@@ -765,7 +773,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        match (f.budget < f.system, lifeboat::mode()) {
+            (false, _) => "",
+            (true, lifeboat::Mode::Sim8Gb) => " (capped: LARP_LIFEBOAT=8gb-sim or --card-budget)",
+            (true, _) => " (--card-budget)",
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -835,6 +847,18 @@ mod tests {
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn the_budget_is_the_lowest_of_the_systems_the_launchs_and_the_simulations() {
+        use lifeboat::Mode;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(budget_under(15 * GIB, 0, Mode::Observe), 15 * GIB);
+        assert_eq!(budget_under(15 * GIB, 0, Mode::Off), 15 * GIB);
+        assert_eq!(budget_under(15 * GIB, 0, Mode::Sim8Gb), 8 * GIB);
+        assert_eq!(budget_under(15 * GIB, 7 * GIB, Mode::Sim8Gb), 7 * GIB);
+        assert_eq!(budget_under(15 * GIB, 10 * GIB, Mode::Sim8Gb), 8 * GIB);
+        assert_eq!(budget_under(6 * GIB, 7 * GIB, Mode::Observe), 6 * GIB);
     }
 
     #[test]
