@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Native experimental Frame Warp (`larp_gpu::framewarp`): 0 off
+    /// (default), 1 on (NVIDIA Reflex 2, `nvngx_latewarp.dll`).
+    FrameWarp,
     /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
@@ -112,6 +115,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::FrameWarp => Some("off"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -133,6 +137,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FrameWarp
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -744,6 +749,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "frame_warp",
+        page: Page::Picture,
+        label: "Reflex 2 Frame Warp (Experimental)",
+        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        target: Target::FrameWarp,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "antilag2",

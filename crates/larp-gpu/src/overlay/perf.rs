@@ -590,6 +590,28 @@ mod sampler {
         }
     }
 
+    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
+        let mut out = Vec::with_capacity(2);
+        if fw.missing_dll {
+            out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
+            return out;
+        }
+        if !fw.trusted {
+            out.push(("frame warp", "calibrating".into(), Tone::Dim));
+            return out;
+        }
+        if fw.backend == 0 && fw.warped_frames == 0 {
+            out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
+            return out;
+        }
+        out.push(("frame warp", "Reflex 2".into(), Tone::Rgb(GENERATED)));
+        out.push(("input age", format!("{:.1} ms", fw.age_ms), Tone::Value));
+        let gpu_ms = fw.gpu_us as f64 / 1000.0;
+        out.push(("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value));
+        out
+    }
+
     #[derive(Debug, Clone, Copy, Default)]
     struct BottleneckInput {
         vram_used: u64,
@@ -777,6 +799,12 @@ mod sampler {
             append_stream_row(&mut rows, None, pressure);
             #[cfg(windows)]
             append_antilag_row(&mut rows, crate::antilag::status());
+            // Reflex 2 Frame Warp metrics (only shown in the expanded panel when enabled).
+            if let Some(fw) = crate::framewarp::overlay_stats() {
+                for (label, value, tone) in framewarp_rows(fw) {
+                    rows.push(line(label, value, tone));
+                }
+            }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).

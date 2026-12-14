@@ -156,6 +156,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 pub fn clear_motion() {
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    larp_gpu::framewarp::discard_mouse();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -229,6 +230,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+            larp_gpu::framewarp::mark_input_consumed([
+                sens * sx,
+                if invert_y { sens * sy } else { -sens * sy },
+            ]);
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;

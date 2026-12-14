@@ -3278,6 +3278,7 @@ pub fn handle_window_message(
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
                 add_raw_motion(dx, dy);
+                larp_gpu::framewarp::record_mouse_counts(dx, dy);
                 if dx != 0 || dy != 0 {
                     note_mouse_delta(dx, dy);
                     crate::vehicle::note_mouse_motion();
@@ -3833,6 +3834,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
+    larp_gpu::framewarp::mark_input_consumed([
+        sens,
+        if invert_y { sens } else { -sens },
+    ]);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
