@@ -4,6 +4,9 @@ param(
     [switch]$Intro,
     [switch]$SeriesS,
     [switch]$Profile,
+    # Prepare Shaders: a LARP_PRELOAD=1 session with the same profile, catalog,
+    # cache and adapter as Play; compiles every catalog pipeline to its blob, then exits.
+    [switch]$Preload,
     [string]$Resolution,
     [string]$FrameRate,
     [string]$Cores,
@@ -123,6 +126,12 @@ if ($Cores) { $opt['cores'] = $Cores }
 if ($RecordingThreads) { $opt['recording_threads'] = $RecordingThreads }
 if ($Profile -and -not $FrameRate) { $opt['frame_rate'] = '60' }
 
+# A Prepare Shaders run may come as -Preload or as an inherited LARP_PRELOAD=1
+# (e.g. `set LARP_PRELOAD=1 && play-funk.cmd`): read it before the clean-up below.
+$inheritedPreload = $env:LARP_PRELOAD
+$inheritedFlushS = $env:LARP_PRELOAD_FLUSH_S
+$preloadRun = $Preload.IsPresent -or ($inheritedPreload -and ($inheritedPreload.Trim().ToLowerInvariant() -in @('1', 'on', 'true', 'yes')))
+
 # Start with a clean LARP_* environment.
 Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
 
@@ -173,6 +182,13 @@ if ($opt['dlss_int8'] -eq 'on') { $env:LARP_DLSS_INT8 = '1' }
 if ($opt['dlss_sharpener'] -and $opt['dlss_sharpener'] -ne 'default') { $env:LARP_DLSS_SHARPENER = $opt['dlss_sharpener'] }
 if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off' }
 if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
+# Set after the clean-up and after lazy_pipelines, so Prepare Shaders really runs a
+# LARP_PRELOAD=1 session. LARP_PRELOAD and LARP_PRELOAD_FLUSH_S are runtime-only for
+# the warm manifest, so the blobs it writes are the ones Play reads.
+if ($preloadRun) {
+    $env:LARP_PRELOAD = '1'
+    if ($inheritedFlushS) { $env:LARP_PRELOAD_FLUSH_S = $inheritedFlushS.Trim() }
+}
 
 if ($opt['dlss_preset'] -and $opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'].ToUpperInvariant() }
 if ($opt['ray_reconstruction'] -eq 'on') { $env:LARP_RR = '1' } elseif ($opt['ray_reconstruction'] -eq 'off') { $env:LARP_RR = '0' } elseif ($opt['ray_reconstruction'] -ne 'default') { throw "${ini}: ray_reconstruction must be default, on or off" }
@@ -234,7 +250,7 @@ $env:LARP_STALL_S = '5'
 
 $logs = Join-Path $funkRoot 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
-$log = Join-Path $logs 'play-funk.log'
+$log = Join-Path $logs $(if ($preloadRun) { 'preload-funk.log' } else { 'play-funk.log' })
 
 # --- Safe, non-destructive save detection & one-step import -----------------
 # FUNK reads the same 7952987A save folder as upstream larp and other LARP
@@ -320,6 +336,9 @@ Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
 Write-Host "  saves/data: $($env:LARP_DATA_DIR)"
 Write-Host "  log:        $log"
+if ($preloadRun) {
+    Write-Host '  mode:       Prepare Shaders (LARP_PRELOAD=1): compiles every catalog pipeline, then exits' -ForegroundColor Cyan
+}
 Write-Host "  hdr:        $hdrNote"
 Write-Host "  vsync:      $vsyncNote"
 if ($vsyncIgnored) {
@@ -350,6 +369,14 @@ if (Test-Path -LiteralPath "$log.err") {
     Remove-Item -LiteralPath "$log.err" -Force
 }
 Write-Host "exit $($p.ExitCode)"
+if ($preloadRun) {
+    switch ($p.ExitCode) {
+        0 { Write-Host 'Prepare Shaders: done, every pipeline blob is on disk.' -ForegroundColor Green }
+        2 { Write-Host "Prepare Shaders: FAILED, some blobs or the catalog could not be written (disk space / permissions of $($env:LARP_CACHE_DIR)). See $log" -ForegroundColor Red }
+        3 { Write-Host "Prepare Shaders: incomplete, the blob writer did not finish in time (raise LARP_PRELOAD_FLUSH_S). See $log" -ForegroundColor Yellow }
+        default { Write-Host "Prepare Shaders: did not finish (exit $($p.ExitCode)). See $log" -ForegroundColor Yellow }
+    }
+}
 if ($p.ExitCode -eq -2005270523 -or $p.ExitCode -eq -2005270522) {
     Write-Host ''
     Write-Host '====================================================================' -ForegroundColor Red

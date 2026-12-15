@@ -1908,23 +1908,77 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`), or a startup admission filter
-/// defers an unseen ordinary graphics or mesh pipeline to its first draw.
-fn queue(p: &Arc<Pending>) {
-    // One made and released already has its blob: its first draw makes it,
-    // unless the title created it during its world's load: a blob on disk
-    // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
-        return;
+/// shaders is skipped (`LARP_SKIP_PIPELINES`), or startup admission
+/// ([`startup_admits`]) defers it to its first draw. Says which, so the
+/// catalog's line counts what was queued apart from what was deferred.
+fn queue(p: &Arc<Pending>) -> Admission {
+    let warmed = p.warmed.load(Ordering::Relaxed);
+    let world = p.world.load(Ordering::Relaxed);
+    let makeable = super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty();
+    // Admission is only asked of one that would be queued otherwise.
+    let admitted = || startup_admits(p);
+    let admission = admission_of(warmed, world, makeable, admitted);
+    match admission {
+        Admission::Queued => start(p, QUEUED),
+        // Deferred pipelines stay `NOT_QUEUED` and are not marked `warmed`:
+        // their first draw queues them (`ready` -> `start(p, REQUESTED)`),
+        // and catalog recording and `SHARED` registration are untouched.
+        Admission::Deferred => {
+            DEFERRED.fetch_add(1, Ordering::Relaxed);
+        }
+        Admission::NotQueued => {}
     }
-    // Deferred pipelines stay `NOT_QUEUED` and are not marked `warmed`: their
-    // first draw queues them (`ready` -> `start(p, REQUESTED)`), and catalog
-    // recording and `SHARED` registration are untouched.
-    if !startup_admits(p) {
-        return;
+    admission
+}
+
+/// What [`queue`] did with a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    /// Handed to the workers (or already queued, made or being made).
+    Queued,
+    /// Left to its first draw by startup admission (`LARP_WARM=selective`).
+    Deferred,
+    /// Not queued: warmed from its blob and released (its first draw makes
+    /// it from that blob), or not makeable (no shader, or one skipped).
+    NotQueued,
+}
+
+/// [`queue`]'s decision: one warmed from its blob and released stays to its
+/// first draw unless kept for the world's load ([`queue_skips_warmed`]);
+/// one without makeable shaders is never queued; otherwise startup
+/// admission (`admitted`, only asked then) queues or defers it.
+fn admission_of(warmed: bool, world: bool, makeable: bool, admitted: impl FnOnce() -> bool) -> Admission {
+    if queue_skips_warmed(warmed, world) || !makeable {
+        Admission::NotQueued
+    } else if admitted() {
+        Admission::Queued
+    } else {
+        Admission::Deferred
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+}
+
+/// Pipelines startup admission left to their first draw ([`Admission::Deferred`]).
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// How [`listed`] admitted the catalog's entries ([`Admission`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    queued: u64,
+    deferred: u64,
+    not_queued: u64,
+}
+
+impl Tally {
+    fn add(&mut self, admission: Admission) {
+        match admission {
+            Admission::Queued => self.queued += 1,
+            Admission::Deferred => self.deferred += 1,
+            Admission::NotQueued => self.not_queued += 1,
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.queued + self.deferred + self.not_queued
     }
 }
 
@@ -1934,24 +1988,33 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
-/// `LARP_WARM`: whether startup compiles the whole catalog (`all`) or only
-/// the pipelines a draw is known to need (`used`, the default).
+/// `LARP_WARM`: whether startup queues the whole catalog (`all`, the
+/// default) or only the pipelines a draw is known to need (`selective`).
+///
+/// `all` is v1.4's behaviour: every listed pipeline is queued at startup. A
+/// cold or incomplete catalog compiles each one without a blob to its blob
+/// while the title is held, instead of at its first draw in play (1.3 s
+/// freezes driving through the city when ~83,000 of ~88,500 were deferred).
+/// A warm start loses nothing by it: the warm manifest passes over each one
+/// whose validated blob is on disk without describing it ([`Pending::make`],
+/// `super::manifest::warm_decision`), and the drawn, hot, world-load and
+/// quad sets are made and kept under the same memory guards as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WarmMode {
-    Used,
+    Selective,
     All,
 }
 
 fn parse_warm_mode(value: Option<&str>) -> WarmMode {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("all" | "everything" | "full") => WarmMode::All,
-        Some("used" | "drawn" | "") | None => WarmMode::Used,
+        Some("all" | "everything" | "full" | "") | None => WarmMode::All,
+        Some("selective" | "used" | "drawn") => WarmMode::Selective,
         Some(other) => {
             tracing::warn!(
                 value = other,
-                "LARP_WARM: unrecognized value (expected used or all); using used"
+                "LARP_WARM: unrecognized value (expected all or selective); using all"
             );
-            WarmMode::Used
+            WarmMode::All
         }
     }
 }
@@ -1973,16 +2036,25 @@ fn preload_run() -> bool {
 }
 
 /// Whether startup (the loading period, before the render phases are built)
-/// should compile `p` now, rather than leave it to its first draw. Compute,
-/// culling-critical, lasting bake, previously drawn, hot, and known quad
-/// mask pipelines are always admitted; an unseen ordinary graphics or mesh
-/// pipeline is deferred. Once the world is in play every creation is queued
-/// as before, so its draw finds a worker already making it.
+/// should compile `p` now, rather than leave it to its first draw.
 fn startup_admits(p: &Pending) -> bool {
-    if PHASES_DONE.load(Ordering::Relaxed) || p.computes() || keep_graphics_pipelines() || preload_run() {
-        return true;
-    }
-    if warm_mode() == WarmMode::All {
+    startup_admits_in(
+        warm_mode(),
+        PHASES_DONE.load(Ordering::Relaxed),
+        keep_graphics_pipelines(),
+        preload_run(),
+        p,
+    )
+}
+
+/// [`startup_admits`] for a warm mode and run. `LARP_WARM=all` (the
+/// default), a preload run, resident mode, and every creation once the
+/// world is in play admit all. `selective` admits compute,
+/// culling-critical, lasting bake, revived, world-load, previously drawn,
+/// hot and known quad mask pipelines, and defers an unseen ordinary
+/// graphics or mesh pipeline.
+fn startup_admits_in(mode: WarmMode, phases_done: bool, keep_all: bool, preload: bool, p: &Pending) -> bool {
+    if mode == WarmMode::All || phases_done || preload || keep_all || p.computes() {
         return true;
     }
     if p.revived.load(Ordering::Relaxed) || p.world.load(Ordering::Relaxed) {
@@ -2223,7 +2295,11 @@ fn listed() {
         let mut bg_quads = Vec::new();
         let mut bg_mesh = Vec::new();
         let mut bg_graphics = Vec::new();
-        let [mut queued, mut variants, mut drawn_marked] = [0u64; 3];
+        let mut drawn_marked = 0u64;
+        // How the catalog was admitted ([`Admission`]): queued for the
+        // workers, deferred to a first draw, or not queued at all; the
+        // quad mask variants apart.
+        let (mut catalog, mut variants) = (Tally::default(), Tally::default());
         // Hot-set pipelines are queued after the read, most expensive
         // creation first, so the costliest gameplay creates are made before
         // the cheaper ones while the menu holds.
@@ -2241,10 +2317,10 @@ fn listed() {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
+            // A hot one is queued (and counted) after the read.
             if !hot {
-                queue(&p);
+                catalog.add(queue(&p));
             }
-            queued += 1;
             if bg_mode != BgPrewarmMode::Off && !p.computes() && !is_hot(p.key()) {
                 if p.has_mesh() {
                     bg_mesh.push(p.clone());
@@ -2260,8 +2336,7 @@ fn listed() {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                queue(&q);
-                variants += 1;
+                variants.add(queue(&q));
                 if bg_mode != BgPrewarmMode::Off && !is_hot(q.key()) {
                     bg_quads.push(q);
                 }
@@ -2296,21 +2371,27 @@ fn listed() {
             cb.cmp(&ca).then_with(|| a.key().cmp(b.key()))
         });
         for p in hot_pending {
-            queue(&p);
+            catalog.add(queue(&p));
         }
         let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
             catalog_bytes,
             catalog_mmap = catalog_mapped,
-            listed = queued + without_shader,
-            queued,
-            quad_mask_variants = variants,
+            listed = catalog.total() + without_shader,
+            queued = catalog.queued,
+            deferred = catalog.deferred,
+            not_queued = catalog.not_queued,
+            quad_mask_variants = variants.total(),
+            quad_mask_variants_queued = variants.queued,
+            quad_mask_variants_deferred = variants.deferred,
+            warm_mode = ?warm_mode(),
             drawn_preloads = drawn_marked,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             peak_private_mib = peak_private >> 20,
             peak_working_mib = peak_working >> 20,
-            "pipelines: those of the title's creations in earlier runs are queued"
+            "pipelines: the title's creations in earlier runs are admitted: queued for the workers, deferred to their \
+             first draw (LARP_WARM=selective), or not queued (warmed from their blob, or without a makeable shader)"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
@@ -2537,6 +2618,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         hot_prewarmed = KEPT_HOT.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        catalog_deferred = DEFERRED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
@@ -4121,22 +4203,81 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
-/// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
-/// list of earlier runs names, then leaves before any input, once the
-/// list and the blobs are on disk; the next start finds them all and its
-/// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120): how long
-/// it waits at most for the blob writer before leaving.
+/// `LARP_PRELOAD=1` (off unless set): the run makes every pipeline the
+/// list of earlier runs names (startup admission defers none of them,
+/// [`startup_admits`]), then leaves before any input once the list, the
+/// warm manifest and the blobs are on disk; the next start finds them all
+/// and its hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120):
+/// how long it waits at most for the blob writer to acknowledge a
+/// checkpoint behind every blob it was handed. It leaves with 0 only when
+/// it was acknowledged with nothing left, nothing failed and nothing
+/// deferred; otherwise it says what is missing and leaves with
+/// [`PRELOAD_PARTIAL`] or [`PRELOAD_FAILED`], so a launcher's
+/// "Prepare Shaders" does not report a cache it did not finish.
 fn preload_done(made: u64) {
-    super::blobs::save_created();
-    // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
-    while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
-        std::thread::sleep(Duration::from_millis(100));
+    let checkpoint = super::blobs::checkpoint_acknowledged(limit);
+    let deferred = DEFERRED.load(Ordering::Relaxed);
+    let outcome = preload_outcome(&checkpoint, deferred);
+    let waited_ms = began.elapsed().as_millis() as u64;
+    match outcome {
+        PreloadOutcome::Complete => tracing::info!(
+            made,
+            blobs_written = checkpoint.written,
+            waited_ms,
+            "pipelines: preload done, every blob acknowledged on disk, leaving"
+        ),
+        PreloadOutcome::Partial | PreloadOutcome::Failed => tracing::error!(
+            ?outcome,
+            made,
+            acknowledged = checkpoint.acknowledged,
+            list_and_manifest_saved = checkpoint.saved,
+            blobs_written = checkpoint.written,
+            blobs_not_written = checkpoint.queued,
+            blob_writes_failed = checkpoint.write_failed,
+            deferred,
+            waited_ms,
+            limit_s = limit.as_secs(),
+            "pipelines: preload NOT complete, the next start compiles what is missing (raise LARP_PRELOAD_FLUSH_S \
+             for a slow disk, or check free space and the cache folder's permissions)"
+        ),
     }
-    let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
-    std::process::exit(0);
+    std::process::exit(preload_exit_code(outcome));
+}
+
+/// How a preload run ended ([`preload_outcome`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreloadOutcome {
+    /// Every blob and the list are on disk.
+    Complete,
+    /// Nothing failed, but the writer did not answer in time, blobs are
+    /// still with it, or pipelines were deferred rather than made.
+    Partial,
+    /// A blob, the list or the warm manifest could not be written.
+    Failed,
+}
+
+/// A preload run's exit code when it is not complete.
+const PRELOAD_PARTIAL: i32 = 3;
+const PRELOAD_FAILED: i32 = 2;
+
+fn preload_outcome(checkpoint: &super::blobs::Checkpointed, deferred: u64) -> PreloadOutcome {
+    if checkpoint.write_failed > 0 || (checkpoint.acknowledged && !checkpoint.saved) {
+        PreloadOutcome::Failed
+    } else if !checkpoint.acknowledged || checkpoint.queued > 0 || deferred > 0 {
+        PreloadOutcome::Partial
+    } else {
+        PreloadOutcome::Complete
+    }
+}
+
+fn preload_exit_code(outcome: PreloadOutcome) -> i32 {
+    match outcome {
+        PreloadOutcome::Complete => 0,
+        PreloadOutcome::Partial => PRELOAD_PARTIAL,
+        PreloadOutcome::Failed => PRELOAD_FAILED,
+    }
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
@@ -4153,13 +4294,6 @@ fn preload_asked(value: Option<&str>) -> bool {
 /// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
 fn flush_limit_s(value: Option<&str>) -> u64 {
     value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
-}
-
-/// Whether a preload run leaves: the blob writer has none queued (and had
-/// a moment to be handed the last), or `limit` has passed. With a fixed
-/// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
-fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
-    waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
 }
 
 #[cfg(test)]
@@ -4217,33 +4351,105 @@ mod tests {
     }
 
     #[test]
-    fn startup_admission_defers_only_unseen_ordinary_graphics() {
-        assert_eq!(parse_warm_mode(None), WarmMode::Used);
-        assert_eq!(parse_warm_mode(Some("")), WarmMode::Used);
-        assert_eq!(parse_warm_mode(Some(" used ")), WarmMode::Used);
-        assert_eq!(parse_warm_mode(Some("drawn")), WarmMode::Used);
+    fn startup_admission_queues_the_whole_catalog_unless_selective() {
+        // `all` is the default; `selective` (and the older `used`) opts back
+        // into deferring unseen ordinary graphics.
+        assert_eq!(parse_warm_mode(None), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some("")), WarmMode::All);
         assert_eq!(parse_warm_mode(Some("all")), WarmMode::All);
         assert_eq!(parse_warm_mode(Some(" full ")), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some("bogus")), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some(" Selective ")), WarmMode::Selective);
+        assert_eq!(parse_warm_mode(Some(" used ")), WarmMode::Selective);
+        assert_eq!(parse_warm_mode(Some("drawn")), WarmMode::Selective);
 
-        // Compute is always admitted at startup.
-        assert!(startup_admits(&pending("compute", "c0")));
-
-        // A lasting bake pixel shader is admitted.
-        let bake = shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0]);
-        assert!(startup_admits(&Arc::new(Pending::new(vec![bake], None))));
-
-        // An unseen ordinary graphics or mesh pipeline is deferred to its
-        // first draw.
-        assert!(!startup_admits(&pending("vertex", "v0")));
-        assert!(!startup_admits(&pending("pixel", "p0")));
-        assert!(!startup_admits(&pending("mesh", "m0")));
-        assert!(!startup_admits(&pending("amplification", "a0")));
-
-        // A quad mask variant no draw asked for is deferred too (the quads
-        // list is empty with no blobs directory in tests).
+        use WarmMode::{All, Selective};
+        let unseen = [pending("vertex", "v0"), pending("pixel", "p0"), pending("mesh", "m0"), pending("amplification", "a0")];
         let base = pending("vertex", "v1");
         let quad = Arc::new(Pending::quad_of(&base));
-        assert!(!startup_admits(&quad));
+
+        // Broad cold catalog admission: with `all`, every unseen ordinary
+        // graphics, mesh and quad pipeline is queued at startup, not deferred.
+        for p in unseen.iter().chain([&quad]) {
+            assert!(startup_admits_in(All, false, false, false, p), "{}", p.key());
+        }
+        // A preload run and resident mode admit all whatever the mode.
+        for p in unseen.iter().chain([&quad]) {
+            assert!(startup_admits_in(Selective, false, false, true, p));
+            assert!(startup_admits_in(Selective, false, true, false, p));
+            // In play every creation is queued.
+            assert!(startup_admits_in(Selective, true, false, false, p));
+        }
+
+        // `selective`: compute and a lasting bake pixel shader are admitted.
+        assert!(startup_admits_in(Selective, false, false, false, &pending("compute", "c0")));
+        let bake = shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0]);
+        assert!(startup_admits_in(Selective, false, false, false, &Pending::new(vec![bake], None)));
+        // An unseen ordinary graphics or mesh pipeline is deferred, and so
+        // is a quad mask variant no draw asked for (the quads list is empty
+        // with no blobs directory in tests).
+        for p in unseen.iter().chain([&quad]) {
+            assert!(!startup_admits_in(Selective, false, false, false, p), "{}", p.key());
+        }
+    }
+
+    #[test]
+    fn unseen_catalog_entries_are_queued_and_counted_apart_from_deferred() {
+        // Queued only when admitted, makeable and not warmed-and-released.
+        assert_eq!(admission_of(false, false, true, || true), Admission::Queued);
+        assert_eq!(admission_of(false, false, true, || false), Admission::Deferred);
+        // Warmed from its blob: its first draw makes it; admission is not asked.
+        assert_eq!(admission_of(true, false, true, || panic!("not asked")), Admission::NotQueued);
+        // Unless kept for the world's load.
+        assert_eq!(admission_of(true, true, true, || true), Admission::Queued);
+        // No makeable shader: never queued, admission not asked.
+        assert_eq!(admission_of(false, false, false, || panic!("not asked")), Admission::NotQueued);
+
+        // A catalog of 88,555 with 5,531 known (drawn/hot/compute) entries:
+        // `selective` queues only the known ones and says the rest are
+        // deferred (v1.6 logged `queued=88555`); `all` queues every one.
+        let tally = |mode: WarmMode| {
+            let mut t = Tally::default();
+            for i in 0..88_555u64 {
+                let known = i < 5_531;
+                t.add(admission_of(false, false, true, || mode == WarmMode::All || known));
+            }
+            t
+        };
+        let selective = tally(WarmMode::Selective);
+        assert_eq!(selective, Tally { queued: 5_531, deferred: 83_024, not_queued: 0 });
+        assert_eq!(selective.total(), 88_555);
+        assert_eq!(tally(WarmMode::All), Tally { queued: 88_555, deferred: 0, not_queued: 0 });
+        let mut mixed = Tally::default();
+        for a in [Admission::Queued, Admission::Deferred, Admission::NotQueued, Admission::Queued] {
+            mixed.add(a);
+        }
+        assert_eq!(mixed, Tally { queued: 2, deferred: 1, not_queued: 1 });
+        assert_eq!(mixed.total(), 4);
+    }
+
+    #[test]
+    fn a_warm_start_passes_over_queued_entries_with_a_validated_blob() {
+        use super::super::manifest::{Mode, Warm, warm_decision};
+        // Queued at startup under `all` and asked by no draw: made for its
+        // blob only.
+        let p = pending("pixel", "catalog entry");
+        assert_eq!(admission_of(false, false, true, || startup_admits_in(WarmMode::All, false, false, false, &p)), Admission::Queued);
+        let warming = p.needs_blob_only(false);
+        assert!(warming);
+        // Warm: the manifest names it and its blob is on disk, so it is
+        // passed over undescribed.
+        assert_eq!(warm_decision(Mode::On, warming, true, true), Warm::Skip);
+        // Cold or incomplete (no manifest entry, or its blob is gone): it is
+        // described and compiled to its blob now, not at its first draw.
+        assert_eq!(warm_decision(Mode::On, warming, false, false), Warm::Normal);
+        assert_eq!(warm_decision(Mode::On, warming, true, false), Warm::Normal);
+        // Kept resident (drawn, hot, quad, world load): always made.
+        assert_eq!(warm_decision(Mode::On, p.needs_blob_only(true), true, true), Warm::Normal);
+        // Passed over and released: it stands as not queued, and a second
+        // creation leaves it to its first draw (made from its blob).
+        assert!(p.release_if_unasked(false));
+        assert_eq!(admission_of(p.warmed.load(Ordering::Relaxed), false, true, || true), Admission::NotQueued);
     }
 
     #[test]
@@ -4815,15 +5021,26 @@ mod tests {
     }
 
     #[test]
-    fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
-        let s = Duration::from_secs;
-        assert!(!flushed(5, s(0), s(120)));
-        assert!(!flushed(5, s(119), s(120)));
-        assert!(flushed(5, s(120), s(120)));
-        // Not in its first second: the last blobs may not be queued yet.
-        assert!(!flushed(0, Duration::from_millis(500), s(120)));
-        assert!(flushed(0, s(1), s(120)));
-        assert!(flushed(0, s(0), s(0)));
+    fn a_preload_run_leaves_with_zero_only_when_every_blob_is_acknowledged() {
+        use super::super::blobs::Checkpointed;
+        let done = Checkpointed { acknowledged: true, saved: true, queued: 0, written: 74_632, write_failed: 0 };
+        assert_eq!(preload_outcome(&done, 0), PreloadOutcome::Complete);
+        assert_eq!(preload_exit_code(PreloadOutcome::Complete), 0);
+
+        // The writer did not answer in time, or blobs are still queued.
+        let timed_out = Checkpointed { acknowledged: false, saved: false, queued: 5_722, ..done };
+        assert_eq!(preload_outcome(&timed_out, 0), PreloadOutcome::Partial);
+        assert_eq!(preload_outcome(&Checkpointed { queued: 1, ..done }, 0), PreloadOutcome::Partial);
+        // Pipelines deferred rather than made.
+        assert_eq!(preload_outcome(&done, 3), PreloadOutcome::Partial);
+        assert_ne!(preload_exit_code(PreloadOutcome::Partial), 0);
+
+        // A failed blob write, or a list/manifest that was not saved.
+        assert_eq!(preload_outcome(&Checkpointed { write_failed: 1, ..done }, 0), PreloadOutcome::Failed);
+        assert_eq!(preload_outcome(&Checkpointed { write_failed: 1, ..timed_out }, 0), PreloadOutcome::Failed);
+        assert_eq!(preload_outcome(&Checkpointed { saved: false, ..done }, 0), PreloadOutcome::Failed);
+        assert_ne!(preload_exit_code(PreloadOutcome::Failed), 0);
+        assert_ne!(preload_exit_code(PreloadOutcome::Failed), preload_exit_code(PreloadOutcome::Partial));
     }
 
     #[test]
