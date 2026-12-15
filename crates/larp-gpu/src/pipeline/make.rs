@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::drivercomp::Demand;
 use super::host::{GraphicsState, HostPipeline};
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -299,6 +300,12 @@ impl Pending {
         tier != TIER_NONE && preload_allowed_for(tier)
     }
 
+    /// Whether a draw or dispatch asked for it, as the driver's admission
+    /// gate takes it (`super::drivercomp::admit`).
+    fn demand(&self) -> Demand<'_> {
+        Demand(&self.asked)
+    }
+
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
@@ -344,9 +351,9 @@ impl Pending {
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, self.demand()),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, self.demand());
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -535,8 +542,8 @@ impl Pending {
             return None;
         }
         let made = match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, self.demand()),
+            Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, self.demand()),
         };
         let count = made.is_some().then(|| KEPT_BG.fetch_add(1, Ordering::Relaxed) + 1);
         let _ = self.made.set(made);
@@ -2739,27 +2746,33 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.done(worker);
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = self.pop_requested(worker) {
+            return Some(p);
+        }
         // A queued entry can have been asked for since, and claimed.
         // If a foreground draw is actively waiting during gameplay, do not start
         // low-priority background `queued` compiles that could contend on NVIDIA's
         // driver PSO process-heap lock until foreground waits clear.
-        let p = requested
-            .or_else(|| {
-                if !HOLD.load(Ordering::Relaxed) && FG_WAITERS.load(Ordering::Acquire) > 0 {
-                    return None;
-                }
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-                    .or_else(|| Self::pop_from_graphics(&mut self.preload_hot, &self.compiling))
-                    .or_else(|| Self::pop_from_graphics(&mut self.preload_drawn, &self.compiling))
-                    .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
-                    .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
-                    .or_else(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))
-            })?;
+        if !HOLD.load(Ordering::Relaxed) && FG_WAITERS.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let p = std::iter::from_fn(|| self.compute_queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            .or_else(|| self.pop_graphics())?;
+        Some(self.take(worker, p))
+    }
+
+    /// The next pipeline a draw or dispatch asked for, as [`Queue::pop`].
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        // A requested entry can have been claimed by a title thread ([`claim`]).
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        Some(self.take(worker, p))
+    }
+
+    /// Marks `p` as being made by `worker`.
+    fn take(&mut self, worker: usize, p: Arc<Pending>) -> Arc<Pending> {
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -2767,36 +2780,44 @@ impl Queue {
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        p
     }
 
-    /// The first queued graphics pipeline in `lane` none of whose shaders another
-    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
-    /// the front; else the front one.
-    fn pop_from_graphics(
-        lane: &mut VecDeque<Arc<Pending>>,
-        compiling: &[(usize, usize)],
-    ) -> Option<Arc<Pending>> {
-        // A queued entry can have been asked for since, and claimed.
-        while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            lane.pop_front();
+    /// The first queued graphics pipeline, lane by lane, none of whose shaders
+    /// another worker is compiling for the first time, within
+    /// [`GRAPHICS_SCAN`] of each lane's front: a worker that took one of those
+    /// would stand waiting for that shader's translation while a later lane
+    /// has work for it. With none, the front of the first lane that has any.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        let compiling = &self.compiling;
+        let mut lanes = [
+            &mut self.preload_hot,
+            &mut self.preload_drawn,
+            &mut self.preload_shadows,
+            &mut self.preload_other,
+            &mut self.queued,
+        ];
+        for lane in &mut lanes {
+            // A queued entry can have been asked for since, and claimed.
+            while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+                lane.pop_front();
+            }
+            let free = lane.iter().take(GRAPHICS_SCAN).position(|p| {
+                p.queue_state.load(Ordering::Relaxed) == QUEUED
+                    && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+            });
+            if let Some(at) = free {
+                return lane.remove(at);
+            }
         }
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            lane.iter()
-                .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
-        };
-        lane.remove(at)
+        lanes.into_iter().find_map(VecDeque::pop_front)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Signalled, with [`QUEUE`], when one is asked for: wakes a worker that
+/// takes only those ([`wait_for_writer_backlog`]).
+static REQUESTED_QUEUED: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -2820,6 +2841,15 @@ fn start(p: &Arc<Pending>, priority: u8) {
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            REQUESTED_QUEUED.notify_one();
+        }
+    }
+    drop(queue);
+    if priority == REQUESTED {
+        // A worker may have it already, waiting for the driver behind bulk
+        // ones: both callers mark it asked for before they come here.
+        super::drivercomp::promote(p.demand());
     }
 }
 
@@ -2935,7 +2965,7 @@ const THROTTLED_WORKERS: usize = 2;
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
 /// render-phase wait, before gameplay).
-fn bulk_building() -> bool {
+pub(super) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
@@ -3036,19 +3066,35 @@ fn writer_backlog_limit_for(ram_gib: Option<u64>) -> u64 {
     }
 }
 
-/// Waits, without holding any queue or writer lock, while the disk-backed
-/// writer's pending blobs exceed the bulk-worker backlog limit; resumes once
-/// the writer drains it below half. Blobs are never discarded: the writer
-/// simply catches up.
-fn wait_for_writer_backlog() {
+/// Waits while the disk-backed writer's pending blobs exceed the bulk-worker
+/// backlog limit; resumes once the writer drains it below half. Blobs are
+/// never discarded: the writer simply catches up. A pipeline a draw asks for
+/// meanwhile does not wait for the writer: it is returned, taken for
+/// `worker` to make now.
+fn wait_for_writer_backlog(worker: usize) -> Option<Arc<Pending>> {
     let limit = writer_backlog_limit();
     if super::blobs::queued_bytes() <= limit {
-        return;
+        return None;
     }
-    let resume = limit / 2;
-    while super::blobs::queued_bytes() > resume {
-        std::thread::sleep(Duration::from_millis(20));
+    requested_while(&QUEUE, &REQUESTED_QUEUED, worker, || super::blobs::queued_bytes() > limit / 2)
+}
+
+/// The next pipeline asked for, taken for `worker`, or `None` once `held`
+/// is over. Looked at every 20 ms, and at each ask (`asked`).
+fn requested_while(
+    queue: &Mutex<Queue>,
+    asked: &Condvar,
+    worker: usize,
+    held: impl Fn() -> bool,
+) -> Option<Arc<Pending>> {
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    while held() {
+        if let Some(p) = queue.pop_requested(worker) {
+            return Some(p);
+        }
+        queue = asked.wait_timeout(queue, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    None
 }
 
 /// The most workers a PC's memory lets compile at once (32 GiB capped at 8 so
@@ -3199,6 +3245,7 @@ fn workers() -> bool {
         let (steady, while_held) = worker_count();
         let _ = WORKER_SETUP.set((steady, preload));
         crate::cpus::bulk_pool("pipeline makers", while_held);
+        super::drivercomp::configure(while_held, is_windows_amd_non_rdna4().then_some(WIN_AMD_NON_RDNA4_CAP));
         // Before the first worker compiles: a crash in the driver's compiler
         // on a worker is caught on Windows AMD ([`guard_start`]).
         guard_start();
@@ -3238,12 +3285,13 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
                     WORKERS.fetch_sub(1, Ordering::Relaxed);
                     return;
                 }
+                let mut requested = None;
                 if bulk_building() {
                     wait_for_commit_headroom(i);
-                    wait_for_writer_backlog();
+                    requested = wait_for_writer_backlog(i);
                 }
                 let asked = Instant::now();
-                let p = next(i);
+                let p = requested.unwrap_or_else(|| next(i));
                 // A draw asked for it before this worker took it: a
                 // title thread may be waiting for it since it was
                 // queued, and found no maker to raise then
@@ -3565,6 +3613,8 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{line}");
         }
     }
+    // The parked thread never leaves the driver's admission gate itself.
+    super::drivercomp::abandon(p.demand());
     // As for a pipeline the driver refused: made as none, waiters woken.
     let _ = p.made.set(None);
     let _ = p.maker.compare_exchange(worker_id(slot), 0, Ordering::SeqCst, Ordering::SeqCst);
@@ -3939,6 +3989,8 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
+        let (bulk_gated, bulk_gated_ms) = super::drivercomp::gate_waits(false);
+        let (demanded_gated, demanded_gated_ms) = super::drivercomp::gate_waits(true);
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -3972,6 +4024,10 @@ fn say_drained() {
             translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             waiting_for_translations_s =
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
+            bulk_waited_for_driver_slot = bulk_gated,
+            bulk_waited_for_driver_slot_ms = bulk_gated_ms,
+            demanded_waited_for_driver_slot = demanded_gated,
+            demanded_waited_for_driver_slot_ms = demanded_gated_ms,
             "host pipelines: all made"
         );
     }
@@ -4518,6 +4574,47 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+    }
+
+    #[test]
+    fn a_worker_takes_a_later_lane_rather_than_wait_for_a_shader_in_the_making() {
+        let [m1, m2] = ["m1", "m2"].map(|n| shader("mesh", n));
+        let [pa, pb, pc] = ["pa", "pb", "pc"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let [hot1, hot2, plain] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc)];
+        hot1.mark_preload_hot();
+        hot2.mark_preload_hot();
+        let mut queue = Queue::new();
+        for p in [&hot1, &hot2, &plain] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // The next hot one needs m1, which worker 0 is translating.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // With no other work it is made all the same: none is left behind.
+        assert_eq!(took(&mut queue, 2), "m1+pb");
+        assert!(queue.pop(3).is_none());
+    }
+
+    #[test]
+    fn a_worker_held_by_the_writer_backlog_takes_only_requested_pipelines() {
+        let (queue, asked) = (Mutex::new(Queue::new()), Condvar::new());
+        let [bulk, wanted] = [pending("compute", "bulk"), pending("vertex", "wanted")];
+        queue.lock().unwrap().push(&bulk, QUEUED);
+        std::thread::scope(|s| {
+            let held = s.spawn(|| requested_while(&queue, &asked, 3, || true));
+            queue.lock().unwrap().push(&wanted, REQUESTED);
+            asked.notify_one();
+            let got = held.join().unwrap().expect("the one asked for");
+            assert!(Arc::ptr_eq(&got, &wanted));
+        });
+        assert_eq!(wanted.maker.load(Ordering::Acquire), worker_id(3));
+        // The bulk one is left for after the backlog.
+        let looks = std::cell::Cell::new(0);
+        let none = requested_while(&queue, &asked, 3, || looks.replace(looks.get() + 1) < 2);
+        assert!(none.is_none());
+        assert_eq!(bulk.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(drained(&mut queue.lock().unwrap()), ["bulk"]);
     }
 
     #[test]

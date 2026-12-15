@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
+use super::drivercomp::Demand;
 use super::{Shader, Translated};
 use crate::host::host;
 
@@ -906,7 +907,14 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    /// `demand`: whether a draw asked for it, for the driver's admission
+    /// gate (`super::drivercomp::admit`).
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        demand: Demand,
+    ) -> Option<HostPipeline> {
         let host = host()?;
         Self::make_on(
             &host.device,
@@ -918,6 +926,7 @@ impl HostPipeline {
             shaders,
             g,
             quad,
+            demand,
         )
     }
 
@@ -930,6 +939,7 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
+        demand: Demand,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -994,6 +1004,7 @@ impl HostPipeline {
                 g,
                 quad,
                 fallbacks,
+                demand,
             )
         };
         match try_build(&stages, None) {
@@ -1050,6 +1061,7 @@ impl HostPipeline {
         g: Option<&GraphicsState>,
         quad: bool,
         fallbacks: Option<&[bool]>,
+        demand: Demand,
     ) -> Result<HostPipeline, BuildOutcome> {
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1262,6 +1274,7 @@ impl HostPipeline {
                     // SAFETY: the description points at live data; the cached
                     // blob outlives the call.
                     |cached| unsafe {
+                        let _slot = super::drivercomp::admit(demand);
                         device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                     },
                 )
@@ -1353,7 +1366,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name, demand) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
@@ -1438,7 +1451,7 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name, demand);
             }
             super::blobs::pipeline(
                 name,
@@ -1446,6 +1459,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
+                    let _slot = super::drivercomp::admit(demand);
                     device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
             )
@@ -1576,6 +1590,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
     kind: &str,
+    demand: Demand,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1601,8 +1616,11 @@ fn stream_pipeline<S>(
         name,
         kind,
         |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => {
+                let _slot = super::drivercomp::admit(demand);
+                // SAFETY: the stream holds whole subobjects pointing at live data.
+                unsafe { device.CreatePipelineState(&desc) }
+            }
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1614,6 +1632,7 @@ fn stream_pipeline<S>(
                     SizeInBytes: size_of::<Cached<S>>(),
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
+                let _slot = super::drivercomp::admit(demand);
                 // SAFETY: as above; the cached blob outlives the call.
                 unsafe { device.CreatePipelineState(&desc) }
             }
@@ -1648,6 +1667,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    demand: Demand,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1692,13 +1712,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", demand)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", demand)
     }
 }
 
@@ -1718,6 +1738,7 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    demand: Demand,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1751,7 +1772,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", demand)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1770,7 +1791,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", demand)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -2335,6 +2356,7 @@ mod replacement_fallback_tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 
+        let unasked = std::sync::atomic::AtomicU64::new(u64::MAX);
         // Distinct user_data size on the translated fallback proves the retry
         // rebuilds bindings, root signature, and blob identity from it.
         let fallback_pso = HostPipeline::make_on(
@@ -2345,6 +2367,7 @@ mod replacement_fallback_tests {
             &[vs.clone(), ps.clone()],
             Some(&g),
             false,
+            Demand(&unasked),
         )
         .expect("healthy device should fall back to translated PS after replacement is refused");
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
@@ -2370,6 +2393,7 @@ mod replacement_fallback_tests {
             &[vs.clone(), ps.clone()],
             Some(&g),
             false,
+            Demand(&unasked),
         )
         .expect("second PSO should reuse the cached fallback translation");
         assert!(std::ptr::eq(cached_fallback, repeated_pso.stages[1].translated()));
@@ -2390,6 +2414,7 @@ mod replacement_fallback_tests {
             &[vs, direct_ps],
             Some(&g),
             false,
+            Demand(&unasked),
         )
         .expect("direct unreplaced PS builds");
         let direct_blob = super::super::blobs::take_last_name().expect("direct blob name");
@@ -2413,6 +2438,7 @@ mod replacement_fallback_tests {
             ],
             Some(&g),
             false,
+            Demand(&unasked),
         );
         assert!(refused.is_none());
         assert!(
