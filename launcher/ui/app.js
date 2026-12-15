@@ -3,7 +3,13 @@
 const $=s=>document.querySelector(s),view=$('#view'),dlg=$('dialog');
 const invoke=(cmd,args)=>window.__TAURI__.core.invoke(cmd,args);
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+const wordmark=$('.word');
+let wordIntroPending=true;
 let paused=false,noticeTimer,seen={page:null,tab:null};
+
+wordmark.addEventListener('animationend',e=>{
+ if(e.animationName==='word-sheen')wordmark.classList.remove('word-intro')
+});
 
 function toast(text){clearTimeout(noticeTimer);$('#toast').textContent=text;$('#toast').hidden=false;noticeTimer=setTimeout(()=>$('#toast').hidden=true,4200)}
 // Runs a command and shows its error; `ok` tells a success from a failure.
@@ -26,6 +32,12 @@ function render(){
  if(!S.snap)return;
  const was=hero.hidden,focused=document.activeElement?.dataset?.key,focusAct=document.activeElement?.dataset?.do;
  hero.hidden=S.page!=='home';
+ if(wordIntroPending){
+  wordIntroPending=false;
+  wordmark.classList.remove('word-pending');
+  if(!hero.hidden&&!reduced.matches)wordmark.classList.add('word-intro')
+ }
+ if(hero.hidden)wordmark.classList.remove('word-intro');
  $('nav').innerHTML=screens.map((s,i)=>`<button data-do="go:${s}" aria-label="${labels[i]}" title="${labels[i]} (Alt+${i+1})" ${s===S.page?'aria-current="page"':''}>${icon(s==='home'?'play':s)}${labels[i]}</button>`).join('');
  $('#footlinks').innerHTML=btn('open:root','Open folder','folder','link',false,'Open folder')+btn('classic','Classic .cmd','cmd','link',false,'Classic .cmd mode')+btn('about','About','info','preview',false,'About and shortcuts');
  $('#social').innerHTML=btn('link:discord','Discord','chat','link',false,'discord.gg/dvuUxj8F7')+btn('link:kofi','Ko-fi','heart','link',false,'ko-fi.com/funkyraptorz');
@@ -256,7 +268,9 @@ window.addEventListener('focus',async()=>{
  if(r.ok&&JSON.stringify(r.value)!==JSON.stringify(S.snap)){S.snap=r.value;render()}
 });
 document.addEventListener('visibilitychange',motion);
-reduced.addEventListener('change',e=>{if(e.matches){paused=true;motion()}});
+reduced.addEventListener('change',e=>{
+ if(e.matches){wordmark.classList.remove('word-intro');paused=true;motion()}
+});
 
 (async()=>{
  await window.__TAURI__.event.listen('game-state',async({payload})=>{
@@ -271,7 +285,11 @@ reduced.addEventListener('change',e=>{if(e.matches){paused=true;motion()}});
  await on('release-progress',p=>{S.relprog=p;if(S.page==='updates')render()});
  await window.__TAURI__.event.listen('checks-changed',async()=>{await refresh();recheck()});
  await refresh();
- if(!S.snap)return;
+ if(!S.snap){
+  wordIntroPending=false;
+  wordmark.classList.remove('word-pending');
+  return
+ }
  paused=S.snap.motion_paused||reduced.matches;
  motion();
  recheck();

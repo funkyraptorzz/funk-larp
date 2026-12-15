@@ -70,7 +70,27 @@ main{min-width:0;display:flex;flex-direction:column}
 canvas{position:absolute;right:0;top:0;width:100%;height:100%;z-index:-1;pointer-events:none}
 #scene{width:min(65%,100% - var(--pad) - 340px)}
 .launch{padding:30px var(--pad)}
-.word{display:block;width:clamp(316px,29vw,540px);height:auto;color:var(--text);margin-left:-2px}
+.word{position:relative;width:clamp(316px,29vw,540px);aspect-ratio:442/83;color:var(--text);margin-left:-2px;pointer-events:none}
+.word svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.word-glow,.word-sheen{display:none}
+@media(prefers-reduced-motion:no-preference){
+ .word-pending{visibility:hidden}
+ .word-intro{--word-ease:cubic-bezier(.16,1,.3,1)}
+ .word-intro .word-letters,.word-intro .word-two{will-change:transform,opacity}
+ .word-intro .word-letters{--word-offset:translate(-18px,4px);animation:word-arrive 280ms var(--word-ease) backwards}
+ .word-intro .word-two{--word-offset:translate(-12px,3px);animation:word-arrive 270ms var(--word-ease) 70ms backwards}
+ .word-intro .word-glow{display:block;filter:drop-shadow(0 0 6px #14c2a370);will-change:opacity;animation:word-glow 390ms ease-out 330ms both}
+ .word-intro .word-sheen{display:block;position:absolute;inset:0;clip-path:url(#funk-outline)}
+ .word-sheen::before{
+  content:'';position:absolute;inset:0 100% 0 -24%;
+  background:linear-gradient(105deg,transparent 23%,#f2fffc25 46%,#f2fffc99 53%,#bcfff234 59%,transparent 77%);
+  will-change:transform;
+  animation:word-sheen 420ms cubic-bezier(.35,.15,.4,1) 300ms both;
+ }
+}
+@keyframes word-arrive{from{transform:var(--word-offset);opacity:0}to{transform:none;opacity:1}}
+@keyframes word-glow{0%,100%{opacity:0}42%{opacity:.34}}
+@keyframes word-sheen{from{transform:translateX(0)}to{transform:translateX(525%)}}
 .status{margin:clamp(14px,2.4vh,30px) 0 clamp(22px,3.7vh,46px);gap:10px;font-weight:500;color:#c5d2dd}
 .dot{width:6px;height:6px;background:var(--a);border-radius:50%}
 .dot.error{background:currentColor}
