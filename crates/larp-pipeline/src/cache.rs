@@ -26,6 +26,19 @@ impl CacheKey {
     }
 }
 
+/// What [`Cache::get_or_convert_output`] found or made.
+#[derive(Debug)]
+pub struct Fetched {
+    pub key: CacheKey,
+    /// The entry's file.
+    pub path: PathBuf,
+    /// The output this call converted and published at `path` itself: the
+    /// file's bytes, so the caller need not read back what was just written.
+    /// None when the entry was there already (or another process published
+    /// it first): read `path`.
+    pub converted: Option<Vec<u8>>,
+}
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -48,20 +61,28 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        self.get_or_convert_output(converter, input).map(|f| f.path)
+    }
+
+    /// [`Cache::get_or_convert`], and on a miss converted by this call, the
+    /// output it published (written and renamed into place exactly as
+    /// before), so it is not read back from disk.
+    pub fn get_or_convert_output(&self, converter: &dyn Converter, input: &[u8]) -> Result<Fetched> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
         let found = path.is_file();
         drop(looking);
+        let hit = |path: PathBuf| Ok(Fetched { key, path, converted: None });
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
-            return Ok(path);
+            return hit(path);
         }
         // Skip the registry on hits; coalesce only concurrent misses for this path.
         let flight = Flight::new(&path);
         let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
         if path.is_file() {
-            return Ok(path.clone());
+            return hit(path.clone());
         }
         let output = converter
             .convert(input)
@@ -96,11 +117,11 @@ impl Cache {
             // A concurrent process may have published the same key while we
             // converted. If the destination now exists, treat it as a hit.
             if path.is_file() {
-                return Ok(path.clone());
+                return hit(path.clone());
             }
         }
         published?;
-        Ok(path.clone())
+        Ok(Fetched { key, path: path.clone(), converted: Some(output) })
     }
 }
 
@@ -319,6 +340,32 @@ mod tests {
             .get_or_convert(&converter, b"stale-tmp")
             .expect("stale .tmp file must not fail the conversion");
         assert_eq!(std::fs::read(&published).unwrap(), b"stale-tmp");
+    }
+
+    #[test]
+    fn miss_returns_published_output_and_hit_reads_disk() {
+        let dir = TestDir::new();
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.iter().rev().copied().collect())
+        });
+        let cold = dir.0.get_or_convert_output(&converter, b"direct").unwrap();
+        assert_eq!(cold.converted.as_deref(), Some(&b"tcerid"[..]));
+        // Still published atomically: the file holds exactly the returned bytes.
+        assert_eq!(std::fs::read(&cold.path).unwrap(), b"tcerid");
+        assert_eq!(cold.key, CacheKey::new(&converter, b"direct"));
+        assert_eq!(cold.path, dir.0.path_for(&cold.key));
+        let leftovers = std::fs::read_dir(cold.path.parent().unwrap())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0, "no temporary file left behind");
+        let warm = dir.0.get_or_convert_output(&converter, b"direct").unwrap();
+        assert!(warm.converted.is_none(), "a hit is read from disk");
+        assert_eq!(warm.path, cold.path);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(dir.0.get_or_convert(&converter, b"direct").unwrap(), cold.path);
     }
 
     #[test]

@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
-use larp_shader::{HwStage, RootType};
+use larp_shader::{Container, HwStage, NativeProgram, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +89,12 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        // And, with `LARP_DXC_DIR` set, the DLLs in it (size and time): its value alone
+        // (a switch above) would serve what a DLL since replaced in place optimised.
+        if let Some(dlls) = larp_shader::emit::dxc_opt::dxc_dir_fingerprint() {
+            hash.update(b"LARP_DXC_DIR dlls");
+            hash.update(&dlls);
+        }
         *hash.finalize().as_bytes()
     })
 }
@@ -128,40 +134,79 @@ fn interp_report_start() {
         tracing::warn!(error = %e, "interp high half: the report thread was not started");
     }
 }
-/// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
-}
-
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
-}
-
-fn translation(
+/// The translation of a console shader container (`larp_shader::emit::translate`), or with
+/// `quad_masked` its quad mask variant (`larp_shader::emit::translate_quad_masked`, an
+/// entry of its own beside the program's), from the cache when there is one, of a container
+/// its caller parsed already: `c` is `container` parsed and `programs` the programs of its
+/// `DXIL` part (empty without one). Neither the cache's key (its rules and diagnostics
+/// mark) nor a translation on a miss parses it again; both read what they would have read
+/// from the container, so the key and the translation are the same, byte for byte, as
+/// parsing it for each (`emit::rules_for`, `emit::translate`).
+/// Also the entry the translation is kept in (None without a cache, or when the entry did
+/// not read back), from which its DXIL can be read again ([`reload_dxil`]).
+pub(crate) fn host_shader_parsed(
     container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    c: &Container<'_>,
+    programs: &[NativeProgram],
+    quad_masked: bool,
+) -> Result<(HostShader, Option<CacheKey>), String> {
     interp_report_start();
-    match CACHE.get() {
-        Some(cache) => cached(
+    host_shader_parsed_in(CACHE.get().map(|cache| (cache, build())), container, c, programs, quad_masked)
+}
+
+/// [`host_shader_parsed`] with `cache` and its translator's [`build`] digest, or none.
+fn host_shader_parsed_in(
+    cache: Option<(&Cache, &[u8; 32])>,
+    container: &[u8],
+    c: &Container<'_>,
+    programs: &[NativeProgram],
+    quad_masked: bool,
+) -> Result<(HostShader, Option<CacheKey>), String> {
+    use larp_shader::emit;
+    let native = emit::translated_in(c, programs);
+    let translate = |_: &[u8]| -> Result<HostShader, String> {
+        let native = native.as_ref().map_err(|e| e.to_string())?;
+        if quad_masked {
+            emit::translate_quad_masked_native(c, native)
+        } else {
+            emit::translate_native(c, native)
+        }
+        .map_err(|e| e.to_string())
+    };
+    let id = if quad_masked { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    match cache {
+        Some((cache, build)) => cached(
             cache,
             id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics_parsed(c),
+            &emit::rules_for_parsed(c, native.as_ref().ok().copied()),
             container,
             translate,
         ),
-        None => translate(container),
+        None => translate(container).map(|shader| (shader, None)),
     }
+}
+
+/// The DXIL of the translation kept in the cache's entry `key` ([`host_shader_parsed`]),
+/// read again without translating or parsing anything: for DXIL let go after warm-up
+/// (`pipeline::shed_dxil`). None without a cache, or when the entry is gone or does not read.
+pub(crate) fn reload_dxil(key: &CacheKey) -> Option<Vec<u8>> {
+    reload_dxil_from(CACHE.get()?, key)
+}
+
+fn reload_dxil_from(cache: &Cache, key: &CacheKey) -> Option<Vec<u8>> {
+    let path = cache.path_for(key);
+    let read = {
+        let _zone = larp_tracy::zone!("shader cache: read");
+        std::fs::read(&path).ok().and_then(|b| decode(&b))
+    };
+    let shader = read?;
+    // (a hit, as the whole translation read again for it was counted)
+    HITS.fetch_add(1, Ordering::Relaxed);
+    tracing::trace!(path = %path.display(), "shader cache: DXIL read again");
+    Some(shader.dxil)
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
@@ -200,6 +245,11 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
+///
+/// A translation made here (a miss) is decoded from the bytes just published, not read
+/// back from the file they were written to: the same bytes, so the same translation as a
+/// later hit's. With it, the entry's key (None when no entry read back).
+#[allow(clippy::too_many_arguments)]
 fn cached(
     cache: &Cache,
     id: &'static str,
@@ -209,7 +259,7 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<CacheKey>), String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
@@ -218,12 +268,19 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
+        let fetched = cache
+            .get_or_convert_output(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+        let path = fetched.path;
+        let read = match fetched.converted {
+            Some(published) => {
+                let _zone = larp_tracy::zone!("shader cache: decode published");
+                decode(&published)
+            }
+            None => {
+                let _zone = larp_tracy::zone!("shader cache: read");
+                std::fs::read(&path).ok().and_then(|b| decode(&b))
+            }
         };
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
@@ -233,13 +290,13 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+            return Ok((shader, Some(fetched.key)));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, None))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -486,6 +543,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             translate,
         )
         .expect("load shader translation")
+        .0
     };
 
     let before = counts();
@@ -546,7 +604,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         let misses = AtomicUsize::new(0);
         for (i, &c) in containers.iter().enumerate() {
             let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+            let (got, _) = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
                 misses.fetch_add(1, Ordering::Relaxed);
                 Ok(stub(tag))
             })
@@ -573,4 +631,158 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+mod parse_once_tests {
+    use super::page_boundary::{Operation, boundary_shader};
+    use super::*;
+
+    fn temp_cache(tag: &str) -> (Cache, PathBuf) {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-{tag}-{}-{unique}", std::process::id()));
+        (Cache::open(&dir).expect("open test cache"), dir)
+    }
+
+    fn containers() -> Vec<Vec<u8>> {
+        vec![
+            boundary_shader(Operation::GlobalLoad, 2, true),
+            boundary_shader(Operation::GlobalStore, 4, false),
+            boundary_shader(Operation::ScalarLoad, 4, true),
+        ]
+    }
+
+    fn parsed(container: &[u8]) -> (Container<'_>, Vec<NativeProgram>) {
+        let c = Container::parse(container).expect("parses");
+        let programs = larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL).unwrap().data).unwrap();
+        (c, programs)
+    }
+
+    /// The legacy lookup: it parses the container for the key and again to translate.
+    fn legacy(cache: &Cache, build: &[u8; 32], container: &[u8], quad: bool) -> Result<HostShader, String> {
+        use larp_shader::emit;
+        cached(
+            cache,
+            if quad { "shader-quad-mask.dxil" } else { "shader.dxil" },
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            |c: &[u8]| {
+                if quad { emit::translate_quad_masked(c) } else { emit::translate(c) }.map_err(|e| e.to_string())
+            },
+        )
+        .map(|(shader, _)| shader)
+    }
+
+    #[test]
+    fn parse_once_matches_legacy_without_a_cache() {
+        for container in containers() {
+            let (c, programs) = parsed(&container);
+            for quad in [false, true] {
+                let want = if quad {
+                    larp_shader::emit::translate_quad_masked(&container)
+                } else {
+                    larp_shader::emit::translate(&container)
+                }
+                .map_err(|e| e.to_string());
+                let got = host_shader_parsed_in(None, &container, &c, &programs, quad);
+                assert_eq!(got.as_ref().map(|(s, _)| s), want.as_ref(), "quad {quad}");
+                assert!(got.is_ok_and(|(_, entry)| entry.is_none()), "no cache, no entry");
+            }
+        }
+    }
+
+    #[test]
+    fn miss_returns_the_published_translation_and_reload_reads_its_dxil() {
+        let (cache, dir) = temp_cache("parse-once");
+        let build = [0x5Au8; 32];
+        for container in containers() {
+            let (c, programs) = parsed(&container);
+            for quad in [false, true] {
+                // Cold: translated once, returned from memory, published to disk.
+                let (cold, entry) =
+                    host_shader_parsed_in(Some((&cache, &build)), &container, &c, &programs, quad).expect("translates");
+                let entry = entry.expect("kept in an entry");
+                let on_disk = std::fs::read(cache.path_for(&entry)).expect("published");
+                assert_eq!(decode(&on_disk).as_ref(), Some(&cold), "returned == what a hit reads, quad {quad}");
+                assert_eq!(on_disk, encode(&cold), "the entry holds exactly the translation");
+                // The legacy lookup computes the same key: a hit, never translating.
+                let hit = cached(
+                    &cache,
+                    if quad { "shader-quad-mask.dxil" } else { "shader.dxil" },
+                    &build,
+                    larp_shader::emit::host_uses_wave32(),
+                    larp_shader::emit::differs_by_diagnostics(&container),
+                    &larp_shader::emit::rules_for(&container),
+                    &container,
+                    |_| panic!("the parse-once key differs from the legacy key"),
+                )
+                .expect("hit");
+                assert_eq!(hit, (cold.clone(), Some(entry)));
+                // And a fresh legacy translation is the same, byte for byte.
+                let (fresh, fresh_dir) = temp_cache("parse-once-legacy");
+                assert_eq!(legacy(&fresh, &build, &container, quad).as_ref(), Ok(&cold));
+                std::fs::remove_dir_all(fresh_dir).unwrap();
+                // Warm through the parse-once path too.
+                let warm = host_shader_parsed_in(Some((&cache, &build)), &container, &c, &programs, quad).unwrap();
+                assert_eq!(warm, (cold.clone(), Some(entry)));
+                // Reload of the DXIL alone, as for DXIL let go after warm-up.
+                assert_eq!(reload_dxil_from(&cache, &entry).as_deref(), Some(&cold.dxil[..]));
+            }
+        }
+        // A gone entry does not reload (the caller translates again).
+        let first = containers().swap_remove(0);
+        let (c0, p0) = parsed(&first);
+        let (_, entry) = host_shader_parsed_in(Some((&cache, &build)), &first, &c0, &p0, false).unwrap();
+        let entry = entry.unwrap();
+        std::fs::remove_file(cache.path_for(&entry)).unwrap();
+        assert!(reload_dxil_from(&cache, &entry).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_published_entry_is_translated_again_as_before() {
+        let (cache, dir) = temp_cache("unreadable");
+        let build = [0x11u8; 32];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        // A translation whose encoding does not decode (a shift of 32): both tries miss,
+        // the entry is removed, and the translation is returned without an entry.
+        let mut bad = decode(&encode(&HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }))
+        .unwrap();
+        bad.root_indexed_views.push(RootIndexedView {
+            table_slot: 0,
+            constant_slot: 0,
+            constant_dword: 0,
+            byte_offset: 0,
+            shift: 40,
+        });
+        let got = cached(&cache, "shader.dxil", &build, true, false, &[0; 32], b"unreadable", |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(bad.clone())
+        })
+        .unwrap();
+        assert_eq!(got, (bad, None));
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "two tries and the last translation, as before");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

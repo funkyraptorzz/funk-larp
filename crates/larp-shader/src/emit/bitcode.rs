@@ -1150,8 +1150,9 @@ impl Module {
         // block for a loop's back edge).
         let succs = |b: usize| successors(self.blocks[b].term);
         let mut seen = vec![false; self.blocks.len()];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
+        let mut post = Vec::with_capacity(self.blocks.len());
+        let mut stack = Vec::with_capacity(self.blocks.len().min(64));
+        stack.push((0usize, 0usize));
         seen[0] = true;
         while let Some(top) = stack.last_mut() {
             let (b, k) = *top;
@@ -1199,7 +1200,8 @@ impl Module {
             }
         }
         let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
-        let mut pos = vec![u64::MAX; self.blocks.len()];
+        // (the same buffer, every entry reset: as a new one)
+        pos.fill(u64::MAX);
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }

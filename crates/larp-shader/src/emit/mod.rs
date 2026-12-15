@@ -103,7 +103,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, rules_for_parsed};
 pub mod sites;
 mod container;
 mod counted;
@@ -418,16 +418,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
-    let p = crate::spill::build(&native)?;
+    translate_native(&c, &native)
+}
+
+/// [`translate`] of a container already parsed: `native` is its translated program
+/// ([`translated_in`]). For callers that parsed the container and decoded its programs
+/// already (the runtime's shader table, its cache lookup), so neither is done again; the
+/// same code as [`translate`] runs after that, so the result is the same, byte for byte.
+pub fn translate_native(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let p = crate::spill::build(native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    if let Some(q) = sites::substituted(c, native, &p) {
+        match translate_built(c, native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, native, &p)
+}
+
+/// [`translate_quad_masked`] of a container already parsed (see [`translate_native`]).
+pub fn translate_quad_masked_native(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| translate_native(c, native))
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -489,18 +502,28 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+    let programs = crate::native_programs(dxil.data)?;
+    let at = translated_index(&programs)?;
+    Ok(programs.into_iter().nth(at).expect("index of a found program"))
+}
+
+/// Of `programs`, the index of the one [`translate`] translates.
+fn translated_index(programs: &[NativeProgram]) -> Result<usize, ShaderError> {
+    programs
+        .iter()
+        .position(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
+}
+
+/// The program of `c` that [`translate`] translates, among `programs`: those of `c`'s
+/// `DXIL` part as [`crate::native_programs`] gave them (empty when `c` has no such part).
+/// The same program, and the same errors, as [`translate`]'s own selection.
+pub fn translated_in<'p>(c: &Container, programs: &'p [NativeProgram]) -> Result<&'p NativeProgram, ShaderError> {
+    c.part(FourCC::DXIL).ok_or(ShaderError::Malformed("no DXIL part"))?;
+    Ok(&programs[translated_index(programs)?])
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -509,7 +532,12 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    sites::counted() && Container::parse(container).is_ok_and(|c| differs_by_diagnostics_parsed(&c))
+}
+
+/// [`differs_by_diagnostics`] of a container already parsed.
+pub fn differs_by_diagnostics_parsed(c: &Container) -> bool {
+    sites::counted() && sites::has_bodies(by_hash::hash(c))
 }
 
 /// What `LARP_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their
@@ -2019,5 +2047,116 @@ mod paired_retry_tests {
         }));
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+}
+
+/// The parse-once entry points (`translated_in`, `translate_native`,
+/// `translate_quad_masked_native`, `rules_for_parsed`, `differs_by_diagnostics_parsed`)
+/// against the ones that parse the container themselves: the same DXIL and metadata,
+/// byte for byte, the same cache-key digests, and the same errors.
+#[cfg(test)]
+mod parse_once_tests {
+    use super::*;
+
+    #[path = "../../../tests/page_boundaries/page_boundary_input.rs"]
+    mod page_boundary_input;
+    use page_boundary_input::boundary_container;
+
+    const ENDPGM: u32 = 0xBF81_0000;
+    const NULL: u32 = 125;
+
+    fn v_mov(dst: u32, src: u32) -> u32 {
+        0x7E00_0200 | dst << 17 | src
+    }
+
+    fn global(opcode: u32, addr: u32, data: u32, dst: u32, offset: u32) -> [u32; 2] {
+        [0xDC00_8000 | opcode << 18 | offset, dst << 24 | NULL << 16 | data << 8 | addr]
+    }
+
+    /// Compute programs of a few shapes: empty, stores only, loads then stores.
+    fn containers() -> Vec<Vec<u8>> {
+        let mut out = vec![boundary_container(&[ENDPGM], 1, 4 << 1, [1, 1, 1])];
+        let mut store = vec![v_mov(0, 0), v_mov(1, 1)];
+        for k in 0..2 {
+            store.extend([v_mov(4 + k, 255), 0xC000_0100 + k]);
+        }
+        store.extend(global(0x1C + 1, 0, 4, 0, 0));
+        store.push(ENDPGM);
+        out.push(boundary_container(&store, 6, 4 << 1, [64, 1, 1]));
+        let mut load = vec![v_mov(0, 0), v_mov(1, 1)];
+        load.extend(global(0x0C + 2, 0, 0, 4, 0));
+        load.extend([0xBF8C_0000, v_mov(2, 2), v_mov(3, 3)]);
+        for k in 0..4 {
+            load.extend(global(0x1C, 2, 4 + k, 0, 4 * k));
+        }
+        load.push(ENDPGM);
+        out.push(boundary_container(&load, 8, 4 << 1, [8, 8, 1]));
+        out
+    }
+
+    /// What the runtime's lookup does: parse and decode once.
+    fn parsed(container: &[u8]) -> (Container<'_>, Vec<NativeProgram>) {
+        let c = Container::parse(container).expect("parses");
+        let programs = match c.part(FourCC::DXIL) {
+            Some(part) => crate::native_programs(part.data).expect("decodes"),
+            None => Vec::new(),
+        };
+        (c, programs)
+    }
+
+    fn outcome(r: Result<HostShader, ShaderError>) -> Result<HostShader, String> {
+        r.map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn parse_once_translation_is_byte_identical() {
+        let mut translated = 0;
+        for container in containers() {
+            let (c, programs) = parsed(&container);
+            let native = translated_in(&c, &programs).expect("a compute program");
+            let legacy = outcome(translate(&container));
+            let once = outcome(translate_native(&c, native));
+            assert_eq!(legacy, once, "DXIL and metadata are the same");
+            if let (Ok(a), Ok(b)) = (&legacy, &once) {
+                assert_eq!(a.dxil, b.dxil, "DXIL byte for byte");
+                assert!(!a.dxil.is_empty());
+                translated += 1;
+            }
+            let legacy_quad = outcome(translate_quad_masked(&container));
+            let once_quad = outcome(translate_quad_masked_native(&c, native));
+            assert_eq!(legacy_quad, once_quad, "quad mask variant");
+        }
+        assert!(translated > 0, "at least one fixture translates");
+    }
+
+    #[test]
+    fn parse_once_cache_key_parts_are_the_same() {
+        for container in containers() {
+            let (c, programs) = parsed(&container);
+            let program = translated_in(&c, &programs).ok();
+            assert_eq!(rules_for(&container), rules_for_parsed(&c, program));
+            assert_eq!(differs_by_diagnostics(&container), differs_by_diagnostics_parsed(&c));
+        }
+    }
+
+    #[test]
+    fn parse_once_selection_errors_are_the_same() {
+        // No DXIL part at all.
+        let no_dxil = container::build(&[(b"SFI0", &[0u8; 8][..])]);
+        let c = Container::parse(&no_dxil).expect("parses");
+        assert_eq!(
+            translate(&no_dxil).unwrap_err().to_string(),
+            translated_in(&c, &[]).unwrap_err().to_string()
+        );
+        assert_eq!(rules_for(&no_dxil), rules_for_parsed(&c, None));
+        // A DXIL part with no native programs (the PC layout).
+        let pc = container::build(&[(b"DXIL", &[0u8; 32][..])]);
+        let (c, programs) = parsed(&pc);
+        assert!(programs.is_empty());
+        assert_eq!(
+            translate(&pc).unwrap_err().to_string(),
+            translated_in(&c, &programs).unwrap_err().to_string()
+        );
+        assert_eq!(rules_for(&pc), rules_for_parsed(&c, translated_in(&c, &programs).ok()));
     }
 }
