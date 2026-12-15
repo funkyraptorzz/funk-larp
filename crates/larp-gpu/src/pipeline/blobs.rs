@@ -181,10 +181,23 @@ impl Store {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        self.entries.as_ref().is_some_and(|dir| whole_on_disk(&path_of(dir, name)))
     }
+}
+
+/// Whether the entry at `path` is a file of ours as long as its header says:
+/// a torn or truncated entry (a write cut short, a disk filled up) is not
+/// passed over, so the pipeline is read, found damaged and made again rather
+/// than left out of a warm start. Its hash is checked when it is read.
+fn whole_on_disk(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
+    let mut head = [0u8; 16];
+    len > HEADER as u64
+        && file.read_exact(&mut head).is_ok()
+        && &head[..8] == TAG
+        && u64::from_le_bytes(head[8..16].try_into().unwrap_or_default()) == len - HEADER as u64
 }
 
 fn store() -> Option<&'static Store> {
@@ -466,6 +479,8 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The title shaders of that pipeline ([`take_last_shaders`]).
+    static LAST_SHADERS: std::cell::RefCell<Option<Vec<[u8; 8]>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -473,6 +488,36 @@ thread_local! {
 /// for another): what `super::manifest` keeps against a title pipeline's key.
 pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The title shaders' hashes of the pipeline [`take_last_name`] names, set
+/// with it from this thread's [`label`], sorted; `None` if the label did
+/// not name them all. `super::manifest` scopes an entry's dependencies by
+/// them (the shader replacements that apply to it).
+pub(crate) fn take_last_shaders() -> Option<Vec<[u8; 8]>> {
+    LAST_SHADERS.with(|shaders| shaders.borrow_mut().take())
+}
+
+/// The shaders' hashes a pipeline's [`label`] names (`[vertex <16 hex>,
+/// pixel <16 hex>]`, `super::Shader`'s `Debug`), sorted and each once;
+/// `None` for no shader, or for one whose hash is not 16 lower-case hex
+/// digits: an entry not known to be scoped whole is not kept.
+fn shader_hashes(label: &str) -> Option<Vec<[u8; 8]>> {
+    let inner = label.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut hashes = inner
+        .split(',')
+        .map(|shader| {
+            let mut words = shader.split_whitespace();
+            let (_stage, hash, None) = (words.next()?, words.next()?, words.next()) else { return None };
+            super::manifest::hex::<8>(hash)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if hashes.is_empty() {
+        return None;
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
+    Some(hashes)
 }
 
 /// The folder this run's blobs are kept in: `None` with the blobs off
@@ -768,6 +813,8 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    let shaders = LABEL.with(|l| shader_hashes(&l.borrow()));
+    LAST_SHADERS.with(|last| *last.borrow_mut() = shaders);
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
