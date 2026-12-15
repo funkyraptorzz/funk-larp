@@ -36,6 +36,9 @@ pub enum Target {
     /// Native experimental Frame Warp (`larp_gpu::framewarp`): 0 off
     /// (default), 1 on (NVIDIA Reflex 2, `nvngx_latewarp.dll`).
     FrameWarp,
+    /// The most Frame Warp turns a frame, in degrees
+    /// (`larp_gpu::framewarp::set_reach`): 1.0 to 4.0, default 1.9.
+    FrameWarpReach,
     /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
@@ -124,6 +127,7 @@ impl Target {
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -146,6 +150,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -783,12 +788,22 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        label: "Reflex 2 Frame Warp",
+        about: "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll (Launcher -> Runtimes) and an upscaler. Paused while frame generation runs. Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp reach",
+        about: "Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP_MAX_DEG"),
     },
     Setting {
         key: "antilag2",
@@ -1223,5 +1238,27 @@ mod traced_tests {
         fields.sort_unstable();
         fields.dedup();
         assert_eq!(fields.len(), all);
+    }
+
+    #[test]
+    fn frame_warp_stays_off_and_its_reach_is_a_live_picture_option() {
+        use crate::settings::{Page, SETTINGS, Target, When};
+        let warp = SETTINGS.iter().find(|s| s.key == "frame_warp").unwrap();
+        assert_eq!(warp.page, Page::Picture);
+        assert_eq!(warp.target.layer_default(), Some("off"));
+        assert_eq!(warp.choices[0].value, 0.0, "off is the first choice");
+        assert!(warp.about.contains("Launcher -> Runtimes") && warp.about.contains("Off by default"));
+        let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
+        assert_eq!(reach.page, Page::Picture);
+        assert_eq!(reach.target, Target::FrameWarpReach);
+        assert_eq!(reach.target.layer_default(), Some("1.9"));
+        assert!(!reach.target.in_block());
+        assert_eq!(reach.when, When::Now);
+        assert_eq!(reach.env, Some("LARP_FRAME_WARP_MAX_DEG"));
+        let values: Vec<f64> = reach.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [1.0, 1.5, 1.9, 2.5, 3.0, 4.0]);
+        for choice in reach.choices {
+            assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
+        }
     }
 }

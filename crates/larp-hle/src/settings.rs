@@ -342,6 +342,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameWarp => {
             larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8))
         }
+        // Degrees, with the same parse and clamp as `larp_gpu::framewarp`.
+        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -423,6 +425,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
+        Target::FrameWarpReach => larp_gpu::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -498,7 +501,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
-        Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::AntiLag2 => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
@@ -1092,6 +1095,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -1152,6 +1156,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -1905,5 +1910,18 @@ mod nr_settings_tests {
             assert_eq!(def.choices[pick].value, scale);
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
+    }
+
+    #[test]
+    fn frame_warp_reach_parses_its_choices_and_is_in_the_template() {
+        let reach = SETTINGS.iter().find(|d| d.target == Target::FrameWarpReach).unwrap();
+        assert_eq!(parse(reach, "default"), Some(None));
+        assert_eq!(parse(reach, "1.0"), Some(Some(0)));
+        assert_eq!(parse(reach, "1.9"), Some(Some(2)));
+        assert_eq!(parse(reach, "2.50"), Some(Some(3)));
+        assert_eq!(parse(reach, "4"), Some(Some(5)));
+        assert_eq!(parse(reach, "2.2"), None, "not one of the slider's stops");
+        let text = file::default_text();
+        assert!(text.contains("frame_warp = default") && text.contains("frame_warp_reach = default"));
     }
 }
