@@ -1936,8 +1936,9 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        // One at a time: what `show` leaves queued is never dropped with a
+        // taken copy (VODKA v0.7.4).
+        while let Some((_, shown)) = self.waiting.pop_front() {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
@@ -2554,6 +2555,11 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
+    if crate::framewarp::active() {
+        // Our generators take no warped picture or distortion field yet: this
+        // frame is shown unwarped, and F9/F10 say why.
+        crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
+    }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();

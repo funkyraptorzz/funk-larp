@@ -590,18 +590,26 @@ mod sampler {
         }
     }
 
-    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// Formats 1–3 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// A blocked or failed warp says why; only a mouse being learned says calibrating.
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
-        let mut out = Vec::with_capacity(2);
-        if fw.missing_dll {
-            out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
+        use crate::framewarp::WarpState;
+        let mut out = Vec::with_capacity(3);
+        let blocked = match fw.state {
+            WarpState::MissingDll => Some(("no latewarp DLL", Tone::Fixed)),
+            WarpState::NgxFailed => Some(("NGX failed", Tone::Fixed)),
+            WarpState::BlockedByFg if !fw.with_fg => Some(("off with FG (env)", Tone::Dim)),
+            WarpState::BlockedByFg => Some(("paused by FG", Tone::Dim)),
+            WarpState::FieldRefused => Some(("field refused", Tone::Fixed)),
+            WarpState::Stretched => Some(("off: stretched", Tone::Dim)),
+            WarpState::CalibratingMouse => Some(("calibrating mouse", Tone::Dim)),
+            WarpState::Ready | WarpState::Active => None,
+        };
+        if let Some((text, tone)) = blocked {
+            out.push(("frame warp", text.into(), tone));
             return out;
         }
-        if !fw.trusted {
-            out.push(("frame warp", "calibrating".into(), Tone::Dim));
-            return out;
-        }
-        if fw.backend == 0 && fw.warped_frames == 0 {
+        if fw.state == WarpState::Ready {
             out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
             return out;
         }
@@ -824,6 +832,32 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn framewarp_rows_fit_and_never_claim_calibration_when_blocked() {
+            use crate::framewarp::{OverlayStats, WarpState};
+            let base = OverlayStats { state: WarpState::Ready, with_fg: true, gpu_us: 0, age_ms: 0.0, warp_deg: 0.0 };
+            let mut cases = vec![
+                OverlayStats { state: WarpState::Active, gpu_us: 120, age_ms: 21.6, warp_deg: 1.4, ..base },
+                OverlayStats { state: WarpState::Active, gpu_us: 99_999, age_ms: 100.0, warp_deg: 15.0, ..base },
+                OverlayStats { state: WarpState::Ready, gpu_us: 120, age_ms: 21.6, warp_deg: 1.4, ..base },
+                OverlayStats { with_fg: false, state: WarpState::BlockedByFg, ..base },
+            ];
+            cases.extend((0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..base }));
+            for stats in cases {
+                let rows = framewarp_rows(stats);
+                assert!(!rows.is_empty());
+                for (label, value, _) in &rows {
+                    assert!(label.len() + 1 + value.len() <= COLUMNS as usize, "row too wide: '{label}' + '{value}'");
+                }
+                let calibrating = rows.iter().any(|(_, value, _)| value.contains("calibrating"));
+                assert_eq!(calibrating, stats.state == WarpState::CalibratingMouse, "{:?}", stats.state);
+                assert_eq!(rows.len() > 1, stats.state == WarpState::Active, "{:?}", stats.state);
+                if stats.state == WarpState::Ready {
+                    assert_eq!(rows[0].1, "Reflex 2 ready");
+                }
+            }
+        }
 
         #[test]
         fn classify_bottleneck_prioritizes_vram_shaders_cap_and_compute_balance() {

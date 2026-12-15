@@ -18688,6 +18688,19 @@ impl Host {
             // Experimental native Frame Warp: warps the HUDless 3D scene before
             // the interface planes composite unwarped on top. Only when the whole
             // picture is copied directly, and never under Streamline or XeSS FG.
+            if crate::framewarp::active() {
+                // Say why no warp is recorded; a recorded one says its own.
+                use crate::framewarp::{WarpState, note};
+                if streamline {
+                    note(WarpState::BlockedByFg);
+                } else if own != (width, height) && !xefg {
+                    note(WarpState::Stretched);
+                } else if !xefg {
+                    // Not blocked here: a frame without warp inputs stays armed,
+                    // so a reason from an earlier frame (FG since turned off) clears.
+                    note(WarpState::Ready);
+                }
+            }
             let direct_warped = if whole && !streamline && !xefg && crate::framewarp::active() {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
