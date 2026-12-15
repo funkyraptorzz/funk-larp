@@ -321,15 +321,35 @@ pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
 }
 
+/// Opt-in automatic streaming-pressure mip thinning (`LARP_STREAM_PRESSURE=1`).
+/// Off by default (restores v1.4 behavior so 8 GB GPUs never get automatic
+/// blurry roads/cars; manual F10 Texture Detail still applies).
+fn stream_pressure_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STREAM_PRESSURE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        tracing::info!(
+            on,
+            "card memory: automatic streaming-pressure mip thinning (LARP_STREAM_PRESSURE, opt-in)"
+        );
+        on
+    })
+}
+
 /// The levels below the title's choice for a texture the title put in
 /// `band` (0 the coarsest, 3 the finest and nearest): the player's texture
-/// detail, or the streaming pressure's where that asks for more
-/// ([`Pressure`]). Called at every band the title chooses; the pressure is
-/// stepped by the frame ([`pressure_tick`]), not here: the title chooses
-/// bands only when it looks at a texture again, which may be seldom.
+/// detail, or the streaming pressure's where `LARP_STREAM_PRESSURE=1` asks
+/// for more ([`Pressure`]).
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let auto = if stream_pressure_on() {
+        adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band)
+    } else {
+        0
+    };
+    texture_drop().max(auto)
 }
 
 /// Bands chosen since the start, for the pressure's periodic line.
