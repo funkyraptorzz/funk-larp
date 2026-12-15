@@ -330,6 +330,13 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// The pixel stage of a quad-mask variant (`lower.rs` `QUAD_MASK`): it
+    /// kills by the mask and never gets early depth.
+    pub quad_mask: bool,
+    /// The console declares the pixel program may kill or export depth,
+    /// stencil or a mask (`DB_SHADER_CONTROL` bits 0 to 2, 6 and 8, `lower.rs`
+    /// `console_late_only`): it never gets early depth it did not have.
+    pub console_late_only: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -419,6 +426,8 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            quad_mask: false,
+            console_late_only: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -844,13 +853,12 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
-        let ud_size = (self.user_data * 4).next_multiple_of(16);
-        self.fix_user_data_size(ud_size);
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
+    /// The clean-up, before anything is declared about the code: a feature
+    /// whose last use it removed must not be declared (the validator
+    /// compares the flags with what the code uses). With
+    /// `recover_early_depth` (`LARP_EARLY_DEPTH_RECOVER`), a pixel program
+    /// [`Shader::can_recover_early_depth`] allows is declared early depth.
+    fn clean_up(&mut self, recover_early_depth: bool) {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.host_threads = self.host_threads();
@@ -872,7 +880,17 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if recover_early_depth && self.can_recover_early_depth(&used) {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
+    }
+
+    /// The finished container.
+    pub fn finish(mut self) -> Vec<u8> {
+        let ud_size = (self.user_data * 4).next_multiple_of(16);
+        self.fix_user_data_size(ud_size);
+        self.clean_up(super::switches::early_depth_recover());
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1270,6 +1288,48 @@ impl Shader {
         container::build(&parts)
     }
 
+    /// Whether a pixel program the console tests late (no `DEPTH_BEFORE_SHADER`,
+    /// `lower.rs` `early_depth`) can be declared `ForceEarlyDepthStencil` with
+    /// no visible difference (after `vodka` v0.7.2 `LARP_EARLY_DEPTH_RECOVER`):
+    /// the depth and stencil tests and writes then run before it, which only
+    /// something it does can tell from after it. None of that is left in its
+    /// clean code (`used`, after [`Module::optimise`]):
+    /// - no `discard` (and no quad-mask variant, which kills): early writes
+    ///   would keep the depth of killed pixels;
+    /// - no store, atomic, counter or feedback write through an unordered or
+    ///   rasterizer-ordered view: late, the program runs (and writes) for
+    ///   pixels the test then rejects;
+    /// - no depth, stencil-reference or coverage export (output kinds 14, 17
+    ///   to 20; `STENCIL_REF`): the test would not see them;
+    /// - no input-coverage read: early, it would hold the test's result;
+    /// - no wave or quad operation: pixels the test rejects early leave the
+    ///   wave, so a lane read (`WaveReadLaneAt`, `Rule::LanePairs`) or a
+    ///   wave reduction may see other pixels than late;
+    /// - nor any of it declared by the console (`console_late_only`), even
+    ///   where the translation shows none.
+    ///
+    /// Alpha to coverage would also change the depth written (the mask
+    /// applies after an early write); the host never enables it
+    /// (`larp-gpu` `pipeline/host.rs` `AlphaToCoverageEnable` stays false), and
+    /// a change there must exclude these programs. Without any of the above a
+    /// driver may already test early on its own; the declaration makes it so
+    /// on every driver.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && self.mesh.is_none()
+            && self.geometry.is_none()
+            && !self.quad_mask
+            && !self.console_late_only
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !used.coverage_in
+            && !used.wave_ops
+            && !self.ordered_views
+            && self.flags & (flags::ROVS | flags::STENCIL_REF) == 0
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
@@ -1479,6 +1539,156 @@ mod tests {
         let one = s.m.i32(1);
         let computed = s.m.bin(b, Bin::Add, undef, one);
         assert_eq!(clamps(&mut s, computed, 139), 1);
+    }
+
+    /// What [`Shader::clean_up`] declares early depth for (after `vodka`
+    /// v0.7.2 `early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask`).
+    mod early_depth {
+        use super::*;
+        use crate::emit::bitcode::pred;
+
+        fn target(kind: u8, row: u32) -> SigElement {
+            SigElement {
+                name: if kind == 16 { "SV_Target" } else { "SV_Depth" }.into(),
+                index: 0,
+                kind,
+                comp: 4,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            }
+        }
+
+        /// A pixel program (or, `pixel` false, a compute one) writing
+        /// `value(s, b)` (an `i32`, from the user data where `None`) to its
+        /// target, after `extra(s, b)`, with `extra_output` beside it.
+        /// Returns whether clean-up (with recovery `on`) declares early depth.
+        fn recovered(
+            pixel: bool,
+            on: bool,
+            setup: impl FnOnce(&mut Shader),
+            extra: impl FnOnce(&mut Shader, usize, V) -> V,
+            extra_output: Option<u8>,
+        ) -> bool {
+            let mut s = Shader::new(pixel);
+            if pixel {
+                s.outputs.push(target(16, 0));
+                if let Some(kind) = extra_output {
+                    s.outputs.push(target(kind, 1));
+                }
+            } else {
+                s.threads = Some([64, 1, 1]);
+            }
+            setup(&mut s);
+            let b = s.entry;
+            let h = s.user_data_handle();
+            s.user_data = 1;
+            let row = s.m.i32(0);
+            let r = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+            let x = s.m.extract(b, r, 0);
+            let x = extra(&mut s, b, x);
+            if pixel {
+                let (id, zero) = (s.m.i32(0), s.m.i32(0));
+                let col = s.m.i8(0);
+                let voidt = s.t.void;
+                s.op(b, "storeOutput.i32", Attr::NoUnwind, voidt, 5, &[id, zero, col, x]);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.clean_up(on);
+            s.flags & flags::EARLY_DEPTH != 0
+        }
+
+        fn plain(pixel: bool, on: bool) -> bool {
+            recovered(pixel, on, |_| {}, |_, _, x| x, None)
+        }
+
+        #[test]
+        fn a_clean_pixel_program_gets_early_depth() {
+            assert!(plain(true, true));
+            // And makes a container.
+            let mut s = Shader::new(true);
+            s.outputs.push(target(16, 0));
+            let b = s.entry;
+            let (id, zero, col) = (s.m.i32(0), s.m.i32(0), s.m.i8(0));
+            let voidt = s.t.void;
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, voidt, 5, &[id, zero, col, zero]);
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(&s.finish()[..4], b"DXBC");
+        }
+
+        #[test]
+        fn the_switch_off_and_other_stages_get_none() {
+            assert!(!plain(true, false), "LARP_EARLY_DEPTH_RECOVER=0");
+            assert!(!plain(false, true), "a compute program");
+        }
+
+        #[test]
+        fn discard_and_the_quad_mask_reject_it() {
+            let discard = |s: &mut Shader, b: usize, x: V| {
+                let zero = s.m.i32(0);
+                let kill = s.m.cmp(b, pred::EQ, x, zero);
+                let voidt = s.t.void;
+                s.op(b, "discard", Attr::NoUnwind, voidt, 82, &[kill]);
+                x
+            };
+            assert!(!recovered(true, true, |_| {}, discard, None), "discard");
+            assert!(!recovered(true, true, |s| s.quad_mask = true, |_, _, x| x, None), "quad mask");
+            assert!(
+                !recovered(true, true, |s| s.console_late_only = true, |_, _, x| x, None),
+                "the console may kill or export"
+            );
+        }
+
+        #[test]
+        fn unordered_writes_and_ordered_views_reject_it() {
+            let store = |s: &mut Shader, b: usize, x: V| {
+                let h = s.root_uav_handle(0);
+                let (zero, undef) = (s.m.i32(0), s.m.undef(s.t.i32));
+                let (mask, four) = (s.m.i8(1), s.m.i32(4));
+                let voidt = s.t.void;
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, zero, undef, x, x, x, x, mask, four]);
+                x
+            };
+            assert!(!recovered(true, true, |_| {}, store, None), "UAV store");
+            let atomic = |s: &mut Shader, b: usize, x: V| {
+                let h = s.root_uav_handle(0);
+                let (add, zero, undef) = (s.m.i32(0), s.m.i32(0), s.m.undef(s.t.i32));
+                let i32t = s.t.i32;
+                s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, zero, undef, undef, x])
+            };
+            assert!(!recovered(true, true, |_| {}, atomic, None), "UAV atomic");
+            assert!(!recovered(true, true, |s| s.ordered_views = true, |_, _, x| x, None), "ROVs");
+            assert!(!recovered(true, true, |s| s.flags |= flags::ROVS, |_, _, x| x, None), "ROV flag");
+        }
+
+        #[test]
+        fn wave_ops_and_coverage_reject_it() {
+            // (A lane read of a uniform value folds away, wave op and all:
+            // `wave_idioms`. The lane's own index does not.)
+            let wave = |s: &mut Shader, b: usize, x: V| {
+                let i32t = s.t.i32;
+                let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, i32t, 111, &[]);
+                s.m.bin(b, Bin::Add, x, lane)
+            };
+            assert!(!recovered(true, true, |_| {}, wave, None), "wave op");
+            let coverage = |s: &mut Shader, b: usize, x: V| {
+                let i32t = s.t.i32;
+                let c = s.op(b, "coverage.i32", Attr::ReadNone, i32t, 91, &[]);
+                s.m.bin(b, Bin::Add, x, c)
+            };
+            assert!(!recovered(true, true, |_| {}, coverage, None), "input coverage");
+        }
+
+        #[test]
+        fn depth_stencil_and_coverage_exports_reject_it() {
+            for kind in [14u8, 17, 18, 19, 20] {
+                assert!(!recovered(true, true, |_| {}, |_, _, x| x, Some(kind)), "output kind {kind}");
+            }
+            assert!(!recovered(true, true, |s| s.flags |= flags::STENCIL_REF, |_, _, x| x, None), "stencil ref");
+        }
     }
 }
 

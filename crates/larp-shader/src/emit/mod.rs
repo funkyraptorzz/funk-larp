@@ -455,6 +455,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     position.interp = 4;
     position.usage = 0;
     let mut s = shader::Shader::new(true);
+    s.quad_mask = true;
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();

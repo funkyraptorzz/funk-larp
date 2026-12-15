@@ -172,6 +172,15 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A rasterizer-ordered view (annotation kind bit `0x2000`).
+    pub rovs: bool,
+    /// A `dx.op.discard`.
+    pub discard: bool,
+    /// A write through an unordered view: a store, an atomic, a counter
+    /// update or sampler feedback.
+    pub uav_writes: bool,
+    /// A read of the input coverage (`dx.op.coverage`, `innerCoverage`).
+    pub coverage_in: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -446,7 +455,11 @@ enum UsageCall {
     Other,
     Wave,
     Heap,
+    Annotate,
     Atomic64,
+    Discard,
+    UavWrite,
+    Coverage,
     TypedLoad,
 }
 
@@ -2490,8 +2503,23 @@ impl Module {
                 UsageCall::Wave
             } else if name == "createHandleFromHeap" {
                 UsageCall::Heap
+            } else if name == "annotateHandle" {
+                UsageCall::Annotate
+            } else if name == "discard" {
+                UsageCall::Discard
             } else if name.starts_with("atomic") && name.ends_with(".i64") {
                 UsageCall::Atomic64
+            } else if name.starts_with("rawBufferStore")
+                || name.starts_with("rawBufferVectorStore")
+                || name.starts_with("bufferStore")
+                || name.starts_with("textureStore")
+                || name.starts_with("atomic")
+                || name.starts_with("writeSamplerFeedback")
+                || name == "bufferUpdateCounter"
+            {
+                UsageCall::UavWrite
+            } else if name.starts_with("coverage") || name.starts_with("innerCoverage") {
+                UsageCall::Coverage
             } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                 UsageCall::TypedLoad
             } else {
@@ -2538,7 +2566,16 @@ impl Module {
                         Some((_, 0)) => u.heap_views = true,
                         _ => u.heap_samplers = true,
                     },
-                    UsageCall::Atomic64 => u.atomic64 = true,
+                    UsageCall::Annotate => {
+                        u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                    }
+                    UsageCall::Atomic64 => {
+                        u.atomic64 = true;
+                        u.uav_writes = true;
+                    }
+                    UsageCall::Discard => u.discard = true,
+                    UsageCall::UavWrite => u.uav_writes = true,
+                    UsageCall::Coverage => u.coverage_in = true,
                     UsageCall::TypedLoad => {
                         u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                             |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,

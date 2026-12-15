@@ -159,6 +159,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_VEC16",
     "LARP_DXC_DIR",
     "LARP_DXC_OPT",
+    "LARP_EARLY_DEPTH_RECOVER",
     "LARP_F16_NATIVE",
     "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",

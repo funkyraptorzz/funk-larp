@@ -1914,6 +1914,86 @@ mod tests {
         k.m.write();
     }
 
+    /// `x << shift` of a title value `x` of any bits: every bit may be set
+    /// above the low `shift`, which are clear.
+    fn aligned_any(k: &mut Kit, shift: u32) -> V {
+        let entry = k.entry;
+        let x = k.any(entry, 0);
+        let sh = k.m.i32(shift);
+        k.m.bin(entry, Bin::Shl, x, sh)
+    }
+
+    /// The case of `vodka` #1088 (Arkenoz, 70b64292; wrap-safe in `vodka`
+    /// v0.7.2 `raw_chunk_cannot_wrap`): an `s_buffer_load_dwordx4` at a
+    /// title offset of unknown range but 16-byte aligned, which the lowering
+    /// reads as four dword loads. No dword of the four can wrap (the highest
+    /// aligned base is `2^32 - 16`), so they become one wide load.
+    #[test]
+    fn coalesces_aligned_reads_of_an_unbounded_offset() {
+        let mut k = kit();
+        let entry = k.entry;
+        let base = aligned_any(&mut k, 4);
+        let srv = k.srv;
+        four_reads(&mut k, srv, |k, n| {
+            let o = k.add(entry, base, 4 * n);
+            k.clamp(entry, o)
+        });
+        k.m.optimise(ALL);
+        let loads: Vec<_> = k.loads(entry).into_iter().filter(|l| l.2 == srv).collect();
+        assert_eq!(loads.len(), 1, "four aligned dword loads became one");
+        assert_eq!(loads[0].0, 15);
+        k.m.write();
+    }
+
+    /// The other side of [`coalesces_aligned_reads_of_an_unbounded_offset`]:
+    /// a base only 8-byte aligned may be `2^32 - 8`, where the third and
+    /// fourth dwords wrap to the view's first ones. No load may span that
+    /// 8-byte boundary (pairs within it may merge).
+    #[test]
+    fn keeps_aligned_reads_apart_across_their_alignment() {
+        let mut k = kit();
+        let entry = k.entry;
+        let base = aligned_any(&mut k, 3);
+        let srv = k.srv;
+        four_reads(&mut k, srv, |k, n| {
+            let o = k.add(entry, base, 4 * n);
+            k.clamp(entry, o)
+        });
+        k.m.optimise(ALL);
+        let loads: Vec<_> = k.loads(entry).into_iter().filter(|l| l.2 == srv).collect();
+        assert!(loads.len() >= 2, "{loads:?}");
+        assert!(loads.iter().all(|l| l.0 <= 3), "no load spans the 8-byte boundary: {loads:?}");
+        k.m.write();
+    }
+
+    /// The premise of the aligned coalescing, exhaustively at the top of
+    /// the address space: of a base `b` with its low `n` bits clear, the
+    /// dwords `b + o .. b + o + 4w` (`o` mod `2^n` plus `4w` at most `2^n`)
+    /// never wrap, so a wide load reads what the narrow ones read.
+    #[test]
+    fn aligned_runs_within_their_alignment_never_wrap() {
+        for n in 2..=6u32 {
+            let align = 1u64 << n;
+            for b in [0u64, align, (1 << 32) - 2 * align, (1 << 32) - align] {
+                for o in (0..align).step_by(4) {
+                    for w in 1..=4u64 {
+                        if o + 4 * w > align {
+                            continue;
+                        }
+                        let first = (b + o) & u64::from(u32::MAX);
+                        for j in 0..w {
+                            assert_eq!(
+                                first + 4 * j,
+                                (b + o + 4 * j) & u64::from(u32::MAX),
+                                "n {n} b {b:#x} o {o} w {w} j {j}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The premise of the clamp's coalescing, for every sum `t + o` (no
     /// wrap) of four dwords: under a view of at most the clamp's bytes, the
     /// wide load's dword `j` (at `umin(t + o, CLAMP) + 4j`) is the narrow

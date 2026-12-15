@@ -136,6 +136,15 @@ pub fn opt_cfg_merge() -> bool {
     *ON.get_or_init(|| env_bool("LARP_OPT_CFG_MERGE", true))
 }
 
+/// Declare `ForceEarlyDepthStencil` for a pixel program the console tests
+/// late when nothing it does can tell the difference
+/// (`LARP_EARLY_DEPTH_RECOVER`, default ON; after `vodka` v0.7.2): see
+/// `shader.rs` `Shader::can_recover_early_depth`.
+pub fn early_depth_recover() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool("LARP_EARLY_DEPTH_RECOVER", true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::fast_float;
