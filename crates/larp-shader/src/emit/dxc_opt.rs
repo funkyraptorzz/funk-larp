@@ -188,8 +188,10 @@ struct Dll {
     path: PathBuf,
 }
 
-/// Where `dxcompiler.dll` is looked for, in order (see the module notes);
-/// the last, `None`, is the loader's own search.
+/// Where `dxcompiler.dll` is looked for, in order: `LARP_DXC_DIR`, then beside
+/// `larp.exe` (`bin\dxcompiler.dll`). Never falls back to random system /
+/// Windows 10 SDK copies at runtime (older Windows SDK `dxil.dll` builds crash
+/// with `0xC0000005` on SM 6.6 validation).
 fn candidates() -> Vec<Option<PathBuf>> {
     let mut out = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_DXC_DIR") {
@@ -198,14 +200,15 @@ fn candidates() -> Vec<Option<PathBuf>> {
     if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
         out.push(Some(dir.join("dxcompiler.dll")));
     }
+    #[cfg(test)]
     if let Some(kit) = newest_kit("dxcompiler.dll") {
         out.push(Some(kit));
     }
-    out.push(None);
     out
 }
 
-/// `file` in the newest Windows SDK's `bin\<version>\x64` that has it.
+/// `file` in the newest Windows SDK's `bin\<version>\x64` that has it (tests only).
+#[cfg(test)]
 fn newest_kit(file: &str) -> Option<PathBuf> {
     let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut found: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(&kits)
@@ -254,14 +257,21 @@ fn dll() -> Option<&'static Dll> {
     DLL.get_or_init(|| candidates().iter().find_map(|p| load_dll(p.as_deref()))).as_ref()
 }
 
-/// The `dxil.dll` that validates results: beside `dxcompiler.dll` if there
-/// is one there, else [`Validator::default_path`] (or the loader's search).
+/// The `dxil.dll` that validates results: strictly beside `dxcompiler.dll`
+/// (or `LARP_DXIL` if explicitly set). Never falls back to an unrelated
+/// Windows 10 SDK copy at runtime.
 fn validator_path() -> Option<PathBuf> {
-    dll()
+    if let Some(p) = std::env::var_os("LARP_DXIL") {
+        return Some(PathBuf::from(p));
+    }
+    let beside = dll()
         .and_then(|d| d.path.parent())
         .map(|dir| dir.join("dxil.dll"))
-        .filter(|p| p.exists())
-        .or_else(Validator::default_path)
+        .filter(|p| p.exists());
+    #[cfg(test)]
+    return beside.or_else(Validator::default_path);
+    #[cfg(not(test))]
+    beside
 }
 
 /// What the shader cache keys on of the DLLs in `LARP_DXC_DIR` (None when it is unset): the
@@ -577,7 +587,8 @@ pub(crate) fn optimise(container: Vec<u8>) -> Vec<u8> {
     TOOLS.with_borrow_mut(|tools| {
         let tools = tools.get_or_insert_with(|| {
             let optimizer = Optimizer::new().ok()?;
-            let validator = Validator::load(validator_path().as_deref()).ok()?;
+            let vpath = validator_path()?;
+            let validator = Validator::load(Some(&vpath)).ok()?;
             Some(ManuallyDrop::new((optimizer, validator)))
         });
         let Some(tools) = tools else { return container };
