@@ -41,7 +41,7 @@ Other forks' save folders are only read. Nothing is written while the game runs.
 - **Controls:** visual keybind editor for `controls.ini` (rebind, add, clear, classic/modern layouts, options). Backed up before every write.
 - **Mods:** install, turn on/off (`.disabled` suffix), remove (moved to `.removed`) and the engine's load order. Installed mods start turned off.
 - **PC Setup** (Diagnostics): GPU/driver, runtimes, pagefile, NVIDIA shader heap and driver cache, HAGS, Game Mode, GPU preference, Defender exclusion and more, each with a one-click fix that asks before it acts.
-- **Runtime libraries** (Updates & Cache): download with SHA-256 verification of Agility SDK, SDL3, DLSS, FSR and Streamline. `nvngx_latewarp.dll` has no public pinned download, so it is imported from a file (NVIDIA signature required). `setup-runtime.cmd` still works.
+- **Runtime libraries** (Updates & Cache): download with SHA-256 verification of Agility SDK, SDL3, DLSS, FSR and Streamline. Reflex 2 Frame Warp (`nvngx_latewarp.dll` 310.7) is a pinned on-demand download too, offered inline in Settings when Frame Warp is on; another NVIDIA-signed copy can still be imported from a file. `setup-runtime.cmd` still works.
 - **Releases:** list, install, update, repair and roll back from `funkyraptorzz/funk-larp`, verified against `SHA256SUMS.txt`. Saves (`7952987A`), `options.ini`, `controls.ini`, mods, cache and runtimes are never replaced; replaced files are kept in `launcher-backups\releases`.
 - **Launch:** live startup progress from the log, and a plain-language explanation of crash exit codes.
 - One window per user, with its own WebView2 profile in `%LOCALAPPDATA%\funk-larp\webview2`.

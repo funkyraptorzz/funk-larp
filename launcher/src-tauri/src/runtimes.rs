@@ -4,9 +4,9 @@
 //! are and install the same versions; this is the same job with progress.
 //!
 //! Nothing is placed unless its hash matches, and a failed check leaves the
-//! file that was there. `nvngx_latewarp.dll` has no public download whose hash
-//! could be pinned, so it is imported from a file the user has, after its
-//! Authenticode signature is checked.
+//! file that was there. `nvngx_latewarp.dll` is downloaded and pinned like the
+//! rest; a copy the user already has (another version) can still be imported
+//! after its Authenticode signature is checked.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -39,8 +39,6 @@ const fn m(name: &'static str, in_archive: &'static str, sha256: &'static str) -
 pub enum Source {
     Archive { url: &'static str, pin: Option<&'static str> },
     Files { base: &'static str },
-    /// No public pinned download: imported from a file.
-    Manual,
 }
 
 pub struct Package {
@@ -225,13 +223,19 @@ pub const PACKAGES: &[Package] = &[
     },
     Package {
         id: "latewarp",
-        title: "NVIDIA Reflex 2 Frame Warp (nvngx_latewarp.dll)",
-        detail: "Needed by Reflex 2 Frame Warp. NVIDIA publishes no pinned download: choose the file you have and its signature is checked.",
+        title: "NVIDIA Reflex 2 Frame Warp 310.7",
+        detail: "Needed by Reflex 2 Frame Warp (nvngx_latewarp.dll). NVIDIA only.",
         folder: "dlss",
-        source: Source::Manual,
-        members: &[m("nvngx_latewarp.dll", "", "")],
+        source: Source::Files {
+            base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
+        },
+        members: &[m(
+            "nvngx_latewarp.dll",
+            "",
+            "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2",
+        )],
         required: false,
-        on_demand: false,
+        on_demand: true,
     },
 ];
 
@@ -255,8 +259,6 @@ pub struct Status {
     pub missing: Vec<&'static str>,
     pub mismatched: Vec<&'static str>,
     pub required: bool,
-    /// Imported from a file; there is no download.
-    pub manual: bool,
     pub on_demand: bool,
 }
 
@@ -302,16 +304,14 @@ fn status_of(bin: &Path, p: &Package) -> Status {
     } else {
         bin.join(p.folder)
     };
-    let manual = matches!(p.source, Source::Manual);
     let (mut missing, mut mismatched) = (Vec::new(), Vec::new());
     for member in p.members {
         let file = dir.join(member.name);
         if !file.is_file() {
             missing.push(member.name);
-        } else if !manual
-            && !File::open(&file)
-                .and_then(|mut f| sha_hex(&mut f))
-                .is_ok_and(|h| h.eq_ignore_ascii_case(member.sha256))
+        } else if !File::open(&file)
+            .and_then(|mut f| sha_hex(&mut f))
+            .is_ok_and(|h| h.eq_ignore_ascii_case(member.sha256))
         {
             mismatched.push(member.name);
         }
@@ -331,7 +331,6 @@ fn status_of(bin: &Path, p: &Package) -> Status {
         missing,
         mismatched,
         required: p.required,
-        manual,
         on_demand: p.on_demand,
     }
 }
@@ -350,7 +349,6 @@ pub fn list(bin: Option<&Path>) -> Vec<Status> {
                 missing: p.members.iter().map(|m| m.name).collect(),
                 mismatched: Vec::new(),
                 required: p.required,
-                manual: matches!(p.source, Source::Manual),
                 on_demand: p.on_demand,
             },
         })
@@ -545,7 +543,6 @@ fn install_one(agent: &ureq::Agent, bin: &Path, p: &Package, now: &Status, repor
             }
             staged
         }
-        Source::Manual => return Err(format!("{} has no download. Choose the file instead.", p.title)),
     };
     report(Progress {
         id: p.id,
@@ -572,7 +569,7 @@ pub fn install(bin: &Path, id: Option<&str>, report: Report) -> Result<(), Strin
         return Ok(());
     }
     let mut errors = Vec::new();
-    for p in PACKAGES.iter().filter(|p| !p.on_demand && !matches!(p.source, Source::Manual)) {
+    for p in PACKAGES.iter().filter(|p| !p.on_demand) {
         let now = status_of(bin, p);
         if now.state == State::Missing
             && let Err(e) = install_one(&agent, bin, p, &now, report)
@@ -593,9 +590,6 @@ pub fn import(bin: &Path, id: &str, files: &[PathBuf], report: Report) -> Result
         return Err("Close the game first: its runtime files are in use.".into());
     }
     let p = PACKAGES.iter().find(|p| p.id == id).ok_or("Unknown runtime package")?;
-    if matches!(p.source, Source::Manual) {
-        return Err("Use the signature-checked import for this file".into());
-    }
     if files.is_empty() {
         return Err("Choose at least one runtime file".into());
     }
@@ -643,7 +637,9 @@ fn signed_by(file: &Path, signer: &str) -> Result<bool, String> {
 }
 
 /// Puts `nvngx_latewarp.dll` into `bin\dlss` from a file the user chose, after
-/// checking that it is a Windows library signed by NVIDIA. Returns its SHA-256.
+/// checking that it is a Windows library signed by NVIDIA. Unlike the pinned
+/// download, any NVIDIA-signed version is accepted (it then shows as present
+/// but different). Returns its SHA-256.
 pub fn import_latewarp(bin: &Path, file: &Path, report: Report) -> Result<String, String> {
     if crate::process::game_running() {
         return Err("Close the game first: its runtime files are in use.".into());
@@ -699,9 +695,6 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), PACKAGES.len());
         for p in PACKAGES {
-            if matches!(p.source, Source::Manual) {
-                continue;
-            }
             for member in p.members {
                 assert!(
                     member.sha256.len() == 64 && member.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -712,8 +705,9 @@ mod tests {
                     assert!(!member.in_archive.is_empty(), "{}", member.name);
                 }
             }
-            if let Source::Archive { url, .. } = &p.source {
-                assert!(url.starts_with("https://"));
+            match &p.source {
+                Source::Archive { url, .. } => assert!(url.starts_with("https://")),
+                Source::Files { base } => assert!(base.starts_with("https://") && !base.ends_with('/')),
             }
         }
     }
@@ -725,14 +719,14 @@ mod tests {
         assert_eq!((by_id("sdl").folder, by_id("sdl").members[0].name), ("", "SDL3.dll"));
         assert_eq!(by_id("streamline").folder, "streamline");
         assert!(by_id("streamline").members.iter().any(|m| m.name == "sl.interposer.dll"));
-        assert_eq!(by_id("latewarp").members[0].name, "nvngx_latewarp.dll");
+        assert_eq!((by_id("latewarp").folder, by_id("latewarp").members[0].name), ("dlss", "nvngx_latewarp.dll"));
         assert_eq!(by_id("fsr").folder, "fsr");
         // The settings callouts install these by id; "Download missing" leaves them.
         assert_eq!((by_id("xess").folder, by_id("xess").members[0].name), ("xess", "libxess.dll"));
         assert_eq!(by_id("dlss-int8").folder, "dlss-int8");
         assert_eq!(by_id("dlss-rr").members[0].name, "nvngx_dlssd.dll");
         let on_demand: Vec<_> = PACKAGES.iter().filter(|p| p.on_demand).map(|p| p.id).collect();
-        assert_eq!(on_demand, ["dlss-int8", "xess"]);
+        assert_eq!(on_demand, ["dlss-int8", "xess", "latewarp"]);
     }
 
     #[test]
@@ -776,12 +770,13 @@ mod tests {
         let changed = list(Some(bin));
         assert_eq!(changed[find(&changed, "agility")].state, State::Installed);
         assert_eq!(changed[find(&changed, "agility")].mismatched, ["D3D12Core.dll"]);
-        // A manual file counts once it is there; it has no pin to compare.
+        // Frame Warp is pinned now: a different copy is present but not verified.
         fs::create_dir_all(bin.join("dlss")).unwrap();
         fs::write(bin.join("dlss/nvngx_latewarp.dll"), "x").unwrap();
-        let manual = list(Some(bin));
-        let late = &manual[find(&manual, "latewarp")];
-        assert!(late.manual && late.state == State::Verified);
+        let other = list(Some(bin));
+        let late = &other[find(&other, "latewarp")];
+        assert_eq!(late.state, State::Installed);
+        assert_eq!(late.mismatched, ["nvngx_latewarp.dll"]);
         assert!(list(None).iter().all(|s| s.state == State::Missing));
     }
 
@@ -797,7 +792,10 @@ mod tests {
         assert!(r.unwrap_err().contains("mismatch"));
         assert!(!bin.join("dlss/nvngx_dlss.dll").exists());
         assert!(import(&bin, "nope", &[], &mut |_| {}).is_err());
-        assert!(import(&bin, "latewarp", &[src.join("x")], &mut |_| {}).is_err());
+        let late = src.join("nvngx_latewarp.dll");
+        fs::write(&late, "not the pinned library").unwrap();
+        assert!(import(&bin, "latewarp", &[late], &mut |_| {}).unwrap_err().contains("mismatch"));
+        assert!(!bin.join("dlss/nvngx_latewarp.dll").exists());
     }
 
     #[test]

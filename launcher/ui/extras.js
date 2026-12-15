@@ -103,6 +103,7 @@ function runtimeCallouts(){
  if(set.xess)add('xess','XeSS runtime missing','This build ships XeSS. Install Intel XeSS to enable XeSS upscaling and frame generation.');
  if(set.nvidia)add('dlss-rr','DLSS Ray Reconstruction missing','Install NVIDIA DLSS Ray Reconstruction for sharper ray-traced lighting (nvngx_dlssd.dll).');
  if(set.nvidia)add('dlss-int8','DLSS INT8 accelerator missing','Optional. Speeds up DLSS on RTX 20 and 30 series cards.');
+ if(set.values.frame_warp==='on')add('latewarp','Reflex 2 Frame Warp runtime missing','Frame Warp is on. Install NVIDIA Reflex 2 Frame Warp 310.7 (nvngx_latewarp.dll) so it can run.');
  return out.length?`<div class="callouts" aria-label="Missing runtimes">${out.join('')}</div>`:''
 }
 function runtimes(){
@@ -110,8 +111,8 @@ function runtimes(){
  const word={verified:'Verified',installed:'Present, different',missing:'Missing'};
  return `<section class="panel"><div class="group"><div><h2>Runtime libraries</h2><p class="sub">Downloaded from the vendor, checked against a fixed SHA-256 and only then placed in <code>bin\\</code>.</p></div>${btn('rtall','Download missing','download','',false,'',busy||!S.snap.root||!r)}</div>
  ${p?`<div class="entry"><div class="grow"><b>${esc(p.message)}</b>${bar(p.bytes,p.total,p.message)}</div><span class="sub">${p.total?mb(p.bytes)+' / '+mb(p.total):mb(p.bytes)}</span></div>`:''}
- ${!r?'<div class="entry muted">Checking…</div>':r.map(x=>row(esc(x.title),esc(x.detail)+(x.mismatched.length?` · differs: ${esc(x.mismatched.join(', '))}`:'')+(x.missing.length&&x.state!=='missing'?` · missing: ${esc(x.missing.join(', '))}`:''),`<span class="${x.state==='verified'?'ok':x.state==='missing'&&x.required?'error':'muted'}">${word[x.state]}</span>`+(x.manual?btn('rtlate','Import file','upload','',false,'',busy||!S.snap.root):btn('rt:'+x.id,x.state==='verified'?'Reinstall':'Download','download','',false,'',busy||!S.snap.root)),x.state==='verified'?'ok':x.required&&x.state==='missing'?'bad':'box')).join('')}
- <p class="sub">nvngx_latewarp.dll (Reflex 2 Frame Warp) has no public download. Import your own copy: it must be NVIDIA-signed, and its SHA-256 is shown afterwards. d3d12SDKLayers.dll is installed by setup-runtime.cmd.</p></section>`
+ ${!r?'<div class="entry muted">Checking…</div>':r.map(x=>row(esc(x.title),esc(x.detail)+(x.mismatched.length?` · differs: ${esc(x.mismatched.join(', '))}`:'')+(x.missing.length&&x.state!=='missing'?` · missing: ${esc(x.missing.join(', '))}`:''),`<span class="${x.state==='verified'?'ok':x.state==='missing'&&x.required?'error':'muted'}">${word[x.state]}</span>`+btn('rt:'+x.id,x.state==='verified'?'Reinstall':'Download','download','',false,'',busy||!S.snap.root)+(x.id==='latewarp'?btn('rtlate','Import file','upload','link',false,'',busy||!S.snap.root):''),x.state==='verified'?'ok':x.required&&x.state==='missing'?'bad':'box')).join('')}
+ <p class="sub">nvngx_latewarp.dll (Reflex 2 Frame Warp) can also be imported from your own copy: it must be NVIDIA-signed, and its SHA-256 is shown afterwards. d3d12SDKLayers.dll is installed by setup-runtime.cmd.</p></section>`
 }
 
 // ---------------------------------------------------------------- Releases
