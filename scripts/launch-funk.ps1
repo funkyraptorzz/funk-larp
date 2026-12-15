@@ -104,6 +104,7 @@ $opt = @{
     dlss_int8           = 'off'
     dlss_sharpener      = 'default'
     shader_prep         = 'balanced'
+    warm_mode           = 'selective'
     lazy_pipelines      = 'off'
 }
 if (Test-Path -LiteralPath $ini) {
@@ -180,6 +181,12 @@ if ($opt['shader_replace_dir'] -and $opt['shader_replace_dir'] -ne 'default') {
 }
 if ($opt['dlss_int8'] -eq 'on') { $env:LARP_DLSS_INT8 = '1' }
 if ($opt['dlss_sharpener'] -and $opt['dlss_sharpener'] -ne 'default') { $env:LARP_DLSS_SHARPENER = $opt['dlss_sharpener'] }
+# warm_mode (selective | all) sets LARP_WARM; shader_prep = full/fast below still
+# overrides it. A Prepare Shaders (LARP_PRELOAD=1) run makes the full catalog either way.
+if ($opt['warm_mode'] -and $opt['warm_mode'] -ne 'default') {
+    if ($opt['warm_mode'] -notin @('selective', 'all')) { throw "${ini}: warm_mode must be default, selective or all" }
+    $env:LARP_WARM = $opt['warm_mode']
+}
 if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off' }
 if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
 # Set after the clean-up and after lazy_pipelines, so Prepare Shaders really runs a
