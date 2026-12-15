@@ -308,18 +308,37 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
-    match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+    let _ = save_created_checked();
+}
+
+/// [`save_created`], and whether neither the list nor the warm manifest
+/// failed to be written (nothing to write is no failure).
+fn save_created_checked() -> bool {
+    let listed = match super::created::save() {
+        Some(Ok((new, listed))) => {
+            if new > 0 {
+                tracing::debug!(new, listed, "pipeline creations: listed for the next start");
+            }
+            true
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
-        _ => {}
-    }
-    match super::manifest::flush() {
-        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
-        None => {}
-    }
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+            false
+        }
+        None => true,
+    };
+    let manifest = match super::manifest::flush() {
+        Some(Ok(entries)) => {
+            tracing::debug!(entries, "pipeline warm manifest: saved for the next start");
+            true
+        }
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline warm manifest: not saved");
+            false
+        }
+        None => true,
+    };
+    listed && manifest
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -930,6 +949,10 @@ enum Job {
     Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// As [`Job::Created`], then answers whether the saves went: the
+    /// writer takes its jobs in order, so every entry handed to it before
+    /// is written (or failed) by then ([`checkpoint_acknowledged`]).
+    Checkpoint(Sender<bool>),
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs;
@@ -956,11 +979,6 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         COUNTS.queue.fetch_sub(1, Relaxed);
         COUNTS.queue_bytes.fetch_sub(bytes, Relaxed);
     }
-}
-
-/// The entries given to the writer and not written yet.
-pub(crate) fn queued_writes() -> u64 {
-    COUNTS.queue.load(Relaxed)
 }
 
 /// The bytes of the disk-backed blobs given to the writer and not written
@@ -1011,6 +1029,11 @@ fn send(job: Job) -> bool {
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::Checkpoint(ack) => {
+                        let saved = save_created_checked();
+                        say("an acknowledged checkpoint");
+                        let _ = ack.send(saved);
                     }
                 }
             }
@@ -1089,6 +1112,36 @@ pub(crate) fn save_soon() {
 /// crash soon after does not lose the manifest entries made during startup.
 pub(crate) fn checkpoint() {
     send(Job::Created);
+}
+
+/// What an acknowledged checkpoint ([`checkpoint_acknowledged`]) found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Checkpointed {
+    /// The writer answered within the limit: every entry handed to it
+    /// before the checkpoint was written or failed.
+    pub(crate) acknowledged: bool,
+    /// The list and the warm manifest were saved (or had nothing to save).
+    pub(crate) saved: bool,
+    /// Entries still with the writer, written, and failed, since the start.
+    pub(crate) queued: u64,
+    pub(crate) written: u64,
+    pub(crate) write_failed: u64,
+}
+
+/// Hands the writer a checkpoint behind every entry it has and waits up
+/// to `limit` for its answer (a `LARP_PRELOAD=1` run before it leaves):
+/// unlike [`checkpoint`], the caller learns whether everything before it
+/// reached the disk.
+pub(crate) fn checkpoint_acknowledged(limit: Duration) -> Checkpointed {
+    let (ack, answer) = channel();
+    let saved = if send(Job::Checkpoint(ack)) { answer.recv_timeout(limit).ok() } else { None };
+    Checkpointed {
+        acknowledged: saved.is_some(),
+        saved: saved.unwrap_or(false),
+        queued: COUNTS.queue.load(Relaxed),
+        written: COUNTS.written.load(Relaxed),
+        write_failed: COUNTS.write_failed.load(Relaxed),
+    }
 }
 
 /// At the end (`end_title`): waits up to 10 s for the writer's queue to be
