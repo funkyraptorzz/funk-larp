@@ -205,7 +205,7 @@ document.addEventListener('click',async e=>{
  case 'pcask':askFix(arg);break;
  case 'pcfix':{dlg.close();S.busy=true;render();const r=await call('pc_fix',{id:arg});S.busy=false;if(r.ok)toast(r.value||'Done');S.check=null;await refresh();recheck();S.pc=null;load('benchmarks');break}
  case 'rt':case 'rtall':{S.rbusy=true;S.rprog={message:'Starting',bytes:0};render();const r=await call('runtime_install',{id:act==='rt'?arg:null});S.rbusy=false;S.rprog=null;if(r.ok){S.rt=r.value;toast('Runtime libraries verified')}S.check=null;await refresh();recheck();break}
- case 'rtlate':{const r=await call('runtime_import_latewarp');if(r.ok&&r.value){modal('nvngx_latewarp.dll imported',`<p>NVIDIA-signed file placed in bin\\. SHA-256:</p><pre>${esc(r.value)}</pre>`);load('updates')}break}
+ case 'rtlate':{const r=await call('runtime_import_latewarp');if(r.ok&&r.value){modal('nvngx_latewarp.dll imported',`<p>NVIDIA-signed file placed in bin\\dlss\\. SHA-256:</p><pre>${esc(r.value)}</pre>`);load('updates')}break}
  case 'relcheck':S.rel=null;render();load('updates');break;
  case 'relnotes':{const r=S.rel.list[Number(arg)];modal(r.name||r.tag,`<pre>${esc(r.notes||'No notes.')}</pre>`,btn('release:'+arg,'Open page','arrow'));break}
  case 'relask':{const [i,a]=arg.split(':');relAsk(Number(i),a);break}
