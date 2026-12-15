@@ -3876,6 +3876,14 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Whether the console declares a pixel program may kill (`DB_SHADER_CONTROL`
+/// bit 6, KILL_ENABLE) or export depth, stencil or a mask (bits 0 to 2 and 8):
+/// `shader.rs` `Shader::can_recover_early_depth` then gives it no early depth.
+pub(super) fn console_late_only(io: &StageIo) -> bool {
+    const KILL_OR_EXPORTS: u32 = 0b111 | 1 << 6 | 1 << 8;
+    matches!(io, StageIo::Ps { db_shader_control, .. } if db_shader_control & KILL_OR_EXPORTS != 0)
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3890,6 +3898,8 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
+        s.quad_mask = quad_mask;
+        s.console_late_only = console_late_only(&x.native.io);
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
             let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
@@ -19533,5 +19543,26 @@ mod worker_unwind {
         });
         assert!(failed.is_err());
         assert_eq!(TEST_HOST_WAVE32.get(), None);
+    }
+}
+
+/// `console_late_only` (`LARP_EARLY_DEPTH_RECOVER`'s console guard): a pixel
+/// program the console declares may kill or export gets no early depth.
+#[cfg(test)]
+mod console_late_only_tests {
+    use super::*;
+
+    fn ps(db_shader_control: u32) -> StageIo {
+        StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control, cb_shader_mask: 0, patches: vec![] }
+    }
+
+    #[test]
+    fn kill_and_exports_are_late_only() {
+        assert!(!console_late_only(&ps(0)));
+        // Z_ORDER and DEPTH_BEFORE_SHADER say nothing of kills or exports.
+        assert!(!console_late_only(&ps(0b11 << 4 | 1 << 12)));
+        for bit in [0, 1, 2, 6, 8] {
+            assert!(console_late_only(&ps(1 << bit)), "bit {bit}");
+        }
     }
 }
