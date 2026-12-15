@@ -1179,7 +1179,12 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
-    let file = file(hash, stage)?;
+    interface_from_layout(file(hash, stage)?, hash, stage, native)
+}
+
+/// [`without_translation`] for the replacement `file` of the folder; `None` when it has no
+/// `.interface` file, and then the replacement is not used ([`untranslated`] says so).
+fn interface_from_layout(file: &File, hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
@@ -1499,5 +1504,233 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+}
+
+/// The `.views` and `.interface` files of `shaders/replace`, as [`read`] takes them.
+#[cfg(test)]
+mod sidecar_tests {
+    use super::*;
+    use larp_shader::{RootParam, UsedResource};
+    use larp_shader::native::{ComputeIo, StageIo};
+
+    /// CS_ProjDecalResolve_Scalarized. Without its `.interface` the replacement was passed over,
+    /// which showed as a broken waistband decal.
+    const DECALS: &str = "e4a9f58e3acfcf7b";
+
+    fn sources() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace")
+    }
+
+    /// A folder of its own for one test, removed when dropped (also when the test fails).
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("larp-shader-replace-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn words(list: &[u32]) -> Vec<u8> {
+        list.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A compute container [`load`] takes (no code in it) that binds what the decal
+    /// replacement's HLSL declares: (PSV type, space, register).
+    fn decal_container() -> Vec<u8> {
+        let bound = [
+            (2, USER_DATA_SPACE, 0),                      // cbuffer UserData : b0, space0
+            (4, ROOT_CBV_SPACE, u32::from(SLOT_TABLES)),  // table_lists : t252, space1
+            (4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS)),  // view_shifts : t253, space1
+            (1, SAMPLER_SPACE, 0),                        // decal_sampler : s0, space0
+        ];
+        let mut psv = words(&[0, bound.len() as u32, 16]);
+        for (kind, space, register) in bound {
+            psv.extend(words(&[kind, space, register, register]));
+        }
+        // The program header (cs_6_6, 7 dwords in all), then the bitcode's magic alone.
+        let mut dxil = words(&[0x0005_0066, 7]);
+        dxil.extend(b"DXIL");
+        dxil.extend(words(&[0x106, 16, 4]));
+        dxil.extend([0x42, 0x43, 0xC0, 0xDE]);
+
+        let (first, second) = (0x28, 0x28 + 8 + dxil.len());
+        let total = second + 8 + psv.len();
+        let mut out = b"DXBC".to_vec();
+        out.extend([0; 16]); // the digest: `load` sets it
+        out.extend(words(&[1, total as u32, 2, first as u32, second as u32]));
+        for (name, part) in [(b"DXIL", &dxil), (b"PSV0", &psv)] {
+            out.extend(name);
+            out.extend(words(&[part.len() as u32]));
+            out.extend(part);
+        }
+        assert_eq!(out.len(), total);
+        out
+    }
+
+    /// The decal program's console layout as the replacement's header gives it: table 0 at
+    /// user-data dword 4, table 1 at 5, both holding views.
+    fn decal_program() -> NativeProgram {
+        let table = |slot: u8| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4 + slot,
+            slot,
+        };
+        let view = |slot: u8| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 4 + slot,
+            slot,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 64,
+            layout: vec![table(0), table(1)],
+            used: vec![view(0), view(1)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 9 << 1, threads: [64, 1, 1] }),
+            code: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_decal_resolve_interface_declares_its_group_base_strides_and_sampler() {
+        let f = read_interface(&sources().join(format!("{DECALS}.compute.interface"))).expect("a usable interface");
+        assert_eq!(f.group_base, Some(8));
+        assert!(f.strides);
+        assert_eq!(f.samplers, [([0x92, 0x00c0_0000, 0x1450_0000, 0], false)]);
+    }
+
+    /// The same container with and without the committed `.interface`, through the folder's reader.
+    #[test]
+    fn the_decal_replacement_is_used_without_a_translation_only_with_its_interface() {
+        let folder = Folder::new("decal-interface");
+        let native = decal_program();
+        std::fs::write(folder.0.join(format!("{DECALS}.compute.dxil")), decal_container()).unwrap();
+        let sidecar = folder.0.join(format!("{DECALS}.compute.interface"));
+        let key = (DECALS.to_owned(), "compute");
+        let host = |files: &HashMap<(String, &'static str), File>| {
+            interface_from_layout(&files[&key], DECALS, "compute", &native)
+        };
+
+        // Missing: the container loads, so nothing is refused, yet it cannot be used.
+        let files = read(&folder.0).unwrap();
+        assert!(files.contains_key(&key), "the container itself is usable");
+        assert!(files[&key].interface.is_none());
+        assert!(host(&files).is_none(), "no interface to bind the replacement with");
+
+        // Present: an interface that declares everything the replacement binds.
+        std::fs::copy(sources().join(format!("{DECALS}.compute.interface")), &sidecar).unwrap();
+        let files = read(&folder.0).unwrap();
+        let made = host(&files).expect("an interface from the layout and the file");
+        for b in &files[&key].bindings {
+            assert!(declared(&made, b, b.lower), "{b} is not declared: {}", interface(&made));
+        }
+        assert!(made.root_srvs.contains(&SLOT_STRIDES));
+        assert!(
+            made.user_data
+                .iter()
+                .any(|u| u.index == 8 && u.root == RootType::Other(USER_GROUP_BASE)),
+            "the first group at dword 8: {}",
+            interface(&made)
+        );
+
+        // Malformed: refused, as good as missing.
+        std::fs::write(&sidecar, "user 8 group-base\nstride\n").unwrap();
+        assert!(host(&read(&folder.0).unwrap()).is_none());
+
+        // Removed again.
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(host(&read(&folder.0).unwrap()).is_none());
+    }
+
+    /// Why a sidecar of `dir` would be refused or do nothing.
+    fn sidecar_faults(dir: &Path) -> (usize, Vec<String>) {
+        let mut seen = 0;
+        let mut faults = Vec::new();
+        for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            let name = path.file_name().unwrap().to_str().expect("a Unicode name").to_owned();
+            let suffix = match path.extension().and_then(|e| e.to_str()) {
+                Some("views") => ".views",
+                Some("interface") => ".interface",
+                _ => continue,
+            };
+            seen += 1;
+            if key(&name, suffix).is_none() {
+                faults.push(format!("{name}: misnamed"));
+            }
+            if !path.with_extension("hlsl").is_file() {
+                faults.push(format!("{name}: no .hlsl beside it"));
+            }
+            let parsed = if suffix == ".views" {
+                views(&path).map(|_| ())
+            } else {
+                read_interface(&path).and_then(|f| {
+                    let empty = f.group_base.is_none() && !f.strides && f.samplers.is_empty();
+                    if empty { Err("it declares nothing".to_owned()) } else { Ok(()) }
+                })
+            };
+            if let Err(why) = parsed {
+                faults.push(format!("{name}: {why}"));
+            }
+        }
+        faults.sort();
+        (seen, faults)
+    }
+
+    #[test]
+    fn every_views_and_interface_file_parses_and_has_its_source() {
+        let (seen, faults) = sidecar_faults(&sources());
+        assert!(seen > 0, "no sidecar found in {}", sources().display());
+        assert!(faults.is_empty(), "shaders/replace:\n{}", faults.join("\n"));
+    }
+
+    #[test]
+    fn the_sidecar_audit_finds_orphans_bad_names_and_bad_lines() {
+        let folder = Folder::new("sidecar-audit");
+        for (name, text) in [
+            ("0000000000000001.compute.hlsl", ""),
+            ("0000000000000001.compute.views", "0 0 8 positions\nheap\n"),
+            ("0000000000000001.compute.interface", "strides\n"),
+            ("0000000000000002.compute.interface", "strides\n"),
+            ("0000000000000003.compute.hlsl", ""),
+            ("0000000000000003.compute.views", "0 0 7\n"),
+            ("0000000000000003.compute.interface", "sampler 1 0 0 0 0\n"),
+            ("0000000000000004.compute.hlsl", ""),
+            ("0000000000000004.compute.interface", "# nothing\n"),
+            ("BAD.compute.hlsl", ""),
+            ("BAD.compute.interface", "strides\n"),
+        ] {
+            std::fs::write(folder.0.join(name), text).unwrap();
+        }
+        let (seen, faults) = sidecar_faults(&folder.0);
+        assert_eq!(seen, 7);
+        let expected = [
+            "0000000000000002.compute.interface: no .hlsl",
+            "0000000000000003.compute.interface: line 1: sampler 1",
+            "0000000000000003.compute.views: line 1: dword 7",
+            "0000000000000004.compute.interface: it declares nothing",
+            "BAD.compute.interface: misnamed",
+        ];
+        assert_eq!(faults.len(), expected.len(), "{faults:?}");
+        for (fault, start) in faults.iter().zip(expected) {
+            assert!(fault.starts_with(start), "{fault:?} should start with {start:?}");
+        }
     }
 }
