@@ -547,6 +547,9 @@ pub(crate) fn second() {
     if LOW_RAM.swap(low, Ordering::Relaxed) != low {
         tracing::info!(low, "host memory: RAM headroom {}", if low { "low" } else { "recovered" });
     }
+    // Idle GPU detile scratch arenas past the warm reserve go back to the
+    // card heaps (all of them while the card is over its budget).
+    crate::detile_gpu::trim_idle();
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

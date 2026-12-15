@@ -9683,12 +9683,22 @@ impl Host {
         let mut seen_at: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // Each op's textures, resolved once, in op order.
         let mut steps: Vec<crate::mips::Step> = Vec::with_capacity(ops.len());
         for (k, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
+                    if let Some(i) = find(&mut seen, &mut seen_at, into) {
+                        steps.push(crate::mips::Step { op: k, from: None, into: i });
+                    }
+                }
+                // A compute detile into scratch, then a copy into `into`:
+                // for the waves, an upload like the one above.
+                Op::GpuUpload { into, prepared, .. } => {
+                    buffers.push(prepared.raw.clone());
+                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     if let Some(i) = find(&mut seen, &mut seen_at, into) {
                         steps.push(crate::mips::Step { op: k, from: None, into: i });
                     }
@@ -9721,8 +9731,28 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&std::mem::take(&mut barriers));
                     }
-                    for step in &steps[wave.steps.clone()] {
+                    // Only the compute detiles' private scratch writes move
+                    // (`crate::detile_gpu::record_wave`); every texture copy
+                    // keeps its place in the wave.
+                    let detile = |step: &crate::mips::Step| match &ops[step.op] {
+                        Op::GpuUpload { prepared, .. } => Some(prepared),
+                        _ => None,
+                    };
+                    crate::detile_gpu::record_wave(&list, &steps[wave.steps.clone()], detile, |step| {
                         match &ops[step.op] {
+                            Op::GpuUpload { prepared, subresource, .. } => {
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[step.into].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&prepared.output),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
                             Op::Upload { buffer, copies, .. } => {
                                 for &(subresource, footprint) in copies {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -9739,7 +9769,7 @@ impl Host {
                                 }
                             }
                             Op::Copy { subresources, .. } => {
-                                let Some(f) = step.from else { continue };
+                                let Some(f) = step.from else { return };
                                 for &(source, destination) in subresources {
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[step.into].texture),
@@ -9756,7 +9786,7 @@ impl Host {
                             }
                             Op::Shows { .. } => {}
                         }
-                    }
+                    });
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
@@ -9792,6 +9822,17 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_uploads(buffers);
+        // The GPU detiles' scratch arenas, each once: the hold keeps its
+        // arena out of reuse until this submission has finished.
+        let (gpu_holds, _) = once_each(
+            gpu_holds,
+            |(buffer, _)| buffer.as_raw() as usize,
+            // SAFETY: a live buffer.
+            |(buffer, _)| usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX),
+        );
+        for hold in gpu_holds {
+            retire(hold);
+        }
         drop(seen);
         drop(ops);
         drop(shows);
