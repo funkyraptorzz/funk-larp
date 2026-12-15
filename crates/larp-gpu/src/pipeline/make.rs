@@ -3591,10 +3591,11 @@ fn amdxc_range() -> Option<(u64, u64)> {
 }
 
 /// Whether a fault is the driver's compiler crash the guard takes: an access
-/// violation at a null-page address (below 64 KiB), the faulting instruction
-/// inside `amdxc64.dll`, on a guarded worker making a pipeline.
-fn is_guarded_fault(access_violation: bool, address: u64, rip: u64, amdxc: (u64, u64), slot: usize) -> bool {
-    access_violation && address < 0x10000 && rip >= amdxc.0 && rip < amdxc.1 && slot < MAX_SLOTS
+/// violation whose faulting instruction is inside `amdxc64.dll`, on a guarded
+/// worker making a pipeline. (Not restricted to `< 0x10000`: RDNA2 `amdxc64.dll`
+/// also faults on indexed writes off a null pointer such as `0x2000000c`.)
+fn is_guarded_fault(access_violation: bool, _address: u64, rip: u64, amdxc: (u64, u64), slot: usize) -> bool {
+    access_violation && rip >= amdxc.0 && rip < amdxc.1 && slot < MAX_SLOTS
 }
 
 /// First-chance handler: any fault but [`is_guarded_fault`] goes on to the
@@ -5681,13 +5682,14 @@ mod compiler_guard_tests {
     }
 
     #[test]
-    fn only_a_null_page_fault_inside_amdxc64_on_a_guarded_worker_is_caught() {
+    fn only_an_access_violation_inside_amdxc64_on_a_guarded_worker_is_caught() {
         let rip = AMDXC.0 + 0x861b9f;
         assert!(is_guarded_fault(true, 0x8, rip, AMDXC, 0));
         assert!(is_guarded_fault(true, 0xfff8, AMDXC.1 - 1, AMDXC, 63));
-        // not an access violation, past the null page, outside the module, no slot
+        // Indexed write off a null pointer (e.g. RDNA2 amdxc64.dll+0xd5aab0 writing 0x2000000c).
+        assert!(is_guarded_fault(true, 0x2000_000c, AMDXC.0 + 0xd5aab0, AMDXC, 0));
+        // not an access violation, outside the module, no slot
         assert!(!is_guarded_fault(false, 0x8, rip, AMDXC, 0));
-        assert!(!is_guarded_fault(true, 0x10000, rip, AMDXC, 0));
         assert!(!is_guarded_fault(true, 0x8, AMDXC.0 - 1, AMDXC, 0));
         assert!(!is_guarded_fault(true, 0x8, AMDXC.1, AMDXC, 0));
         assert!(!is_guarded_fault(true, 0x8, rip, AMDXC, 64));
