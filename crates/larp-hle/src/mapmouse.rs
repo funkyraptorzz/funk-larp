@@ -199,17 +199,16 @@ fn ptr_ok(at: u64) -> bool {
 }
 
 /// Convert the centered authored stage into the map camera's output pixels.
-/// The stage lies in the output as the plane is shown: at its own aspect,
-/// with bars where the output's differs.
+/// Restored to v1.5.5 linear scaling so ultrawide (3440x1440) map hover
+/// coordinates stay aligned with the on-screen cursor.
 fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
     let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
     let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
     let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
-    let [left, top, width, height] = larp_gpu::planes::fit_area(output, stage);
     [
-        (point[0] * scale + ox) / sw * width * output.0 as f32 + left * output.0 as f32,
-        (point[1] * scale + oy) / sh * height * output.1 as f32 + top * output.1 as f32,
+        (point[0] * scale + ox) * output.0 as f32 / sw,
+        (point[1] * scale + oy) * output.1 as f32 / sh,
     ]
 }
 
@@ -1259,12 +1258,13 @@ mod tests {
     }
 
     #[test]
-    fn a_centred_stage_maps_into_the_middle_of_an_ultrawide_or_16_10_output() {
+    fn a_centred_stage_maps_linearly_to_output_pixels() {
         let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
         let stage = (3840, 2160);
-        assert!(near(map_stage_to_output([0.0, 0.0], stage, (3440, 1440)), [440.0, 0.0]));
-        assert!(near(map_stage_to_output([3840.0, 2160.0], stage, (5120, 1440)), [3840.0, 1440.0]));
-        assert!(near(map_stage_to_output([0.0, 0.0], stage, (2880, 1800)), [0.0, 90.0]));
+        assert!(near(map_stage_to_output([0.0, 0.0], stage, (3440, 1440)), [0.0, 0.0]));
+        assert!(near(map_stage_to_output([3840.0, 2160.0], stage, (3440, 1440)), [3440.0, 1440.0]));
+        assert!(near(map_stage_to_output([3840.0, 2160.0], stage, (5120, 1440)), [5120.0, 1440.0]));
+        assert!(near(map_stage_to_output([0.0, 0.0], stage, (2880, 1800)), [0.0, 0.0]));
         assert!(near(map_stage_to_output([3840.0, 2160.0], stage, (1920, 1080)), [1920.0, 1080.0]));
         assert!(near(map_stage_to_output([1920.0, 1080.0], (5184, 2160), (3000, 1250)), [1500.0, 625.0]));
     }
