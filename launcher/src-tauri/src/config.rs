@@ -360,6 +360,7 @@ pub const FIELDS: &[Field] = &[
     hint(opt(4, "kept_mips_mb", "Texture retention", "Keep texture mip levels in memory. Default is 512 MiB.", &["default", "512", "1024", "2048"], "default"), "In MiB. Default is 512."),
     hint(opt(4, "alias_share", "Shared render targets", "Default shares memory on GPUs with less than 10 GB.", &["default", "off", "on"], "default"), "Default enables sharing below 10 GB of VRAM."),
     opt(4, "shader_wait", "Pipeline wait", "Finish pipeline preparation before play or skip the wait.", &["full", "skip"], "full"),
+    hint(opt(4, "warm_mode", "Startup shader warm-up", "Selective compiles the pipelines a draw is known to need at startup. All compiles the whole catalog once up front.", &["selective", "all"], "selective"), "All makes the first launch much longer."),
     opt(4, "hot_pipelines", "Startup pipelines", "Limit the number of frequently used pipelines loaded at startup.", &["default", "0", "2000", "4000", "8000"], "default"),
     opt(4, "bg_prewarm", "Background prewarm", "Prepare additional pipelines in the background.", TOGGLE, "off"),
     opt(4, "bg_prewarm_threads", "Prewarm workers", "Limit CPU workers used during background preparation.", &["1", "2", "3", "4"], "2"),
@@ -1013,6 +1014,24 @@ mod tests {
         assert!(accepts(field("dlss_sharpener").unwrap(), "rcas"));
         assert!(!accepts(field("dlss_sharpener").unwrap(), "fxaa"));
         assert!(!accepts(field("shader_prep").unwrap(), "slow"));
+    }
+
+    #[test]
+    fn the_play_page_switches_take_only_their_two_values() {
+        // The Play page writes these keys straight through `set_setting`.
+        let script = include_str!("../../../scripts/launch-funk.ps1");
+        let defaults = script_defaults(script);
+        for (key, values) in [
+            ("shader_wait", ["full", "skip"]),
+            ("warm_mode", ["selective", "all"]),
+        ] {
+            let f = field(key).unwrap();
+            assert_eq!(f.file, FileKind::Options, "{key}");
+            assert_eq!(f.values, values, "{key}");
+            assert_eq!(defaults[key], values[0], "{key}");
+            assert!(!accepts(f, "bogus"), "{key}");
+        }
+        assert!(script.contains("$env:LARP_WARM = 'all'"));
     }
 
     #[test]

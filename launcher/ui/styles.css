@@ -111,6 +111,15 @@ option{background:var(--field);color:var(--text)}
 .preset select{padding-left:38px;height:48px;font-weight:500}
 .preset>.i:first-child{left:12px;width:18px}
 
+/* Play-page switches: hairline segmented pills, same height as PLAY */
+.actions{flex-wrap:wrap}
+.seg{display:inline-flex;height:48px;padding:3px;gap:2px;border:1px solid var(--line2);border-radius:2px;background:#131b22}
+.seg button{min-height:0;height:100%;padding:0 14px;border:0;border-radius:1px;color:var(--muted);font-weight:550;letter-spacing:.01em}
+.seg button:enabled:hover{background:#1b2530;color:var(--text)}
+.seg button[aria-checked="true"]{background:var(--field);color:var(--text);box-shadow:inset 0 -2px 0 var(--a)}
+.seg button[aria-checked="true"]:enabled:hover{background:var(--field)}
+.modenote{margin-top:12px;font-size:13px;color:#a9b8c6;max-width:min(100%,920px)}
+
 /* Home: two flush panes on one hairline */
 .home{display:grid;grid-template-columns:1.04fr 1fr}
 .home>section{padding:clamp(18px,3vh,38px) var(--pad) clamp(14px,2.4vh,32px);min-width:0}
@@ -255,7 +264,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:14p
  .hero{min-height:238px}
  .word{width:258px}
  #scene{width:52%}
- .play,.preset select{height:41px}
+ .play,.preset select,.seg{height:41px}
  .play{width:115px}
  .preset{width:145px}
  .preset select{padding-left:10px}
@@ -279,7 +288,9 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg);padding:14p
  .word{width:206px}
  .motion{top:105px;bottom:auto}
  .status{margin:12px 0 16px}
- .play,.preset{flex:1}
+ .play,.preset,.seg{flex:1}
+ .seg button{flex:1;padding:0 8px}
+ .modenote{font-size:12px}
  .tools{gap:5px}
  .save time{order:1;width:100%;margin-left:25px}
  .tabs{gap:20px}

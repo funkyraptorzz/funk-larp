@@ -175,6 +175,7 @@ document.addEventListener('click',async e=>{
  case 'export':{const r=await call('export_ini',{file:arg});if(r.ok&&r.value)toast('Saved '+r.value);break}
  case 'defaults':modal('Reset settings?','<p>Return every setting shown in the five groups to its default. Comments and other keys stay, and both files are backed up.</p>',btn('setdefaults','Reset settings','','primary'),'Cancel');break;
  case 'setdefaults':dlg.close();change('reset_settings',{},'Settings reset');break;
+ case 'mode':{const [key,value]=arg.split(':');if((S.snap.settings.values[key]??fieldOf(key)?.default)!==value)change('set_setting',{key,value});break}
  case 'preset':change('apply_preset',{id:arg},'Preset applied');break;
  case 'profile':change('apply_graphics_profile',{id:arg},v=>v&&v.length?`Profile applied · skipped on this build: ${v.join(', ')}`:'Profile applied');break;
  case 'shortcut':{

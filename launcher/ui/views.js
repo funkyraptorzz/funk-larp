@@ -103,12 +103,32 @@ function hardware(){
  ]
 }
 
+// The two Play-page switches: each option's label, its line in the live note, and its tooltip.
+const modes=[
+ {key:'shader_wait',label:'Play mode',opts:[
+  ['full','Strict','Strict (activity.wtf): zero skipped draws, waits for late shaders','Waits for every pipeline before drawing with it. Nothing is skipped or popped in. shader_wait = full'],
+  ['skip','Relaxed','Relaxed: skips blocking shader waits for smooth driving (1-frame pop-in possible)','Never blocks a frame on a late shader. An object can be missing for a frame while it compiles in the background. shader_wait = skip']]},
+ {key:'warm_mode',label:'Shader warm-up',opts:[
+  ['selective','Fast 5k','Fast warm-up (~2 min first launch)','Compiles the core startup shaders a draw is known to need. Fastest first launch. warm_mode = selective'],
+  ['all','Full 90k','Full warm-up (compiles all ~90k shaders once up front)','Compiles the whole shader catalog once up front, so driving has the fewest late compiles. Much longer first launch. warm_mode = all']]}
+];
+const modeValue=m=>{const f=fieldOf(m.key);return S.snap.settings.values[m.key]??f?.default??m.opts[0][0]};
+function modeSwitch(m){
+ if(!fieldOf(m.key))return'';
+ const v=modeValue(m),lock=lockReason(m.key);
+ return `<span class="seg" role="radiogroup" aria-label="${esc(m.label)}">${m.opts.map(([value,label,,tip])=>`<button role="radio" aria-checked="${value===v}" data-do="mode:${esc(m.key)}:${esc(value)}" title="${esc(lock||m.label+' · '+tip)}" ${lock?'disabled':''}>${esc(label)}</button>`).join('')}</span>`
+}
+function modeNote(){
+ const parts=modes.filter(m=>fieldOf(m.key)).map(m=>{const v=modeValue(m);return(m.opts.find(o=>o[0]===v)||[])[2]}).filter(Boolean);
+ return parts.length?`<p class="modenote" aria-live="polite">${esc(parts.join(' · '))}</p>`:''
+}
 function launchInfo(){
  const s=S.snap,st=status(),set=s.settings;
  const names=Object.fromEntries(set.presets.map(p=>[p.id,p.label]));
  const presets=[...set.presets.map(p=>p.id),'custom'];
  return `<div class="row status"><span class="dot ${st.bad?'error':''}"></span>${esc(st.text)}${st.fix?btn(st.fix[0],st.fix[1],'','link fix'):''}<span class="divider"></span>${select('console','Console profile',['series-x','series-s'],set.console,pretty,'console',s.running)}</div>
- <div class="row"><button class="primary play" data-do="play" title="Play (Enter)" ${s.running||S.busy?'disabled':''}>${icon('play')}${s.running?'PLAYING':'PLAY'}</button><button class="prepare" data-do="prepare" title="Compile the game's shaders now, so the first launch does not stall" ${s.running||S.busy||!s.root||!s.game_ok?'disabled':''}>${icon('layers')}Prepare Shaders</button>${select('preset','Active preset',presets,set.preset,x=>names[x]||'Custom','preset',s.running||!s.root)}</div>`
+ <div class="row actions"><button class="primary play" data-do="play" title="Play (Enter)" ${s.running||S.busy?'disabled':''}>${icon('play')}${s.running?'PLAYING':'PLAY'}</button><button class="prepare" data-do="prepare" title="Compile the game's shaders now, so the first launch does not stall" ${s.running||S.busy||!s.root||!s.game_ok?'disabled':''}>${icon('layers')}Prepare Shaders</button>${select('preset','Active preset',presets,set.preset,x=>names[x]||'Custom','preset',s.running||!s.root)}${modes.map(modeSwitch).join('')}</div>
+ ${modeNote()}`
 }
 function home(){
  const s=S.snap,save=s.last_save;
