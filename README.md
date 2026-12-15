@@ -1,12 +1,11 @@
-# funk-larp — Smoothness & Hybrid-CPU Fork of `larp`
-
-> [!WARNING]
-> **Ray-traced local shadows on Medium, High or Ultra are still broken indoors:** lamp shadows inside buildings show small blocky stair steps. Outdoor and sun shadows are fine. Set **Ray-traced local shadows** to **Low** (F10 > Shadows) for now.
+# Funk 2 (`funk-larp` v1.6.0)
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dvuUxj8F7)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Funk-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/funkyraptorz)
 
-> **Join the community on Discord:** https://discord.gg/dvuUxj8F7 — this is the official community everyone should join for builds, troubleshooting, settings, and updates!
+> **Join the community on Discord:** https://discord.gg/dvuUxj8F7 — builds, troubleshooting, settings, and updates.
+> **Support development on Ko-fi:** https://ko-fi.com/funkyraptorz
 
 **FUNK** is an open-source, community-merged fork of [`larp`](https://github.com/larpcity/larp) (rebased onto **LarpCity `v1.2.6-rc.1`**) focused on **flat frame pacing, zero stutter, rock-solid visuals, long-session memory stability, and modern hybrid/multi-core CPU utilization**.
 
@@ -54,7 +53,7 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
   - **RDNA2 ISA & tiled shadow shader fixes** (`LarpCity PR #2095` & `PR #2586`): fixes `v_interp_*_f16` `omod`/`clamp`/high-half lowering, bitwise `abs`/`neg`, `v_cvt_rpi_i32_f32` rounding, `image_get_lod`, and puts all 10 tiled shadow + hair shadow shaders into exact `LanePairs` on 32-lane NVIDIA.
   - Full stock global `uav_barrier()` before and after `BuildRaytracingAccelerationStructure`, with `rt_fast_build = off` and experimental copy-queue flags opt-in only.
   - Upstream **LarpCity `v1.2.6-rc.1`** stability fixes: sparse tile unmaps ordered after copy-queue writes (`#2378`), enhanced barrier sync/access validation (`#2389`), Streamline FG reprojection/history resets (`#590`), lock-free readbacks seqlock fix (`#1774`), full block scan when sizing packed RT index buffers (`#2282`), held fence ref safety (`#3033`), and spatial audio COM fallback (`#3179`).
-  - Complete `bin\shader-replace\` bundle (86 `.dxil` + 64 `.views` + 5 `.interface`) fixing reflective indoor floors and enabling full host DXR.
+  - Complete `bin\shader-replace\` bundle (95 `.dxil` + 64 `.views` + 6 `.interface`, plus `heap-2097152\` and `nvidia-od\`) fixing reflective indoor floors, projected decals, indoor local RT shadows, and full host DXR.
 - **Opt-in Native Ultrawide & 16:10 Support**: native `2560x1600` / `2880x1800` / `3840x2400` (16:10) and `2560x1080` / `3440x1440` / `3840x1600` (21:9) / `5120x1440` (32:9) presets in F10 → Resolution, `options.ini`, and `play-ultrawide.cmd`, with automatic UI pool sizing, F10 HUD placement/scale, and opt-in `virtual_hud = on`.
 - **Opt-in experiments** in `options.ini` / env: `rt_fast_build` (`off`/`tlas`/`dynamic`/`all`), `f16_native`, `interp_high_half`, `LARP_DIRECT_COPY_KB`, `LARP_EARLY_COPY_KICK`.
 
@@ -62,7 +61,9 @@ FUNK combines **LarpCity `v1.2.6-rc.1`** (100% of `v1.2.5` + all 17 reviewed `v1
 
 ## Quick Start (Release ZIP)
 
-1. **Unzip** `funk-larp-v1.6.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`).
+1. **Unzip** `funk-larp-v1.6.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`) and double-click **`funk-launcher.exe`** (Funk 2 Launcher).
+   - Inside **Funk 2 Launcher**, download required and optional runtime DLLs in 1 click (including `nvngx_latewarp.dll` for NVIDIA Reflex 2 Frame Warp), pick a 1-click graphics profile, import saves safely from other forks, or launch straight into the game.
+   - *First launch note:* First launch compiles the full shader catalog once so driving stays smooth — let it finish, and every launch after that is ~43-45 seconds (and future updates carry your cache forward).
    - *Migrating existing saves:* **FUNK auto-detects your saves from other LARP forks.** On first launch, `launch-funk.ps1` checks `%APPDATA%\larp\data` and `%APPDATA%\vodka\data` for an existing `7952987A` folder and offers to copy it into FUNK — a one-step, non-destructive import that never touches or deletes the original. Just answer `y` at the prompt; no recompile or manual copying needed.
      - To copy manually, copy your `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\` (that is `C:\Users\<your username>\AppData\Roaming\funk-larp\data\7952987A\` — press `Win+R`, type `%APPDATA%\funk-larp\data` and press Enter to open it directly).
      - **Copy the entire `7952987A` folder, not just the save files.** Besides your saves it holds your in-game settings and the EULA / health-warning acceptance, so a full copy keeps your settings and skips the repeated epilepsy warning and first-run screens. Close the game before copying, and back up the destination folder first if it already exists.

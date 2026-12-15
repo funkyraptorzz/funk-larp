@@ -144,10 +144,9 @@ extern "system" fn license_for_package_async(
     license_for(ours, block)
 }
 /// The store ids of add-ons the user owns on their console account
-/// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
-/// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade, or `9PLVSSH8849X`, the
-/// Vice City Pack). Not set: none. Only durables named here get a valid
-/// licence; nothing is granted by pattern or to every id asked.
+/// (`LARP_OWNED`: comma-separated store ids). Not set: none. Only durables
+/// named here get a valid licence; nothing is granted by pattern or to
+/// every id asked.
 fn owned_ids() -> &'static [String] {
     static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OWNED.get_or_init(|| {
