@@ -20009,7 +20009,12 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    // Legacy `ResourceBarrier` and enhanced `Barrier` (op 45) calls alike:
+    // missing the latter widened a hang between two enhanced barriers to the
+    // whole list (`0..46`).
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -21825,5 +21830,35 @@ mod card_const_tests {
         assert_eq!(spare.give(99, CARD_CONST_FIRST, CARD_CONST_SPARE_MOST), Some(99));
         assert_eq!(spare.take(CARD_CONST_FIRST), None);
         assert!(spare.take(CARD_CONST_FULL).is_some());
+    }
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::in_flight;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn enhanced_and_legacy_barriers_both_bound_the_window() {
+        // List 24 at the chain-link gate: 46 commands, enhanced barriers at
+        // 37 and 40, stopped with 39 done.
+        let mut history = vec![D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED; 46];
+        history[37] = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        history[40] = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        history[38] = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        let markers = [(38, "draw x".to_string())];
+        let text = in_flight(&history, &markers, 39);
+        assert!(text.starts_with(", commands 38..40 between its barriers:"), "{text}");
+        assert!(text.contains("command 39 (op "), "{text}");
+        assert!(text.contains(": draw x"), "{text}");
+        assert!(!text.contains("command 40 "), "{text}");
+
+        // Legacy barriers still bound it, and the two kinds mix.
+        history[37] = D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+        assert!(in_flight(&history, &markers, 39).starts_with(", commands 38..40 "));
+
+        // No barriers at all: the whole list.
+        let plain = vec![D3D12_AUTO_BREADCRUMB_OP_DISPATCH; 46];
+        assert!(in_flight(&plain, &[], 39).starts_with(", commands 0..46 "));
     }
 }

@@ -1864,7 +1864,8 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 /// there ([`compute`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("LARP_TRANSITION_RUNS"));
+    let enabled = textures.len() > 1
+        && *RUNS.get_or_init(|| transition_runs_asked(std::env::var_os("LARP_TRANSITION_RUNS").as_deref()));
     let runs = subresource_runs(textures, enabled);
     let textures = runs.as_ref();
     // SAFETY: a plain query of a live list.
@@ -1924,8 +1925,18 @@ fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
     extended.then_some(joined)
 }
 
+/// Whether [`subresource_runs`] joins entries: only where
+/// `LARP_TRANSITION_RUNS` (`value`) is `1` or `on`. Off by default: with
+/// it on, list 24 at the open world's chain-link gate hung the GPU
+/// (`0x887A0006`, stopped between two enhanced barriers) every time, and
+/// with it `0` never.
+fn transition_runs_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_TRANSITION_RUNS", value, &["0", "1", "off", "on"])
+        .is_some_and(|w| w == "1" || w == "on")
+}
+
 /// `textures` with each run of [`adjacent_transition`]s one entry
-/// (`LARP_TRANSITION_RUNS=0` keeps every entry): fewer entries a driver
+/// (only with `LARP_TRANSITION_RUNS=1`: [`transition_runs_asked`]): fewer entries a driver
 /// walks, the same subresources in the same layouts. Borrowed as they are
 /// where nothing joins.
 fn subresource_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
@@ -2866,6 +2877,18 @@ mod tests {
         }
         let slices = [transition(2, 3), transition(2, 4), transition(2, 5)];
         assert_eq!(subresource_runs(&slices, true)[0].sub, [2, 1, 3, 3, 0, 1]);
+    }
+
+    #[test]
+    fn transition_runs_are_off_unless_asked() {
+        use std::ffi::OsStr;
+        assert!(!transition_runs_asked(None));
+        for off in ["", "0", "off", "OFF", "true", "2"] {
+            assert!(!transition_runs_asked(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "On"] {
+            assert!(transition_runs_asked(Some(OsStr::new(on))), "{on:?}");
+        }
     }
 
     #[test]
