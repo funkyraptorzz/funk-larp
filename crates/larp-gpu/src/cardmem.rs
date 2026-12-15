@@ -710,6 +710,33 @@ fn placement_room() -> u64 {
     look.figures.map_or(0, |f| placement_room_since(f, look.placed))
 }
 
+/// Where card memory counts as pressed for optional pools (the GPU detile
+/// scratch arenas): 256 MiB under the target, or the live copy placement
+/// cap ([`may_place_cap`]) if that is lower. Adapted from VODKA v0.7.3.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    f.target().saturating_sub(256 << 20).min(may_place_cap(f.budget))
+}
+
+/// [`compaction_threshold`] without the live RT/resolution inputs: the
+/// placement cap with RT off at 1080p, less the Ray Reconstruction reserve
+/// when `upscaler` is on a card under [`SHARE_UNDER`].
+#[cfg(test)]
+pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
+    let cap = may_place_cap_with_rt(f.budget, false);
+    let cap = if upscaler && f.budget < SHARE_UNDER { reserve_ray_reconstruction(f.budget, cap) } else { cap };
+    f.target().saturating_sub(256 << 20).min(cap)
+}
+
+/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
+/// independent of `LARP_ALIAS_SHARE`, fixed by the first figures there are.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
