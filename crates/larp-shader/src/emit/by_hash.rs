@@ -574,12 +574,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
     let program = super::translated_program(&c).ok();
-    let r = rules(&c);
+    rules_for_parsed(&c, program.as_ref())
+}
+
+/// [`rules_for`] of a container already parsed, `program` its translated program when it
+/// has one (`emit::translated_in`, `.ok()`): the same digest without parsing it again.
+pub fn rules_for_parsed(c: &Container, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
+    let h = hash(c);
+    let r = rules(c);
     rules_digest(
         h,
-        program.as_ref(),
+        program,
         r,
         super::host_uses_wave32(),
         #[cfg(test)]

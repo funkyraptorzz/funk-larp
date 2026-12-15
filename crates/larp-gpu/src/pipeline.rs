@@ -230,6 +230,52 @@ pub(crate) struct Translated {
     /// let go after warm-up ([`shed_dxil`]) and read again on demand
     /// ([`Shader::dxil_bytes`]).
     dxil: Mutex<Option<Arc<[u8]>>>,
+    /// Where that DXIL is read again from once let go, when it came from the shader cache.
+    reload: Option<Reload>,
+}
+
+/// A translation's DXIL as kept in its shader cache entry: read again from there once let
+/// go ([`shed_dxil`]) without parsing or translating anything, and used only if its bytes
+/// are the ones let go (length and BLAKE3), else translated again as before ([`host_code`]).
+#[derive(Clone, Copy)]
+struct Reload {
+    entry: larp_pipeline::CacheKey,
+    len: usize,
+    digest: [u8; 32],
+}
+
+impl Reload {
+    fn of(entry: larp_pipeline::CacheKey, dxil: &[u8]) -> Self {
+        Self { entry, len: dxil.len(), digest: *blake3::hash(dxil).as_bytes() }
+    }
+
+    /// Whether `dxil` is the DXIL this was made of.
+    fn matches(&self, dxil: &[u8]) -> bool {
+        dxil.len() == self.len && blake3::hash(dxil).as_bytes() == &self.digest
+    }
+}
+
+/// Reloads of let-go DXIL in flight, by translation: a caller that asks while another's
+/// reload of the same translation runs waits for it and shares its bytes. An entry lives
+/// only while its reload runs (removed by the first caller done with it), and the bytes
+/// only while a caller holds them: nothing is retained past the reload.
+type ReloadSlot = Arc<OnceLock<Option<Arc<[u8]>>>>;
+static RELOADS: Mutex<Option<HashMap<usize, ReloadSlot>>> = Mutex::new(None);
+
+/// `load`'s bytes for the translation `key`, or those of the reload of it already running.
+fn coalesced_reload(key: usize, load: impl FnOnce() -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+    let slot = {
+        let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(reloads.get_or_insert_with(HashMap::new).entry(key).or_default())
+    };
+    let bytes = slot.get_or_init(load).clone();
+    let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = reloads.as_mut()
+        && map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot))
+    {
+        map.remove(&key);
+    }
+    bytes
 }
 
 impl Translated {
@@ -254,6 +300,7 @@ impl Translated {
             replaced,
             kills: false,
             dxil: Mutex::new(None),
+            reload: None,
         };
         t.store_dxil();
         t
@@ -334,9 +381,29 @@ impl Shader {
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
+        coalesced_reload(std::ptr::from_ref(t) as usize, || self.reload_dxil(t, quad, fallback))
+    }
+
+    /// `t`'s DXIL, let go: read again from its shader cache entry when it came from one and
+    /// the entry still holds those bytes ([`Reload`]), else by the path that first made it
+    /// ([`host_code`]). Not kept.
+    fn reload_dxil(&self, t: &Translated, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
+        if let Some(r) = &t.reload {
+            match crate::shader_cache::reload_dxil(&r.entry) {
+                Some(bytes) if r.matches(&bytes) => return Some(Arc::from(bytes)),
+                found => tracing::debug!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    fallback,
+                    entry_read = found.is_some(),
+                    "shader: DXIL let go after warm-up: its cache entry is gone or changed, translated again"
+                ),
+            }
+        }
         let container = self.bytes_for_translation("DXIL reload")?;
         match host_code(&container, quad) {
-            Ok((host, _)) => Some(Arc::from(host.dxil)),
+            Ok((host, _, _)) => Some(Arc::from(host.dxil)),
             Err(e) => {
                 tracing::warn!(
                     stage = self.stage,
@@ -688,6 +755,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         replaced: false,
         kills: false,
         dxil: Mutex::new(None),
+        reload: None,
     };
     // (no container: never let go, [`Shader::shed_dxil_if_safe_for`])
     t.store_dxil();
@@ -724,17 +792,29 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    let (host, programs) = host_code(container, quad_masked)?;
-    Ok(native_half(host, programs))
+    let (host, programs, entry) = host_code(container, quad_masked)?;
+    // (only what can be let go needs to be found again)
+    let reload = entry.filter(|_| shed_dxil_enabled()).map(|entry| Reload::of(entry, &host.dxil));
+    let mut t = native_half(host, programs);
+    t.reload = reload;
+    Ok(t)
 }
 
-/// The host code of `container` (or its quad mask variant) and its console
-/// programs: [`translate`]'s path, and the one DXIL let go after warm-up is
-/// read again by ([`Shader::dxil_bytes`]), so both give the same bytes.
+/// The host code of `container` (or its quad mask variant), its console
+/// programs, and the shader cache entry the code is kept in when it came from
+/// the cache (not a stripped program's, `postfx`): [`translate`]'s path, and
+/// the one DXIL let go after warm-up is read again by when that entry is gone
+/// ([`Shader::dxil_bytes`]), so both give the same bytes. The container is
+/// parsed and its programs decoded once, here: the cache's key and a
+/// translation on a miss take them from here (`shader_cache::host_shader_parsed`).
+#[allow(clippy::type_complexity)]
 fn host_code(
     container: &[u8],
     quad_masked: bool,
-) -> Result<(larp_shader::emit::HostShader, Vec<larp_shader::NativeProgram>), String> {
+) -> Result<
+    (larp_shader::emit::HostShader, Vec<larp_shader::NativeProgram>, Option<larp_pipeline::CacheKey>),
+    String,
+> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -743,14 +823,14 @@ fn host_code(
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, entry) = if quad_masked {
+        crate::shader_cache::host_shader_parsed(container, &c, &programs, true)?
     } else if let Some(Ok(patched)) = crate::postfx::translate_if_stripped(container, &c, &programs) {
-        patched
+        (patched, None)
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader_parsed(container, &c, &programs, false)?
     };
-    Ok((host, programs))
+    Ok((host, programs, entry))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -776,7 +856,18 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, kills, dxil: Mutex::new(None) }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        kills,
+        dxil: Mutex::new(None),
+        reload: None,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1557,6 +1648,83 @@ mod shed_tests {
         assert_eq!(synthetic.shed_dxil_if_safe(false), None);
         // No quad variant made: nothing to let go.
         assert_eq!(s.shed_dxil_if_safe(true), None);
+    }
+
+    #[test]
+    fn concurrent_reloads_of_one_translation_share_one_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CALLERS: usize = 8;
+        let loads = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(CALLERS);
+        let key = 0x5eed_0001usize;
+        let got: Vec<Arc<[u8]>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        coalesced_reload(key, || {
+                            loads.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            Some(Arc::from(&[9u8, 8, 7][..]))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "simultaneous reloads coalesce");
+        assert!(got.iter().all(|b| Arc::ptr_eq(b, &got[0])), "every caller shares the one reload");
+        // Bounded retention: nothing is kept once the callers are done.
+        assert_eq!(Arc::strong_count(&got[0]), CALLERS);
+        assert!(!RELOADS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&key)));
+        drop(got);
+        // A later reload loads again (nothing cached past the flight).
+        let again = coalesced_reload(key, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::from(&[1u8][..]))
+        });
+        assert_eq!(again.as_deref(), Some(&[1u8][..]));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(Arc::strong_count(&again.unwrap()), 1, "the caller holds the only reference");
+    }
+
+    #[test]
+    fn reload_is_used_only_for_the_bytes_let_go() {
+        let dxil = b"DXBC-translated-bytes".to_vec();
+        let key = larp_pipeline::CacheKey::new(&KeyOnly, b"input");
+        let r = Reload::of(key, &dxil);
+        assert!(r.matches(&dxil));
+        let mut flipped = dxil.clone();
+        flipped[4] ^= 1;
+        assert!(!r.matches(&flipped), "same length, other bytes");
+        assert!(!r.matches(&dxil[..dxil.len() - 1]), "shorter");
+        assert!(!r.matches(&[]), "empty");
+    }
+
+    struct KeyOnly;
+    impl larp_pipeline::Converter for KeyOnly {
+        fn id(&self) -> &'static str {
+            "test.key"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn shed_dxil_without_a_cache_entry_reloads_through_host_code() {
+        if !shed_dxil_enabled() {
+            return;
+        }
+        // No reload entry and a container that does not parse: the legacy path runs and
+        // says so with None, as before (no stale bytes served).
+        let s = shader_with(b"container", vec![7; 64], false);
+        assert_eq!(s.shed_dxil_if_safe(false), Some(64));
+        assert!(s.dxil_bytes(false).is_none());
     }
 
     #[test]

@@ -264,6 +264,40 @@ fn validator_path() -> Option<PathBuf> {
         .or_else(Validator::default_path)
 }
 
+/// What the shader cache keys on of the DLLs in `LARP_DXC_DIR` (None when it is unset): the
+/// size and modification time of its `dxcompiler.dll` and `dxil.dll`, or that one is not
+/// there. Its value (the folder's name) is keyed on as a switch already; this is so a DLL
+/// replaced in place in the same folder translates again instead of reusing what the
+/// one before optimised. Read once per process, without loading either DLL.
+pub fn dxc_dir_fingerprint() -> Option<[u8; 32]> {
+    let dir = std::env::var_os("LARP_DXC_DIR")?;
+    Some(dir_fingerprint(Path::new(&dir)))
+}
+
+fn dir_fingerprint(dir: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for name in ["dxcompiler.dll", "dxil.dll"] {
+        h.update(name.as_bytes());
+        h.update(&[0]);
+        match std::fs::metadata(dir.join(name)) {
+            Ok(m) => {
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                h.update(&[1]);
+                h.update(&m.len().to_le_bytes());
+                h.update(&modified.to_le_bytes());
+            }
+            Err(_) => {
+                h.update(&[0]);
+            }
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 /// One thread's `IDxcOptimizer`: the DXC objects are not to be shared
 /// between threads, and the translation runs on many.
 pub struct Optimizer {
@@ -568,6 +602,27 @@ pub(crate) fn optimise(container: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dxc_dir_fingerprint_follows_dlls_replaced_in_place() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-dxc-fp-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir_fingerprint(&dir);
+        std::fs::write(dir.join("dxcompiler.dll"), b"one").unwrap();
+        let one = dir_fingerprint(&dir);
+        assert_ne!(empty, one, "a DLL appearing changes the fingerprint");
+        assert_eq!(one, dir_fingerprint(&dir), "stable while nothing changes");
+        // Same size, another modification time.
+        let file = std::fs::OpenOptions::new().write(true).open(dir.join("dxcompiler.dll")).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        drop(file);
+        let touched = dir_fingerprint(&dir);
+        assert_ne!(one, touched, "an in-place update with the same size changes it");
+        std::fs::write(dir.join("dxil.dll"), b"validator").unwrap();
+        assert_ne!(touched, dir_fingerprint(&dir), "the validator beside it counts too");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn switch_parses() {
