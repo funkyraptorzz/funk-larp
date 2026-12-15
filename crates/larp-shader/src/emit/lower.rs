@@ -4720,7 +4720,19 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        // A pixel program's helper lane: the reduction over itself alone (its own masked
+        // operand), as `helper_reads_own` does for `v_readfirstlane_b32`. The console's
+        // section runs in every lane of whole-quad mode, helpers included, and every lane
+        // gets the result; the host's wave operations leave helper lanes out and give them
+        // no defined value. The compiler's "next distinct value" loop (the wave's minimum,
+        // then the lanes that hold it advance; out when the minimum is the identity) then
+        // never ends in a helper lane left alone in it: its result is neither its own value
+        // nor the identity, so it neither advances nor leaves. That was `4af5fbd951bb410a`'s
+        // clustered-light walk, a DRED hang with no page fault in every partly covered quad
+        // once the release loop limit was gone. With its own value a helper lane advances
+        // through its own list and leaves. A live lane's result stays what it was.
+        Ok(if prefix.is_none() { self.helper_reads_own(x, r) } else { r })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
