@@ -4,12 +4,33 @@ const $=s=>document.querySelector(s),view=$('#view'),dlg=$('dialog');
 const invoke=(cmd,args)=>window.__TAURI__.core.invoke(cmd,args);
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
 const wordmark=$('.word');
-let wordIntroPending=true;
+// 'pending' until the first render, 'waiting' while the window settles on screen, then 'done'.
+let wordIntro='pending';
 let paused=false,noticeTimer,seen={page:null,tab:null};
 
 wordmark.addEventListener('animationend',e=>{
  if(e.animationName==='word-sheen')wordmark.classList.remove('word-intro')
 });
+// The window is created hidden and shown from setup, so the first render can land
+// before anything is on screen. Wait until the page is visible and two frames have
+// been presented, then a short settle so the eye catches the window first.
+function playWordIntro(){
+ if(wordIntro!=='pending')return;
+ wordIntro='waiting';
+ const go=()=>{
+  wordIntro='done';
+  wordmark.classList.remove('word-pending');
+  if(!hero.hidden&&!reduced.matches&&document.visibilityState==='visible')wordmark.classList.add('word-intro')
+ };
+ if(reduced.matches)return go();
+ const settle=()=>requestAnimationFrame(()=>requestAnimationFrame(()=>setTimeout(go,220)));
+ if(document.visibilityState==='visible')return settle();
+ document.addEventListener('visibilitychange',function shown(){
+  if(document.visibilityState!=='visible')return;
+  document.removeEventListener('visibilitychange',shown);
+  settle()
+ })
+}
 
 function toast(text){clearTimeout(noticeTimer);$('#toast').textContent=text;$('#toast').hidden=false;noticeTimer=setTimeout(()=>$('#toast').hidden=true,4200)}
 // Runs a command and shows its error; `ok` tells a success from a failure.
@@ -32,11 +53,7 @@ function render(){
  if(!S.snap)return;
  const was=hero.hidden,focused=document.activeElement?.dataset?.key,focusAct=document.activeElement?.dataset?.do;
  hero.hidden=S.page!=='home';
- if(wordIntroPending){
-  wordIntroPending=false;
-  wordmark.classList.remove('word-pending');
-  if(!hero.hidden&&!reduced.matches)wordmark.classList.add('word-intro')
- }
+ playWordIntro();
  if(hero.hidden)wordmark.classList.remove('word-intro');
  $('nav').innerHTML=screens.map((s,i)=>`<button data-do="go:${s}" aria-label="${labels[i]}" title="${labels[i]} (Alt+${i+1})" ${s===S.page?'aria-current="page"':''}>${icon(s==='home'?'play':s)}${labels[i]}</button>`).join('');
  $('#footlinks').innerHTML=btn('open:root','Open folder','folder','link',false,'Open folder')+btn('classic','Classic .cmd','cmd','link',false,'Classic .cmd mode')+btn('about','About','info','preview',false,'About and shortcuts');
@@ -286,7 +303,7 @@ reduced.addEventListener('change',e=>{
  await window.__TAURI__.event.listen('checks-changed',async()=>{await refresh();recheck()});
  await refresh();
  if(!S.snap){
-  wordIntroPending=false;
+  wordIntro='done';
   wordmark.classList.remove('word-pending');
   return
  }
