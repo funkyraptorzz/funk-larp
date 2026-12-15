@@ -19,9 +19,14 @@
 //! ([`waited`]) raises the lowered compiler threads back to normal priority
 //! at once, and they stay there while the wait lasts, before in-world
 //! throttling resumes.
+//!
+//! Also the gate every pipeline creation passes right before the driver's
+//! `Create*PipelineState` call ([`admit`]): bulk prewarm creations hold at
+//! most their own share of the driver, so one a draw or dispatch asked for
+//! never queues behind them.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 /// NVIDIA's PCI vendor id, as a DXGI adapter's `VendorId`.
@@ -365,9 +370,410 @@ fn sweep(bulk: bool, changed_state: bool) {
 #[cfg(not(windows))]
 fn sweep(_bulk: bool, _changed_state: bool) {}
 
+/// Whether a draw or dispatch has asked for the pipeline being created: its
+/// `Pending::asked` (`u64::MAX`: not yet), whose address also names the
+/// creation to [`promote`] and [`abandon`].
+#[derive(Clone, Copy)]
+pub(crate) struct Demand<'a>(pub(super) &'a AtomicU64);
+
+impl Demand<'_> {
+    fn key(self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+
+    fn asked(self) -> bool {
+        self.0.load(Ordering::Relaxed) != u64::MAX
+    }
+}
+
+/// How many creations may be in the driver at once: of bulk ones, and of
+/// all. What `total` has over `bulk` is reserved for the demanded ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Budget {
+    bulk: usize,
+    total: usize,
+}
+
+impl Budget {
+    /// Before the workers start (and in tests without them).
+    const UNLIMITED: Budget = Budget { bulk: usize::MAX, total: usize::MAX };
+
+    /// The budget for `workers` pipeline workers. With a ceiling (`cap`, the
+    /// native AMD compiler cap, or `asked`, `LARP_DRIVER_CONCURRENCY`, which
+    /// never passes `cap`), an eighth of it, at least one slot, is reserved
+    /// for demanded creations. Without one, bulk creations have a slot per
+    /// worker, as many as they ever used, and demanded ones are not limited:
+    /// a lower bulk share there is for `LARP_DRIVER_CONCURRENCY` to measure.
+    fn new(workers: usize, cap: Option<usize>, asked: Option<usize>) -> Budget {
+        let ceiling = match (asked, cap) {
+            (Some(asked), Some(cap)) => Some(asked.min(cap)),
+            (asked, cap) => asked.or(cap),
+        };
+        let Some(total) = ceiling.map(|n| n.max(1)) else {
+            return Budget { bulk: workers.max(1), total: usize::MAX };
+        };
+        // (With one slot there is none to reserve: a demanded creation is
+        // the next to have it.)
+        let reserved = if total == 1 { 0 } else { total.div_ceil(8) };
+        Budget { bulk: workers.clamp(1, total - reserved), total }
+    }
+}
+
+/// `LARP_DRIVER_CONCURRENCY`: the most creations in the driver at once, 1 to
+/// 64; anything else leaves the default ([`Budget::new`]).
+fn parse_concurrency(value: Option<&str>) -> Option<usize> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse::<usize>() {
+        Ok(n @ 1..=64) => Some(n),
+        _ => {
+            tracing::warn!(value, "LARP_DRIVER_CONCURRENCY: expected a number from 1 to 64, using the default");
+            None
+        }
+    }
+}
+
+static BUDGET: OnceLock<Budget> = OnceLock::new();
+
+/// Sets the gate's budget for `workers` pipeline workers, and the native AMD
+/// compiler cap where it applies. Called once, before the first one starts.
+pub(super) fn configure(workers: usize, cap: Option<usize>) {
+    let asked = parse_concurrency(std::env::var("LARP_DRIVER_CONCURRENCY").ok().as_deref());
+    let budget = *BUDGET.get_or_init(|| Budget::new(workers, cap, asked));
+    tracing::info!(
+        bulk = budget.bulk,
+        total = (budget.total != usize::MAX).then_some(budget.total),
+        "pipelines: creations in the driver at once (LARP_DRIVER_CONCURRENCY)"
+    );
+}
+
+/// A creation waiting for the driver, or in it (`admitted`).
+struct Entry {
+    ticket: u64,
+    key: usize,
+    demanded: bool,
+    admitted: bool,
+}
+
+struct Entries {
+    next: u64,
+    list: Vec<Entry>,
+}
+
+impl Entries {
+    /// Whether the waiting `ticket` may enter the driver now. A demanded one
+    /// needs only a free slot. A bulk one needs one of the bulk share, goes
+    /// after every demanded one that waits, and with `yields` (the title is
+    /// in play) also stays out while a demanded one is in the driver, whose
+    /// process-wide lock it would contend for.
+    fn admissible(&self, ticket: u64, budget: Budget, yields: bool) -> bool {
+        let count = |f: fn(&Entry) -> bool| self.list.iter().filter(|e| f(e)).count();
+        if count(|e| e.admitted) >= budget.total {
+            return false;
+        }
+        if self.list.iter().any(|e| e.ticket == ticket && e.demanded) {
+            return true;
+        }
+        count(|e| e.admitted && !e.demanded) < budget.bulk
+            && count(|e| !e.admitted && e.demanded) == 0
+            && !(yields && count(|e| e.admitted && e.demanded) > 0)
+    }
+}
+
+/// The driver's admission gate ([`admit`]).
+///
+/// It cannot deadlock: a slot is held only for the driver's own call, whose
+/// thread takes no other lock or translation of ours meanwhile, and whatever
+/// keeps a creation out is one in the driver, or a demanded one that enters
+/// first. Each that leaves wakes the waiting ones.
+struct Gate {
+    entries: Mutex<Entries>,
+    changed: Condvar,
+}
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate { entries: Mutex::new(Entries { next: 0, list: Vec::new() }), changed: Condvar::new() }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Entries> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits until the creation may enter the driver; it is in until the
+    /// result drops.
+    fn admit(&self, demand: Demand, budget: Budget, yields: impl Fn() -> bool) -> Admitted<'_> {
+        let mut entries = self.lock();
+        let ticket = entries.next;
+        entries.next += 1;
+        // Read under the lock: an ask from here on finds the entry ([`Gate::promote`]).
+        entries.list.push(Entry { ticket, key: demand.key(), demanded: demand.asked(), admitted: false });
+        let mut began = None;
+        while !entries.admissible(ticket, budget, yields()) {
+            began.get_or_insert_with(Instant::now);
+            entries = self.changed.wait(entries).unwrap_or_else(|e| e.into_inner());
+        }
+        let mut demanded = false;
+        if let Some(entry) = entries.list.iter_mut().find(|e| e.ticket == ticket) {
+            entry.admitted = true;
+            demanded = entry.demanded;
+        }
+        drop(entries);
+        if let Some(began) = began {
+            if demanded {
+                // A bulk one may have waited only for this one to enter.
+                self.changed.notify_all();
+            }
+            let [waits, us] = &WAITS[usize::from(demanded)];
+            waits.fetch_add(1, Ordering::Relaxed);
+            us.fetch_add(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        Admitted { gate: self, ticket }
+    }
+
+    /// A draw or dispatch asked for the pipeline (its `asked` is set
+    /// already): its creation, if it waits here or is in the driver, counts
+    /// as demanded from now on.
+    fn promote(&self, key: usize) {
+        let mut changed = false;
+        for entry in self.lock().list.iter_mut().filter(|e| e.key == key && !e.demanded) {
+            entry.demanded = true;
+            changed = true;
+        }
+        if changed {
+            self.changed.notify_all();
+        }
+    }
+
+    fn remove(&self, gone: impl Fn(&Entry) -> bool) {
+        self.lock().list.retain(|e| !gone(e));
+        self.changed.notify_all();
+    }
+}
+
+/// A creation in the driver: its slot is free again once this drops.
+#[must_use]
+pub(super) struct Admitted<'a> {
+    gate: &'a Gate,
+    ticket: u64,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        self.gate.remove(|e| e.ticket == self.ticket);
+    }
+}
+
+static GATE: Gate = Gate::new();
+
+/// Creations that waited at the gate and their microseconds: bulk, demanded.
+static WAITS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// [`WAITS`] for the log: how many waited and their milliseconds, of the
+/// demanded creations or of the bulk ones.
+pub(super) fn gate_waits(demanded: bool) -> (u64, u64) {
+    let [waits, us] = &WAITS[usize::from(demanded)];
+    (waits.load(Ordering::Relaxed), us.load(Ordering::Relaxed) / 1_000)
+}
+
+/// Waits for a slot in the driver, for a creation whose shaders are all
+/// translated and described: take it right before `Create*PipelineState`
+/// and drop it right after, never over a translation or a file.
+pub(super) fn admit(demand: Demand) -> Admitted<'static> {
+    let budget = BUDGET.get().copied().unwrap_or(Budget::UNLIMITED);
+    GATE.admit(demand, budget, || !super::make::bulk_building())
+}
+
+/// A draw or dispatch asks for the pipeline ([`Gate::promote`]).
+pub(super) fn promote(demand: Demand) {
+    GATE.promote(demand.key());
+}
+
+/// The driver's compiler crashed under the pipeline's creation and its
+/// thread is parked for good (`make::lost`): its slot is free again.
+pub(super) fn abandon(demand: Demand) {
+    GATE.remove(|e| e.key == demand.key());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_ASK: u64 = u64::MAX;
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "timed out: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Creations in the driver, and waiting for it.
+    fn counts(gate: &Gate) -> (usize, usize) {
+        let entries = gate.lock();
+        let admitted = entries.list.iter().filter(|e| e.admitted).count();
+        (admitted, entries.list.len() - admitted)
+    }
+
+    #[test]
+    fn the_budget_reserves_slots_under_a_ceiling_and_leaves_bulk_whole_without_one() {
+        let b = |bulk, total| Budget { bulk, total };
+        // No ceiling: every worker can be in the driver, demand is unlimited.
+        assert_eq!(Budget::new(14, None, None), b(14, usize::MAX));
+        assert_eq!(Budget::new(0, None, None), b(1, usize::MAX));
+        // The AMD cap is for all together, one slot of it for demand.
+        assert_eq!(Budget::new(8, Some(8), None), b(7, 8));
+        // Fewer workers than the cap lose nothing.
+        assert_eq!(Budget::new(4, Some(8), None), b(4, 8));
+        // The override sets the ceiling, never above the AMD cap.
+        assert_eq!(Budget::new(14, None, Some(12)), b(10, 12));
+        assert_eq!(Budget::new(16, Some(8), Some(32)), b(7, 8));
+        assert_eq!(Budget::new(8, Some(8), Some(2)), b(1, 2));
+        assert_eq!(Budget::new(8, None, Some(1)), b(1, 1));
+    }
+
+    #[test]
+    fn the_concurrency_override_takes_one_to_sixty_four() {
+        for v in [None, Some(""), Some("0"), Some("65"), Some("-1"), Some("many")] {
+            assert_eq!(parse_concurrency(v), None, "{v:?}");
+        }
+        assert_eq!(parse_concurrency(Some(" 1 ")), Some(1));
+        assert_eq!(parse_concurrency(Some("64")), Some(64));
+    }
+
+    #[test]
+    fn a_demanded_creation_enters_while_bulk_ones_fill_their_share() {
+        let gate = Gate::new();
+        let budget = Budget { bulk: 2, total: 3 };
+        let bulk = [const { AtomicU64::new(NO_ASK) }; 3];
+        let asked = AtomicU64::new(7);
+        std::thread::scope(|s| {
+            let first = gate.admit(Demand(&bulk[0]), budget, || false);
+            let _second = gate.admit(Demand(&bulk[1]), budget, || false);
+            let third = s.spawn(|| drop(gate.admit(Demand(&bulk[2]), budget, || false)));
+            wait_until("the third bulk one waits", || counts(&gate) == (2, 1));
+            // On this thread: would hang here if it waited behind bulk.
+            let demanded = gate.admit(Demand(&asked), budget, || false);
+            assert_eq!(counts(&gate), (3, 1));
+            drop(demanded);
+            // The reserved slot is not for bulk, free or not.
+            assert_eq!(counts(&gate), (2, 1));
+            drop(first);
+            third.join().unwrap();
+        });
+        assert_eq!(counts(&gate), (0, 0));
+    }
+
+    #[test]
+    fn a_freed_slot_goes_to_the_demanded_creation_first() {
+        let gate = Gate::new();
+        let budget = Budget { bulk: 1, total: 1 };
+        let [held, bulk, asked] = [AtomicU64::new(NO_ASK), AtomicU64::new(NO_ASK), AtomicU64::new(1)];
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let slot = gate.admit(Demand(&held), budget, || false);
+            for (name, ask, waiting) in [("bulk", &bulk, 1), ("demanded", &asked, 2)] {
+                let (gate, order) = (&gate, &order);
+                s.spawn(move || {
+                    let _slot = gate.admit(Demand(ask), budget, || false);
+                    order.lock().unwrap().push(name);
+                });
+                wait_until("it waits", || counts(gate) == (1, waiting));
+            }
+            drop(slot);
+        });
+        assert_eq!(*order.lock().unwrap(), ["demanded", "bulk"]);
+    }
+
+    #[test]
+    fn an_ask_promotes_a_creation_that_waits_already() {
+        let gate = Gate::new();
+        let budget = Budget { bulk: 1, total: 2 };
+        let [held, waiting] = [const { AtomicU64::new(NO_ASK) }; 2];
+        std::thread::scope(|s| {
+            let _slot = gate.admit(Demand(&held), budget, || false);
+            let made = s.spawn(|| drop(gate.admit(Demand(&waiting), budget, || false)));
+            wait_until("it waits", || counts(&gate) == (1, 1));
+            waiting.store(3, Ordering::Relaxed);
+            gate.promote(Demand(&waiting).key());
+            // Into the reserved slot, with the bulk one still held.
+            made.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn in_play_bulk_stays_out_while_a_demanded_creation_is_in_the_driver() {
+        let gate = Gate::new();
+        let budget = Budget { bulk: 4, total: usize::MAX };
+        let asked = AtomicU64::new(1);
+        let [bulk, other] = [const { AtomicU64::new(NO_ASK) }; 2];
+        std::thread::scope(|s| {
+            let demanded = gate.admit(Demand(&asked), budget, || true);
+            let made = s.spawn(|| drop(gate.admit(Demand(&bulk), budget, || true)));
+            wait_until("bulk yields", || counts(&gate) == (1, 1));
+            // While the title is held (a bulk build) it does not yield.
+            drop(gate.admit(Demand(&other), budget, || false));
+            drop(demanded);
+            made.join().unwrap();
+        });
+        // One asked for once in the driver holds new bulk ones off too.
+        let _inside = gate.admit(Demand(&other), budget, || true);
+        assert!(gate.lock().admissible(u64::MAX, budget, true));
+        gate.promote(Demand(&other).key());
+        assert!(!gate.lock().admissible(u64::MAX, budget, true));
+        assert!(gate.lock().admissible(u64::MAX, budget, false));
+    }
+
+    #[test]
+    fn a_creation_whose_thread_crashed_gives_its_slot_back() {
+        let gate = Gate::new();
+        let budget = Budget { bulk: 1, total: 1 };
+        let [crashed, next] = [const { AtomicU64::new(NO_ASK) }; 2];
+        // Never dropped, as on a parked thread.
+        std::mem::forget(gate.admit(Demand(&crashed), budget, || false));
+        gate.remove(|e| e.key == Demand(&crashed).key());
+        drop(gate.admit(Demand(&next), budget, || false));
+        assert_eq!(counts(&gate), (0, 0));
+    }
+
+    #[test]
+    fn mixed_creations_keep_to_the_budget_and_all_finish() {
+        const THREADS: usize = 12;
+        const EACH: usize = 200;
+        let gate = Gate::new();
+        let budget = Budget { bulk: 2, total: 3 };
+        let finished = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (gate, finished) = (&gate, &finished);
+                s.spawn(move || {
+                    for n in 0..EACH {
+                        let asked = AtomicU64::new(if (t + n) % 5 == 0 { 1 } else { NO_ASK });
+                        let slot = gate.admit(Demand(&asked), budget, || n % 2 == 0);
+                        {
+                            let entries = gate.lock();
+                            let inside = |bulk: bool| {
+                                entries.list.iter().filter(|e| e.admitted && !(bulk && e.demanded)).count()
+                            };
+                            assert!(inside(false) <= budget.total);
+                            assert!(inside(true) <= budget.bulk);
+                        }
+                        if n % 7 == 0 {
+                            asked.store(2, Ordering::Relaxed);
+                            gate.promote(Demand(&asked).key());
+                        }
+                        drop(slot);
+                        finished.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            wait_until("every creation finishes", || finished.load(Ordering::Relaxed) == (THREADS * EACH) as u64);
+        });
+        assert_eq!(counts(&gate), (0, 0));
+    }
 
     fn utf16(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
