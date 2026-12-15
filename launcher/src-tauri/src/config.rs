@@ -332,7 +332,7 @@ pub const FIELDS: &[Field] = &[
 
     hint(opt(1, "frame_rate", "FPS cap", "Limit game frames before generation. Default follows F10.", &["default", "30", "40", "60"], "default"), "Applies before frame generation."),
     set(1, "upscaler", "Upscaler", "Choose the renderer used to scale the picture. XeSS shows on builds that ship it.", &["default", "off", "dlss", "fsr", "dittosr", "xess"], "picture"),
-    opt(1, "upscaler_mode", "Upscaler mode", "Lock the render scale or leave Default for F3 and F10.", &["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "default"),
+    set(1, "upscaler_mode", "Upscaler mode", "Set the render scale. It stays editable live in F10.", &["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "picture"),
     hint(set(1, "frame_generation", "Frame generation", "Insert frames between rendered frames. Requires upscaling.", &["default", "off", "2x", "3x", "4x", "5x", "6x"], "picture"), "Requires an upscaler."),
     set(1, "frame_generator", "Frame generator", "Select the frame interpolation engine independently of scaling.", &["default", "dlss", "fsr", "mvfg", "ditto", "xess"], "picture"),
     opt(1, "fg_backend", "FG backend", "Choose Streamline or NGX for NVIDIA frame generation.", &["streamline", "ngx"], "streamline"),
@@ -341,7 +341,7 @@ pub const FIELDS: &[Field] = &[
     opt(1, "recording_threads", "Recording threads", "Set how many workers record graphics commands.", &["5", "6", "7", "8"], "8"),
 
     set(2, "texture_detail", "Texture detail", "Use coarser textures to reduce video memory use.", &["default", "full", "1 level down", "2 levels down"], "picture"),
-    opt(2, "ray_reconstruction", "Ray reconstruction", "Denoise traced lighting with DLSS and nvngx_dlssd.dll.", &["default", "off", "on"], "default"),
+    set(2, "ray_reconstruction", "Ray reconstruction", "Denoise traced lighting with DLSS and nvngx_dlssd.dll.", &["default", "off", "on"], "picture"),
     opt(2, "dlss_preset", "DLSS model", "Choose a DLSS preset. Default uses model M.", &["default", "k", "l", "j", "e"], "default"),
     hint(set(2, "rt_local_shadows", "RT local shadows", "Low avoids known blocky shadows from indoor lights.", RT, "untested"), "Low reduces blocky indoor shadows."),
     set(2, "rt_directional_shadows", "RT sun shadows", "Set the detail of ray-traced outdoor shadows.", RT, "untested"),
@@ -576,6 +576,27 @@ pub fn detect_preset(values: &BTreeMap<String, String>, console: &str) -> &'stat
         .map_or("custom", |p| p.id)
 }
 
+/// `settings.ini` keys that older launchers kept in `options.ini`, where the
+/// launch script turns them into `LARP_UPSCALER_SCALE` / `LARP_RR`. The engine
+/// lets an environment variable win over `settings.ini`, which locks the
+/// setting in F10, so they now live in `settings.ini` and the old line is put
+/// back to `default`.
+pub const FORMER_OPTIONS: [&str; 2] = ["upscaler_mode", "ray_reconstruction"];
+
+/// The values `options.ini` still locks through the environment: each former
+/// option set to something other than `default` (and valid, as the script
+/// would refuse anything else).
+fn env_locks(options: &Ini) -> Vec<(String, String)> {
+    FORMER_OPTIONS
+        .iter()
+        .filter_map(|&key| {
+            let f = field(key)?;
+            let value = read_value(f, options.get(key)?);
+            (value != "default" && accepts(f, &value)).then(|| (key.to_owned(), value))
+        })
+        .collect()
+}
+
 /// The two files of one install.
 pub struct Files {
     pub options: PathBuf,
@@ -597,9 +618,14 @@ impl Files {
     ) -> Result<BTreeMap<String, String>, String> {
         let options = Ini::load(&self.options)?;
         let settings = Ini::load(&self.settings)?;
+        // An old `options.ini` lock wins in the game, so it is what is shown.
+        let locks = env_locks(&options);
         Ok(all_fields()
             .iter()
             .map(|f| {
+                if let Some((k, v)) = locks.iter().find(|(k, _)| k == f.key) {
+                    return (k.clone(), v.clone());
+                }
                 let ini = match f.file {
                     FileKind::Options => &options,
                     FileKind::Settings => &settings,
@@ -626,6 +652,13 @@ impl Files {
             let field = field(key).ok_or_else(|| format!("Unknown setting {key}"))?;
             if !accepts(field, value) {
                 return Err(format!("{value} is not a value of {}", field.name));
+            }
+        }
+        // An old `options.ini` lock moves into `settings.ini` (below, its
+        // `options.ini` line goes back to `default`), unless it is changed now.
+        for lock in env_locks(&Ini::load(&self.options)?) {
+            if !changes.iter().any(|(k, _)| *k == lock.0) {
+                changes.insert(0, lock);
             }
         }
         // Combinations the engine cannot run are corrected, not stored.
@@ -674,6 +707,14 @@ impl Files {
                     _ => ini.set(f.key, value, f.section),
                 }
             }
+            if kind == FileKind::Options {
+                // Never lock an F10 setting through the environment.
+                for key in FORMER_OPTIONS {
+                    if ini.get(key).is_some_and(|v| !v.eq_ignore_ascii_case("default")) {
+                        ini.set(key, "default", None);
+                    }
+                }
+            }
             if ini.text() != before {
                 pending.push((kind, ini.text()));
             }
@@ -683,6 +724,24 @@ impl Files {
             write_atomic(self.path(kind), text.as_bytes())?;
         }
         Ok(())
+    }
+
+    /// Moves old `options.ini` locks of F10 settings into `settings.ini`, so
+    /// the launch script passes no `LARP_*` variable for them. Writes nothing
+    /// when there are none.
+    pub fn release_env_locks(
+        &self,
+        defaults: &BTreeMap<String, String>,
+        backups: impl Fn(FileKind) -> PathBuf,
+    ) -> Result<(), String> {
+        let options = Ini::load(&self.options)?;
+        if FORMER_OPTIONS
+            .iter()
+            .all(|k| options.get(k).is_none_or(|v| v.eq_ignore_ascii_case("default")))
+        {
+            return Ok(());
+        }
+        self.apply(&env_locks(&options), defaults, backups)
     }
 }
 
@@ -841,6 +900,54 @@ mod tests {
             .unwrap();
         let values = files.values(&BTreeMap::new()).unwrap();
         assert_eq!(values["frame_generation"], "off");
+    }
+
+    #[test]
+    fn old_options_locks_move_to_settings_and_leave_f10_free() {
+        let dir = TempDir::new("env-locks");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("settings.ini"),
+        };
+        let options = "vsync = off\r\nupscaler_mode = quality ; mine\r\nray_reconstruction = off\r\n";
+        fs::write(&files.options, options).unwrap();
+        fs::write(&files.settings, "[picture]\r\nupscaler_mode = performance\r\n").unwrap();
+        let defaults = BTreeMap::new();
+        // The lock wins in the game, so it is the value shown.
+        let values = files.values(&defaults).unwrap();
+        assert_eq!((values["upscaler_mode"].as_str(), values["ray_reconstruction"].as_str()), ("quality", "off"));
+
+        files.release_env_locks(&defaults, |_| dir.path().join("b")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&files.options).unwrap(),
+            "vsync = off\r\nupscaler_mode = default ; mine\r\nray_reconstruction = default\r\n"
+        );
+        let settings = Ini::load(&files.settings).unwrap();
+        assert_eq!(settings.get("upscaler_mode"), Some("quality"));
+        assert_eq!(settings.get("ray_reconstruction"), Some("off"));
+        assert_eq!(files.values(&defaults).unwrap(), values);
+
+        // Nothing left to release: nothing is written.
+        let before = fs::read_dir(dir.path().join("b")).unwrap().count();
+        files.release_env_locks(&defaults, |_| dir.path().join("b")).unwrap();
+        assert_eq!(fs::read_dir(dir.path().join("b")).unwrap().count(), before);
+    }
+
+    #[test]
+    fn a_change_to_a_locked_setting_replaces_the_lock() {
+        let dir = TempDir::new("env-lock-change");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("settings.ini"),
+        };
+        fs::write(&files.options, "upscaler_mode = quality\nray_reconstruction = on\n").unwrap();
+        files
+            .apply(&[("upscaler_mode".into(), "default".into())], &BTreeMap::new(), |_| dir.path().join("b"))
+            .unwrap();
+        let values = files.values(&BTreeMap::new()).unwrap();
+        assert_eq!((values["upscaler_mode"].as_str(), values["ray_reconstruction"].as_str()), ("default", "on"));
+        let options = Ini::load(&files.options).unwrap();
+        assert!(FORMER_OPTIONS.iter().all(|k| options.get(k) == Some("default")));
     }
 
     #[test]

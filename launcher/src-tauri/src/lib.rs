@@ -679,7 +679,12 @@ fn launch_game(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
         return Err("The game is already running".into());
     }
     let install = app.install()?;
-    let values = install.files().values(&script_defaults(&install))?;
+    let defaults = script_defaults(&install);
+    let files = install.files();
+    // F10 settings an older launcher locked through options.ini move to
+    // settings.ini, so the script sets no LARP_* variable that pins them.
+    files.release_env_locks(&defaults, |kind| config_backups(&install, kind))?;
+    let values = files.values(&defaults)?;
     let child = launch::start(&install, app.prefs().console(), &values)?;
     app.launched.store(true, Ordering::SeqCst);
     let _ = handle.emit(

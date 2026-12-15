@@ -295,6 +295,36 @@ mod tests {
         }
     }
 
+    /// Profile keys the engine reads only from the launch script's
+    /// environment: they have no `settings.ini` entry and no F10 control.
+    const ENV_ONLY: [&str; 4] = ["mfg_dll", "no_dof", "no_vignette", "no_aim_vignette"];
+
+    #[test]
+    fn profiles_leave_every_f10_setting_editable_in_game() {
+        let dir = TempDir::new("profiles-f10");
+        let files = Files {
+            options: dir.path().join("options.ini"),
+            settings: dir.path().join("settings.ini"),
+        };
+        for nvidia in [true, false] {
+            for p in PROFILES {
+                let changes: Vec<_> = p.changes(nvidia).iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                files.apply(&changes, &BTreeMap::new(), |_| dir.path().join("b")).unwrap();
+                let options = config::Ini::load(&files.options).unwrap();
+                for (k, _) in p.changes(nvidia) {
+                    let f = config::field(k).unwrap();
+                    if ENV_ONLY.contains(&k) {
+                        assert_eq!(f.file, config::FileKind::Options, "{k}");
+                    } else {
+                        // In settings.ini, so the launch script sets no LARP_* variable for it.
+                        assert_eq!(f.file, config::FileKind::Settings, "{} writes {k} to options.ini", p.id);
+                        assert_eq!(options.get(k), None, "{k}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn keys_a_build_lacks_are_skipped_when_detecting() {
         let p = find("smooth_60").unwrap();
