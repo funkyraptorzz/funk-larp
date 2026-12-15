@@ -11,18 +11,37 @@
 //! ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
-//! with this run's own sampler places is never kept ([`note`]). A pipeline
-//! passed over by the manifest still has its blob checked on disk
-//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
+//! switches. A name with this run's own sampler places is never kept
+//! ([`note`]). A pipeline passed over by the manifest still has its blob
+//! checked on disk (`super::blobs::on_disk`, which reads its header), so a
+//! missing, deleted or truncated blob is described and made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! Those inputs are split by scope. What every pipeline's description goes
+//! through - the sources, the build, the translation's settings, the
+//! screen-effect strips (matched by code, not by program, so any pipeline
+//! may hold one), the driver, the samplers, the runtime, the environment,
+//! and the replacements' folder and files that replace no one program - is
+//! the file's shared identity ([`Parts`]); a file of another one is not
+//! read, and the next save writes it anew. The shader replacements are
+//! files named for the program they replace (`<hash>.<stage>.<ext>`,
+//! `crate::shader_replace`), so each entry carries its own dependency
+//! signature ([`Replacements::signature`]): its title shaders' hashes and
+//! the digest of the replacement files of each. An entry whose signature
+//! no longer holds - a replacement of one of its shaders added, changed or
+//! removed - is dropped at the load and described as without a manifest;
+//! every other entry is kept. Should the replacements' folder this module
+//! walks not be the one `crate::shader_replace` read (its identity is
+//! rebuilt and compared), the whole replacements' identity is shared again
+//! ([`scope_replacements`]): never a narrower scope than is known to hold.
+//!
+//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the shared
+//! identity (32 bytes), then records: the title pipeline's key, its blob's
+//! name (both 32 hex digits) and its dependency signature, 16 bytes each, the
+//! count of its shaders (1 byte, 1 to [`MAX_SHADERS`]) and their hashes
+//! (8 bytes each). A torn last record is ignored; of two records of one key
+//! the later wins. It is written whole, to a temporary name renamed over it,
+//! by whoever saves the list of creations (`super::blobs::save_created`),
+//! when something changed; the first such save removes the v1 file.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -38,14 +57,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const FILE: &str = "warm-manifest-v2.bin";
+/// The format before entries carried their dependencies: never read, and
+/// removed at the first save of this one.
+const OLD_FILE: &str = "warm-manifest-v1.bin";
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
+/// The first part of each entry's dependency signature.
+const DEPS_VERSION: &[u8] = b"warm-manifest-deps-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
-const RECORD: usize = 32;
+/// A record's fixed part: key, name and dependency signature, then the
+/// count of its shaders; their hashes follow, [`SHADER`] bytes each.
+const RECORD: usize = 16 * 3 + 1;
+const SHADER: usize = 8;
+/// The most title shaders one pipeline is made of that an entry keeps; one
+/// of more is not kept (a pipeline has two or three).
+const MAX_SHADERS: usize = 8;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
@@ -209,12 +239,25 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+/// A title pipeline's entry: its blob's name, and what that name was taken
+/// under beyond the shared identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    name: [u8; 16],
+    /// [`Replacements::signature`] of `shaders` when the name was taken.
+    deps: [u8; 16],
+    /// The title shaders' hashes, sorted, each once (`super::blobs::take_last_shaders`).
+    shaders: Vec<[u8; 8]>,
+}
+
+type Entries = HashMap<[u8; 16], Entry>;
 
 struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// The replacements by the program they replace, as this run reads them.
+    replacements: Replacements,
     state: Mutex<State>,
 }
 
@@ -234,7 +277,8 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// without one). Hashes the runtime's modules and the replacements' files,
+/// on the calling thread.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -249,29 +293,39 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let identity = identity_now(dir);
+    let (identity, replacements, scoped) = identity_now(dir);
     let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+    let (entries, stale, found) = match std::fs::read(&path) {
+        Ok(bytes) => match decode(&bytes, &identity, &replacements) {
+            Some((entries, stale)) => (entries, stale, "this build's"),
+            None => (Entries::new(), 0, "another build's, replaced at the next save"),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), 0, "none"),
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            (Entries::new(), 0, "unreadable")
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let state = State { entries, dirty: stale > 0 };
+    let loaded = Loaded { mode, path, identity, replacements, state: Mutex::new(state) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
-    if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    let scope = if scoped { "by shader" } else { "shared" };
+    if count > 0 || stale > 0 {
+        tracing::info!(
+            entries = count,
+            stale,
+            replacements = scope,
+            ?mode,
+            ms,
+            "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed; entries whose \
+             shaders' replacements changed are described again"
+        );
     } else {
-        tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, replacements = scope, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -289,42 +343,64 @@ pub(crate) fn dirty() -> bool {
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
-    let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let key = hex::<16>(key)?;
+    let name = state(loaded).entries.get(&key)?.name;
     Some(to_hex(&name))
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
-/// blob's name `name` (`blobs::take_last_name`). A key or name that is not
+/// blob's name `name` (`blobs::take_last_name`), from the title shaders
+/// `blobs::take_last_shaders` names (taken here). A key or name that is not
 /// 32 lower-case hex digits is not kept. A name that holds this run's own
 /// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
 /// kept either, and drops the key's entry: a later run never reads that blob,
-/// and would pass the pipeline over for an older one of another name.
+/// and would pass the pipeline over for an older one of another name. Nor is
+/// one whose shaders are not known, which drops the entry too: its
+/// dependencies could not be checked at the next load.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
+    let shaders = super::blobs::take_last_shaders();
     let Some(loaded) = MANIFEST.get() else { return };
     let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+    if described_into(&mut state.entries, &loaded.replacements, key, name.as_deref(), shaders, run_own) {
         state.dirty = true;
     }
 }
 
 /// [`note`] in `entries`; whether that changed them.
-fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
+fn described_into(
+    entries: &mut Entries,
+    replacements: &Replacements,
+    key: &str,
+    name: Option<&str>,
+    shaders: Option<Vec<[u8; 8]>>,
+    run_own: bool,
+) -> bool {
+    let drop = |entries: &mut Entries| hex::<16>(key).is_some_and(|key| entries.remove(&key).is_some());
     if run_own {
-        return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
+        return drop(entries);
     }
-    name.is_some_and(|name| note_into(entries, key, name))
+    let Some(name) = name else { return false };
+    match shaders.filter(|s| !s.is_empty() && s.len() <= MAX_SHADERS) {
+        Some(shaders) => note_into(entries, replacements, key, name, shaders),
+        None => drop(entries),
+    }
 }
 
-/// Puts `key`'s `name` in `entries`; whether that changed them.
-fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
-    let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
-    entries.insert(key, name) != Some(name)
+/// Puts `key`'s `name`, taken from `shaders`, in `entries`; whether that
+/// changed them.
+fn note_into(entries: &mut Entries, replacements: &Replacements, key: &str, name: &str, shaders: Vec<[u8; 8]>) -> bool {
+    let (Some(key), Some(name)) = (hex::<16>(key), hex::<16>(name)) else { return false };
+    let entry = Entry { name, deps: replacements.signature(&shaders), shaders };
+    if entries.get(&key) == Some(&entry) {
+        return false;
+    }
+    entries.insert(key, entry);
+    true
 }
 
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
+    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex::<16>(key)) else { return };
     let mut state = state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
@@ -355,18 +431,19 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let entries: Vec<([u8; 16], Entry)> = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        state.entries.iter().map(|(k, v)| (*k, v.clone())).collect()
     };
     let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            let _ = std::fs::remove_file(loaded.path.with_file_name(OLD_FILE));
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -382,31 +459,56 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+/// The file's entries whose dependencies still hold under `replacements`,
+/// and the count of those that do not, if it is a manifest of `identity`.
+/// Reading stops at a record it cannot frame (torn, or a count of shaders
+/// out of range): what came before it is kept.
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY], replacements: &Replacements) -> Option<(Entries, usize)> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
     let mut entries = Entries::new();
-    // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
-        let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
+    let mut stale = 0;
+    let mut at = HEADER;
+    while let Some(fixed) = bytes.get(at..at + RECORD) {
+        let count = usize::from(fixed[RECORD - 1]);
+        let end = at + RECORD + count * SHADER;
+        let Some(hashes) = bytes.get(at + RECORD..end).filter(|_| (1..=MAX_SHADERS).contains(&count)) else {
+            break;
+        };
+        at = end;
+        let field = |i: usize| -> [u8; 16] { fixed[i * 16..(i + 1) * 16].try_into().unwrap_or_default() };
+        let (key, name, deps) = (field(0), field(1), field(2));
+        let shaders: Vec<[u8; 8]> =
+            hashes.chunks_exact(SHADER).map(|h| h.try_into().unwrap_or_default()).collect();
+        // Of two records of one key the later wins, a stale one too.
+        if replacements.signature(&shaders) == deps {
+            entries.insert(key, Entry { name, deps, shaders });
+        } else {
+            entries.remove(&key);
+            stale += 1;
         }
     }
-    Some(entries)
+    Some((entries, stale))
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
-    entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
+/// An entry of no shader or of more than [`MAX_SHADERS`] is left out
+/// ([`note`] keeps none).
+fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], Entry)>) -> Vec<u8> {
+    entries.retain(|(_, e)| (1..=MAX_SHADERS).contains(&e.shaders.len()));
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    let mut bytes = Vec::with_capacity(HEADER + entries.len() * (RECORD + 3 * SHADER));
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
-    for (key, name) in entries {
+    for (key, entry) in entries {
         bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
+        bytes.extend_from_slice(&entry.name);
+        bytes.extend_from_slice(&entry.deps);
+        bytes.push(entry.shaders.len() as u8);
+        for shader in &entry.shaders {
+            bytes.extend_from_slice(shader);
+        }
     }
     bytes
 }
@@ -414,7 +516,7 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("{FILE}.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -427,10 +529,10 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// 32 lower-case hex digits as 16 bytes; `None` for anything else.
-fn hex16(text: &str) -> Option<[u8; 16]> {
+/// `2 * N` lower-case hex digits as `N` bytes; `None` for anything else.
+pub(super) fn hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let digits = text.as_bytes();
-    if digits.len() != 32 {
+    if digits.len() != 2 * N {
         return None;
     }
     let nibble = |c: u8| match c {
@@ -438,19 +540,179 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         _ => None,
     };
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; N];
     for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
         *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
+fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(32), |mut text, b| {
+    bytes.iter().fold(String::with_capacity(2 * bytes.len()), |mut text, b| {
         let _ = write!(text, "{b:02x}");
         text
     })
+}
+
+/// The variant folders `crate::shader_replace` reads beside the folder
+/// itself (its `folder_identity`), in its order.
+const REPLACEMENT_VARIANTS: [&str; 4] = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"];
+
+/// The shader replacements' files by the program they replace: what an
+/// entry's dependency signature is taken from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Replacements {
+    /// For each program hash, a digest of every file named for it
+    /// (`<hash>.*`), in every variant folder, by folder, name and bytes. A
+    /// program with no file is not in it.
+    by_shader: HashMap<[u8; 8], [u8; 32]>,
+}
+
+impl Replacements {
+    /// The dependency signature of a pipeline of the title shaders `shaders`
+    /// (sorted, each once): their hashes and, for each, the digest of its
+    /// replacement files or that it has none. A replacement added, changed
+    /// or removed for one of them changes it; one for another program does
+    /// not.
+    fn signature(&self, shaders: &[[u8; 8]]) -> [u8; 16] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(DEPS_VERSION);
+        hash.update(&(shaders.len() as u64).to_le_bytes());
+        for shader in shaders {
+            hash.update(shader);
+            match self.by_shader.get(shader) {
+                Some(files) => hash.update(&[1]).update(files),
+                None => hash.update(&[0]),
+            };
+        }
+        hash.finalize().as_bytes()[..16].try_into().unwrap_or_default()
+    }
+}
+
+/// One walk of a replacements' folder ([`walk_replacements`]).
+struct Walk {
+    /// Its path, which variant folders it has, and the files named for no
+    /// one program: what every pipeline shares.
+    shared: [u8; 32],
+    by_shader: HashMap<[u8; 8], [u8; 32]>,
+    /// The folder's identity as `crate::shader_replace`'s `folder_identity`
+    /// takes it, to tell that this is the folder it read, as it read it.
+    folder: [u8; 32],
+}
+
+/// Walks the replacements' folder `dir` as `crate::shader_replace` does for
+/// its identity (the same folders, names and bytes, in the same order) and
+/// splits what it finds by the program a file is named for.
+fn walk_replacements(dir: &Path) -> Walk {
+    fn part(hash: &mut blake3::Hasher, bytes: &[u8]) {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    let mut folder = blake3::Hasher::new();
+    let mut shared = blake3::Hasher::new();
+    let mut by_shader: HashMap<[u8; 8], blake3::Hasher> = HashMap::new();
+    let path = dir.as_os_str().as_encoded_bytes();
+    part(&mut folder, path);
+    part(&mut shared, path);
+    for sub in REPLACEMENT_VARIANTS {
+        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            let none = format!("{sub}: none");
+            part(&mut folder, none.as_bytes());
+            part(&mut shared, none.as_bytes());
+            continue;
+        };
+        let mut names: Vec<_> = entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        names.sort();
+        part(&mut folder, format!("{sub}: {}", names.len()).as_bytes());
+        part(&mut shared, format!("{sub}: read").as_bytes());
+        for name in names {
+            let bytes = std::fs::read(at.join(&name))
+                .unwrap_or_else(|e| format!("unreadable: {:?}", e.kind()).into_bytes());
+            part(&mut folder, name.as_encoded_bytes());
+            part(&mut folder, &bytes);
+            // `<16 lower-case hex digits>.`: the program it replaces.
+            let program = name
+                .to_str()
+                .filter(|n| n.as_bytes().get(16) == Some(&b'.'))
+                .and_then(|n| n.get(..16))
+                .and_then(hex::<8>);
+            let into = match program {
+                Some(program) => by_shader.entry(program).or_default(),
+                None => &mut shared,
+            };
+            part(into, sub.as_bytes());
+            part(into, name.as_encoded_bytes());
+            part(into, &bytes);
+        }
+    }
+    Walk {
+        shared: *shared.finalize().as_bytes(),
+        by_shader: by_shader.into_iter().map(|(k, h)| (k, *h.finalize().as_bytes())).collect(),
+        folder: *folder.finalize().as_bytes(),
+    }
+}
+
+/// `crate::shader_replace::identity` for a folder it read whose
+/// `folder_identity` is `folder`, the replacements not switched off.
+fn read_identity(folder: &[u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[0]);
+    hash.update(b"read");
+    hash.update(folder);
+    *hash.finalize().as_bytes()
+}
+
+/// The replacements' part of the shared identity, the replacements by
+/// program, and whether they are scoped by program: only if `walk` is of
+/// the very folder `crate::shader_replace` read (`whole` is its identity).
+/// Else - switched off, not read, another folder, or one changed since -
+/// `whole` is shared and no entry has a replacement of its own.
+fn scope_replacements(whole: [u8; 32], walk: Option<Walk>) -> ([u8; 32], Replacements, bool) {
+    let mut hash = blake3::Hasher::new();
+    match walk.filter(|walk| read_identity(&walk.folder) == whole) {
+        Some(walk) => {
+            hash.update(b"by shader");
+            hash.update(&walk.shared);
+            (*hash.finalize().as_bytes(), Replacements { by_shader: walk.by_shader }, true)
+        }
+        None => {
+            hash.update(b"shared");
+            hash.update(&whole);
+            (*hash.finalize().as_bytes(), Replacements::default(), false)
+        }
+    }
+}
+
+/// The replacements' folder as `crate::shader_replace` looks for it:
+/// `LARP_SHADER_REPLACE` trimmed (`None` if switched off), else the first
+/// that is a folder of `shader-replace` beside the executable, in the build
+/// tree's `target`, and two levels up. Should this differ from its own,
+/// [`scope_replacements`] sees the identities differ.
+fn replacement_folder() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("LARP_SHADER_REPLACE") {
+        match value.to_str() {
+            Some(text) if ["0", "off", "none"].iter().any(|off| text.trim().eq_ignore_ascii_case(off)) => return None,
+            Some(text) if !text.trim().is_empty() => return Some(PathBuf::from(text.trim())),
+            Some(_) => {}
+            None => return Some(PathBuf::from(value)),
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let at = exe.parent().unwrap_or(Path::new("."));
+    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
+    [Some(at), up, at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .find(|d| d.is_dir())
+}
+
+/// This run's replacements ([`scope_replacements`]).
+fn replacements_now() -> ([u8; 32], Replacements, bool) {
+    let whole = crate::shader_replace::identity();
+    scope_replacements(whole, replacement_folder().map(|dir| walk_replacements(&dir)))
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -474,7 +736,10 @@ struct Parts {
     /// The screen-effect strips active for this run (`crate::postfx::asked`).
     postfx: crate::postfx::Strips,
     diagnostics: bool,
-    /// The shader replacements (`crate::shader_replace::identity`).
+    /// The shader replacements' shared part ([`scope_replacements`]): the
+    /// folder and its files named for no one program, or, unless the folder
+    /// is known to be the one read, `crate::shader_replace::identity` whole.
+    /// The files of each program are in the entries' signatures.
     replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
@@ -522,9 +787,11 @@ impl Parts {
     }
 }
 
-/// This run's identity.
-fn identity_now(dir: &Path) -> [u8; IDENTITY] {
+/// This run's shared identity, its replacements by program, and whether
+/// they are scoped by program ([`scope_replacements`]).
+fn identity_now(dir: &Path) -> ([u8; IDENTITY], Replacements, bool) {
     let host = crate::host::host();
+    let (replacements, by_shader, scoped) = replacements_now();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         sources: source_digest(),
@@ -532,7 +799,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         translation: translation_settings(),
         postfx: crate::postfx::asked(),
         diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
+        replacements,
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         // After the host is made: its device primes the samplers.
@@ -540,7 +807,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    parts.identity()
+    (parts.identity(), by_shader, scoped)
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -745,13 +1012,13 @@ mod tests {
     #[test]
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), entry(name(2)))]);
         for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            let entries = decode(&bytes, &recording.identity())
+            let entries = read(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)).map(|e| e.name), Some(name(2)));
         }
     }
 
@@ -765,7 +1032,7 @@ mod tests {
     fn launcher_input_overlay_and_diagnostic_knobs_keep_the_warm_manifest() {
         let base = parts();
         let identity = base.identity();
-        let bytes = encode(&identity, vec![(name(1), name(2))]);
+        let bytes = encode(&identity, vec![(name(1), entry(name(2)))]);
         for (key, value) in [
             ("LARP_CONTROLS", "mnk"),
             ("LARP_CONTROLS", "pad"),
@@ -802,15 +1069,15 @@ mod tests {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             assert_eq!(recording.identity(), identity, "{key}={value} changed the identity hash");
-            let entries = decode(&bytes, &recording.identity())
+            let entries = read(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)).map(|e| e.name), Some(name(2)));
         }
         // A description input still changes the identity.
         let mut changed = base.clone();
         changed.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("1"))].into_iter()));
         assert_ne!(changed.identity(), identity);
-        assert!(decode(&bytes, &changed.identity()).is_none());
+        assert!(read(&bytes, &changed.identity()).is_none());
         // No runtime-only prefix swallows a translator switch.
         for switch in larp_shader::SWITCHES {
             assert!(
@@ -828,7 +1095,7 @@ mod tests {
     fn scheduling_presentation_audio_and_guard_knobs_keep_the_warm_manifest() {
         let base = parts();
         let identity = base.identity();
-        let bytes = encode(&identity, vec![(name(1), name(2))]);
+        let bytes = encode(&identity, vec![(name(1), entry(name(2)))]);
         for (key, value) in [
             ("LARP_WARM", "all"),
             ("LARP_WARM", "used"),
@@ -856,9 +1123,9 @@ mod tests {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             assert_eq!(recording.identity(), identity, "{key}={value} changed the identity hash");
-            let entries = decode(&bytes, &recording.identity())
+            let entries = read(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)).map(|e| e.name), Some(name(2)));
         }
     }
 
@@ -909,35 +1176,80 @@ mod tests {
         [n; 16]
     }
 
+    fn shader(n: u8) -> [u8; 8] {
+        [n; 8]
+    }
+
+    /// An entry named `name` of one shader with no replacement.
+    fn entry(name: [u8; 16]) -> Entry {
+        entry_of(name, &[shader(0xee)], &Replacements::default())
+    }
+
+    fn entry_of(name: [u8; 16], shaders: &[[u8; 8]], replacements: &Replacements) -> Entry {
+        Entry { name, deps: replacements.signature(shaders), shaders: shaders.to_vec() }
+    }
+
+    /// The entries of a file of `identity`, none of them with a replacement.
+    fn read(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+        decode(bytes, identity, &Replacements::default()).map(|(entries, stale)| {
+            assert_eq!(stale, 0);
+            entries
+        })
+    }
+
     #[test]
     fn the_file_round_trips_and_reads_safely() {
         let identity = [7u8; IDENTITY];
-        let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
+        let none = Replacements::default();
+        let entries = vec![
+            (name(1), entry(name(2))),
+            (name(3), entry_of(name(4), &[shader(1), shader(2)], &none)),
+            (name(5), entry_of(name(6), &[shader(1), shader(2), shader(3)], &none)),
+        ];
         let bytes = encode(&identity, entries.clone());
-        assert_eq!(bytes.len(), HEADER + 3 * RECORD);
-        let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
+        assert_eq!(bytes.len(), HEADER + 3 * RECORD + 6 * SHADER);
+        let expected: Entries = entries.iter().cloned().collect();
+        assert_eq!(read(&bytes, &identity), Some(expected.clone()));
         // Sorted: one content is one file.
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
+        assert_eq!(bytes, encode(&identity, entries.iter().rev().cloned().collect()));
 
-        // A torn last record is left out.
-        let mut torn = bytes.clone();
-        torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
+        // A torn last record is left out, the fixed part or its shaders cut.
+        for cut in [RECORD - 1, RECORD, RECORD + SHADER - 1] {
+            let mut torn = bytes.clone();
+            torn.extend_from_slice(&encode(&identity, vec![(name(7), entry(name(8)))])[HEADER..][..cut]);
+            assert_eq!(read(&torn, &identity), Some(expected.clone()), "cut at {cut}");
+        }
+        // A record of no shader or of too many is not framed: reading stops there.
+        for count in [0u8, MAX_SHADERS as u8 + 1] {
+            let mut odd = bytes.clone();
+            odd.extend_from_slice(&[9; RECORD - 1]);
+            odd.push(count);
+            odd.extend_from_slice(&vec![9; usize::from(count) * SHADER]);
+            odd.extend_from_slice(&encode(&identity, vec![(name(7), entry(name(8)))])[HEADER..]);
+            assert_eq!(read(&odd, &identity), Some(expected.clone()), "{count} shaders");
+        }
+        // Nor is such an entry written.
+        let many: Vec<[u8; 8]> = (0..=MAX_SHADERS as u8).map(shader).collect();
+        let over = encode(&identity, vec![(name(7), entry_of(name(8), &many, &none))]);
+        assert_eq!(over.len(), HEADER);
 
         // Another build's, another format's, or no manifest at all.
-        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
+        assert_eq!(read(&bytes, &[8u8; IDENTITY]), None);
         let mut magic = bytes.clone();
         magic[0] ^= 1;
-        assert_eq!(decode(&magic, &identity), None);
-        assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(read(&magic, &identity), None);
+        assert_eq!(read(&bytes[..HEADER - 1], &identity), None);
+        assert_eq!(read(&bytes[..HEADER], &identity), Some(Entries::new()));
+        // The v1 format, of the same identity, is another format.
+        let mut v1 = b"VICMAN01".to_vec();
+        v1.extend_from_slice(&identity);
+        v1.extend_from_slice(&[name(1), name(2)].concat());
+        assert_eq!(read(&v1, &identity), None);
 
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();
-        twice.extend_from_slice(&name(3));
-        twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        twice.extend_from_slice(&encode(&identity, vec![(name(3), entry(name(9)))])[HEADER..]);
+        assert_eq!(read(&twice, &identity).unwrap().get(&name(3)).map(|e| e.name), Some(name(9)));
 
         // Written whole and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
@@ -955,10 +1267,14 @@ mod tests {
     fn only_32_hex_digit_keys_and_names_are_kept() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
-        assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
+        let none = Replacements::default();
+        let shaders = || vec![shader(1)];
+        assert_eq!(hex::<16>(key).map(|b| to_hex(&b)).as_deref(), Some(key));
+        assert_eq!(hex::<8>("0123456789abcdef"), Some([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]));
         let mut entries = Entries::new();
-        assert!(note_into(&mut entries, key, name));
-        assert!(!note_into(&mut entries, key, name), "the same entry is no change");
+        assert!(note_into(&mut entries, &none, key, name, shaders()));
+        assert!(!note_into(&mut entries, &none, key, name, shaders()), "the same entry is no change");
+        assert!(note_into(&mut entries, &none, key, name, vec![shader(2)]), "other shaders are a change");
         for bad in [
             "",
             "abc",
@@ -968,33 +1284,256 @@ mod tests {
             "0123456789abcdef0123456789abcdeg",
             "0123456789abcdef0123456789abcdé",
         ] {
-            assert_eq!(hex16(bad), None, "{bad:?}");
-            assert!(!note_into(&mut entries, bad, name));
-            assert!(!note_into(&mut entries, key, bad));
+            assert_eq!(hex::<16>(bad), None, "{bad:?}");
+            assert!(!note_into(&mut entries, &none, bad, name, shaders()));
+            assert!(!note_into(&mut entries, &none, key, bad, shaders()));
         }
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert_eq!(entries.get(&hex::<16>(key).unwrap()).map(|e| to_hex(&e.name)).as_deref(), Some(name));
     }
 
     /// A name with this run's own static sampler places (`super::samplers`)
     /// is never kept: the next run would find this run's blob on disk under
-    /// it and pass over a pipeline whose name by then is another.
+    /// it and pass over a pipeline whose name by then is another. Nor is one
+    /// whose shaders are not known: its dependencies could not be checked.
     #[test]
-    fn a_name_of_this_runs_own_is_never_kept_and_drops_the_entry() {
+    fn a_name_of_this_runs_own_or_of_unknown_shaders_is_never_kept_and_drops_the_entry() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         let later = "00112233445566778899aabbccddeeff";
+        let none = Replacements::default();
+        let shaders = || Some(vec![shader(1), shader(2)]);
         let mut entries = Entries::new();
-        assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
+        let described = |entries: &mut Entries, key, name, shaders, own| {
+            described_into(entries, &none, key, name, shaders, own)
+        };
+        assert!(!described(&mut entries, key, Some(name), shaders(), true), "nothing to drop");
         assert!(entries.is_empty());
-        assert!(described_into(&mut entries, key, Some(name), false));
-        assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert!(described(&mut entries, key, Some(name), shaders(), false));
+        assert!(!described(&mut entries, key, None, shaders(), false), "no name leaves the entry");
+        assert!(!described(&mut entries, key, None, None, false), "no name leaves the entry");
+        assert_eq!(entries.get(&hex::<16>(key).unwrap()).map(|e| to_hex(&e.name)).as_deref(), Some(name));
         // Described again under this run's own name: the older entry goes.
-        assert!(described_into(&mut entries, key, Some(later), true));
+        assert!(described(&mut entries, key, Some(later), shaders(), true));
         assert!(entries.is_empty());
-        assert!(!described_into(&mut entries, key, None, true));
-        assert!(!described_into(&mut entries, "not a key", Some(name), true));
+        assert!(!described(&mut entries, key, None, shaders(), true));
+        assert!(!described(&mut entries, "not a key", Some(name), shaders(), true));
+        // Described from shaders not known, none or too many: not kept, and
+        // the older entry goes.
+        let many: Vec<[u8; 8]> = (0..=MAX_SHADERS as u8).map(shader).collect();
+        for unknown in [None, Some(Vec::new()), Some(many)] {
+            assert!(described(&mut entries, key, Some(name), shaders(), false));
+            assert!(described(&mut entries, key, Some(later), unknown.clone(), false), "{unknown:?}");
+            assert!(entries.is_empty());
+            assert!(!described(&mut entries, key, Some(later), unknown, false), "nothing to drop");
+        }
+    }
+
+    /// Replacements by program: `by` gives each program's files' digest.
+    fn by(files: &[(u8, u8)]) -> Replacements {
+        Replacements { by_shader: files.iter().map(|&(s, d)| (shader(s), [d; 32])).collect() }
+    }
+
+    /// Four pipelines: one of program 1 (a replacement), one of 2 (a
+    /// replacement), one of 3 (none), and one of 1 and 3.
+    fn four(replacements: &Replacements) -> Vec<([u8; 16], Entry)> {
+        vec![
+            (name(1), entry_of(name(11), &[shader(1)], replacements)),
+            (name(2), entry_of(name(12), &[shader(2)], replacements)),
+            (name(3), entry_of(name(13), &[shader(3)], replacements)),
+            (name(4), entry_of(name(14), &[shader(1), shader(3)], replacements)),
+        ]
+    }
+
+    /// The keys kept, and how many were stale, of `bytes` read under `now`.
+    fn kept(bytes: &[u8], identity: &[u8; IDENTITY], now: &Replacements) -> (Vec<[u8; 16]>, usize) {
+        let (entries, stale) = decode(bytes, identity, now).expect("the shared identity holds");
+        let mut keys: Vec<_> = entries.keys().copied().collect();
+        keys.sort();
+        (keys, stale)
+    }
+
+    /// A replacement (a `.dxil`, `.views` or `.interface` rule of one program)
+    /// added, changed or removed drops the entries of the pipelines made of
+    /// that program, and only them; the shared identity is unchanged.
+    #[test]
+    fn a_replacement_rule_added_changed_or_removed_drops_only_its_pipelines() {
+        let identity = [7u8; IDENTITY];
+        let before = by(&[(1, 0xa1), (2, 0xa2)]);
+        let bytes = encode(&identity, four(&before));
+        assert_eq!(kept(&bytes, &identity, &before), (vec![name(1), name(2), name(3), name(4)], 0));
+        // Program 1's replacement changed: its two pipelines go.
+        assert_eq!(kept(&bytes, &identity, &by(&[(1, 0xb1), (2, 0xa2)])), (vec![name(2), name(3)], 2));
+        // Program 2's removed: its one pipeline goes.
+        assert_eq!(kept(&bytes, &identity, &by(&[(1, 0xa1)])), (vec![name(1), name(3), name(4)], 1));
+        // One added for program 3: its two pipelines go.
+        assert_eq!(
+            kept(&bytes, &identity, &by(&[(1, 0xa1), (2, 0xa2), (3, 0xa3)])),
+            (vec![name(1), name(2)], 2)
+        );
+        // One added for a program no pipeline has: every entry stays.
+        assert_eq!(
+            kept(&bytes, &identity, &by(&[(1, 0xa1), (2, 0xa2), (9, 0xa9)])),
+            (vec![name(1), name(2), name(3), name(4)], 0)
+        );
+        // An entry's signature follows its shaders, not their order of listing.
+        assert_eq!(before.signature(&[shader(1), shader(3)]), four(&before)[3].1.deps);
+        assert_ne!(before.signature(&[shader(1)]), before.signature(&[shader(3)]));
+        assert_ne!(by(&[]).signature(&[shader(1)]), before.signature(&[shader(1)]));
+    }
+
+    /// A runtime, driver, build or source change still changes the shared
+    /// identity, and with it every entry goes, whatever the replacements.
+    #[test]
+    fn a_runtime_driver_or_source_change_still_drops_every_entry() {
+        let base = parts();
+        let replacements = by(&[(1, 0xa1)]);
+        let bytes = encode(&base.identity(), four(&replacements));
+        assert_eq!(kept(&bytes, &base.identity(), &replacements).0.len(), 4);
+        type Flip = fn(&mut Parts);
+        let flips: [(&str, Flip); 6] = [
+            ("d3d12core", |p| p.modules[1].push(b'!')),
+            ("driver", |p| p.driver = Some(61665)),
+            ("sources", |p| p.sources[0] ^= 1),
+            ("translation", |p| p.translation[0] ^= 1),
+            ("replacements' shared part", |p| p.replacements[0] ^= 1),
+            ("adapter's folder", |p| p.dir.push(b'2')),
+        ];
+        for (what, flip) in flips {
+            let mut changed = base.clone();
+            flip(&mut changed);
+            assert!(decode(&bytes, &changed.identity(), &replacements).is_none(), "{what} kept the manifest");
+        }
+    }
+
+    /// A scratch folder of replacements.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Folder {
+            static MADE: AtomicU64 = AtomicU64::new(0);
+            let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+            let seq = MADE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("larp-replace-test-{}-{nonce}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+
+        fn put(&self, name: &str, bytes: &[u8]) {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const P1: &str = "0123456789abcdef";
+    const P2: &str = "fedcba9876543210";
+
+    /// The walk splits the folder's files by the program they are named for:
+    /// one program's files change only its digest, a file named for no
+    /// program or a variant folder changes the shared part, and every file
+    /// changes the folder's identity.
+    #[test]
+    fn the_replacements_folder_is_split_by_program() {
+        let folder = Folder::new();
+        folder.put(&format!("{P1}.pixel.dxil"), b"p1 pixel");
+        folder.put(&format!("{P1}.pixel.views"), b"heap");
+        folder.put(&format!("{P2}.compute.dxil"), b"p2 compute");
+        folder.put("README.md", b"read me");
+        let (p1, p2) = (hex::<8>(P1).unwrap(), hex::<8>(P2).unwrap());
+        let base = walk_replacements(&folder.0);
+        assert_eq!(base.by_shader.len(), 2);
+        let again = walk_replacements(&folder.0);
+        assert_eq!((again.shared, &again.by_shader, again.folder), (base.shared, &base.by_shader, base.folder));
+
+        // P2's code changed.
+        folder.put(&format!("{P2}.compute.dxil"), b"p2 compute, fixed");
+        let changed = walk_replacements(&folder.0);
+        assert_eq!(changed.shared, base.shared);
+        assert_eq!(changed.by_shader[&p1], base.by_shader[&p1]);
+        assert_ne!(changed.by_shader[&p2], base.by_shader[&p2]);
+        assert_ne!(changed.folder, base.folder);
+
+        // A variant of P1 added in a variant folder: P1's alone, but the
+        // folder appearing is shared.
+        folder.put(&format!("nvidia-od/{P1}.pixel.dxil"), b"p1 -Od");
+        let variant = walk_replacements(&folder.0);
+        assert_ne!(variant.by_shader[&p1], changed.by_shader[&p1]);
+        assert_eq!(variant.by_shader[&p2], changed.by_shader[&p2]);
+        assert_ne!(variant.shared, changed.shared);
+        folder.put(&format!("nvidia-od/{P2}.compute.dxil"), b"p2 -Od");
+        let second = walk_replacements(&folder.0);
+        assert_eq!(second.shared, variant.shared, "a file in a folder that was there is its program's");
+        assert_eq!(second.by_shader[&p1], variant.by_shader[&p1]);
+
+        // A file named for no program is shared.
+        folder.put("README.md", b"read me again");
+        let readme = walk_replacements(&folder.0);
+        assert_ne!(readme.shared, second.shared);
+        assert_eq!(readme.by_shader, second.by_shader);
+        // Nor is an upper-case or short name a program's.
+        folder.put("ABCDEF0123456789.pixel.dxil", b"x");
+        folder.put("0123456789abcde.pixel.dxil", b"x");
+        let odd = walk_replacements(&folder.0);
+        assert_ne!(odd.shared, readme.shared);
+        assert_eq!(odd.by_shader, readme.by_shader);
+    }
+
+    /// The replacements are scoped by program only for the folder
+    /// `crate::shader_replace` read, as it read it; for any other (or none),
+    /// its whole identity is shared and no entry has a replacement of its own.
+    #[test]
+    fn replacements_are_scoped_only_for_the_folder_that_was_read() {
+        let folder = Folder::new();
+        folder.put(&format!("{P1}.pixel.dxil"), b"p1 pixel");
+        let walk = || walk_replacements(&folder.0);
+        let read = read_identity(&walk().folder);
+
+        let (shared, replacements, scoped) = scope_replacements(read, Some(walk()));
+        assert!(scoped);
+        assert_eq!(replacements.by_shader, walk().by_shader);
+        // A change of one program's file keeps the shared part.
+        folder.put(&format!("{P1}.pixel.dxil"), b"p1 pixel, fixed");
+        let changed_read = read_identity(&walk().folder);
+        let (changed, _, scoped) = scope_replacements(changed_read, Some(walk()));
+        assert!(scoped);
+        assert_eq!(changed, shared);
+
+        // The folder changed since it was read, another one, or none: shared whole.
+        for (whole, walked) in [(read, Some(walk())), ([3; 32], Some(walk())), (read, None)] {
+            let (fallback, replacements, scoped) = scope_replacements(whole, walked);
+            assert!(!scoped);
+            assert_eq!(replacements, Replacements::default());
+            assert_ne!(fallback, shared);
+            assert_eq!(fallback, scope_replacements(whole, None).0, "only the whole identity counts");
+        }
+        assert_ne!(scope_replacements([3; 32], None).0, scope_replacements([4; 32], None).0);
+    }
+
+    /// This module's walk of the replacements' folder is the one
+    /// `crate::shader_replace` takes its identity from: with the folder it
+    /// opened, the replacements are scoped by program.
+    #[test]
+    fn the_walk_matches_the_folder_shader_replace_read() {
+        let folder = Folder::new();
+        folder.put(&format!("{P1}.pixel.dxil"), b"not a container: refused, still in the identity");
+        folder.put("README.md", b"read me");
+        folder.put(&format!("heap-2097152/{P2}.compute.dxil"), b"wide");
+        // SAFETY: only this test sets the variable, and nothing reads it
+        // concurrently but `crate::shader_replace`, opened here once.
+        unsafe { std::env::set_var("LARP_SHADER_REPLACE", &folder.0) };
+        let opened = crate::shader_replace::open();
+        let (_, replacements, scoped) = replacements_now();
+        unsafe { std::env::remove_var("LARP_SHADER_REPLACE") };
+        assert_eq!(opened, Ok(()));
+        assert!(scoped, "the walk differs from crate::shader_replace's folder identity");
+        assert_eq!(replacements.by_shader.len(), 2);
     }
 
     #[test]
@@ -1074,12 +1613,12 @@ mod tests {
     #[test]
     fn an_unrelated_executable_change_keeps_the_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), entry(name(2)))]);
         let rebuilt = parts();
         assert_eq!(rebuilt.identity(), base.identity(), "deterministic");
-        let entries = decode(&bytes, &rebuilt.identity())
+        let entries = read(&bytes, &rebuilt.identity())
             .expect("an unrelated executable change invalidated the warm manifest");
-        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        assert_eq!(entries.get(&name(1)).map(|e| e.name), Some(name(2)));
     }
 
     /// A change to a pipeline input (the build-time source fingerprint or the
@@ -1088,25 +1627,25 @@ mod tests {
     #[test]
     fn a_pipeline_input_or_translation_setting_change_invalidates_the_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), entry(name(2)))]);
         // A pipeline or translator source changed: `build.rs` gave another digest.
         let mut sources = base.clone();
         sources.sources[0] ^= 1;
-        assert!(decode(&bytes, &sources.identity()).is_none());
+        assert!(read(&bytes, &sources.identity()).is_none());
         // The build configuration changed (features, target, profile or flags).
         let mut config = base.clone();
         config.build_config =
             "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0";
-        assert!(decode(&bytes, &config.identity()).is_none());
+        assert!(read(&bytes, &config.identity()).is_none());
         // The translation's settings changed.
         let mut translation = base.clone();
         translation.translation[0] ^= 1;
-        assert!(decode(&bytes, &translation.identity()).is_none());
+        assert!(read(&bytes, &translation.identity()).is_none());
         // A translator switch changed (hashed into the translation settings).
         let mut switched = base.clone();
         switched
             .env
             .extend(blob_env([(OsString::from("LARP_SHADER_OPT"), OsString::from("0"))].into_iter()));
-        assert!(decode(&bytes, &switched.identity()).is_none());
+        assert!(read(&bytes, &switched.identity()).is_none());
     }
 }

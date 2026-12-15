@@ -555,3 +555,92 @@ fn the_disk_writer_backlog_is_counted_in_bytes() {
     assert_eq!(queued_bytes(), before, "the writer forgets the entry and its bytes");
     drop(store);
 }
+
+#[test]
+fn a_labels_shaders_are_its_hashes_sorted_once_or_none() {
+    let h = |s: &str| super::super::manifest::hex::<8>(s).unwrap();
+    assert_eq!(
+        shader_hashes("[vertex fedcba9876543210, pixel 0123456789abcdef]"),
+        Some(vec![h("0123456789abcdef"), h("fedcba9876543210")])
+    );
+    assert_eq!(shader_hashes("[compute 0123456789abcdef]"), Some(vec![h("0123456789abcdef")]));
+    assert_eq!(
+        shader_hashes("[mesh 0123456789abcdef, pixel 0123456789abcdef]"),
+        Some(vec![h("0123456789abcdef")])
+    );
+    for unknown in [
+        "",
+        "[]",
+        "vertex 0123456789abcdef",
+        "[vertex 0123456789ABCDEF]",
+        "[vertex 0123456789abcde]",
+        "[vertex 0123456789abcdef, pixel]",
+        "[vertex 0123456789abcdef extra]",
+        "[vertex 0123456789abcdef, pixel nothex0123456789]",
+    ] {
+        assert_eq!(shader_hashes(unknown), None, "{unknown:?}");
+    }
+}
+
+/// The shaders `super::manifest` keeps with a name are those of the label
+/// set when that name was asked for, taken once with it.
+#[test]
+fn the_last_shaders_are_taken_with_the_last_name() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    let _ = take_last_name();
+    let _ = take_last_shaders();
+    label("[vertex 0123456789abcdef, pixel fedcba9876543210]".to_owned());
+    assert!(!driver.request(&store, BLOB_A, false));
+    assert_eq!(take_last_name().as_deref(), Some(PSO));
+    assert_eq!(take_last_shaders().map(|s| s.len()), Some(2));
+    assert_eq!(take_last_shaders(), None, "taken once");
+    // A label that does not name its shaders' hashes leaves none.
+    label("our own pipeline".to_owned());
+    assert!(driver.request(&store, BLOB_A, true) || store.pending.lock().unwrap().contains_key(PSO));
+    assert_eq!(take_last_name().as_deref(), Some(PSO));
+    assert_eq!(take_last_shaders(), None);
+    label(String::new());
+}
+
+/// A truncated or missing entry is not on disk for the warm manifest or a
+/// warm start: the pipeline is described and made, and its entry replaced.
+#[test]
+fn a_truncated_or_missing_blob_is_not_passed_over_and_is_made_again() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first = disk(&scratch.0, A);
+    assert!(!driver.request(&first, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first, BLOB_A);
+    drop(first);
+
+    let path = {
+        let store = disk(&scratch.0, A);
+        assert!(store.on_disk(PSO));
+        entry(&store)
+    };
+    let whole = fs::read(&path).unwrap();
+    // Cut in the blob, in the header, or the file gone.
+    for cut in [Some(whole.len() - 1), Some(HEADER + 1), Some(HEADER), Some(10), None] {
+        match cut {
+            Some(len) => fs::write(&path, &whole[..len]).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        let store = disk(&scratch.0, A);
+        assert!(!store.on_disk(PSO), "{cut:?}");
+        assert!(!driver.request(&store, BLOB_A, true), "a warm start passed it over: {cut:?}");
+        driver.assert_calls(&[Call::Compiled]);
+        await_persistence(&store, BLOB_A);
+        assert!(store.on_disk(PSO), "repaired: {cut:?}");
+    }
+    // A longer file than its header says is not whole either.
+    fs::write(&path, [whole.as_slice(), b"!"].concat()).unwrap();
+    assert!(!disk(&scratch.0, A).on_disk(PSO));
+    // Nor one of another tag.
+    let mut tagged = whole.clone();
+    tagged[0] ^= 1;
+    fs::write(&path, &tagged).unwrap();
+    assert!(!disk(&scratch.0, A).on_disk(PSO));
+}

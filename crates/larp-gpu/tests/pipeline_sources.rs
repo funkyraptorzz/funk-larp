@@ -7,9 +7,15 @@
 //!
 //! `build.rs` hashes every `.rs` file under `crates/larp-gpu/src/` and
 //! `crates/larp-shader/src/` and publishes their crate-prefixed, `/`-separated
-//! paths in `LARP_PIPELINE_SOURCE_FILES`, one per line.
+//! paths in `LARP_PIPELINE_SOURCE_FILES`, comma-separated; those compiled only
+//! for tests, covered by their path alone, in `LARP_PIPELINE_TEST_ONLY_FILES`.
+//! `build.rs`'s own tests (its source normalizer) run here too.
 
 use std::path::{Path, PathBuf};
+
+#[allow(dead_code)]
+#[path = "../build.rs"]
+mod build_script;
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -74,4 +80,35 @@ fn every_pipeline_module_is_in_the_build_fingerprint() {
         extra.is_empty(),
         "the build-time fingerprint names pipeline modules that are not on disk: {extra:?}"
     );
+}
+
+/// The files left out of the fingerprint's contents are those compiled only
+/// for tests: the blobs' test modules are, the pipeline modules a shipped
+/// build compiles are not, and each of them is still covered by its path.
+#[test]
+fn only_test_modules_are_hashed_by_path_alone() {
+    let hashed: std::collections::HashSet<&str> =
+        env!("LARP_PIPELINE_SOURCE_FILES").split(',').filter(|p| !p.is_empty()).collect();
+    let tests: std::collections::HashSet<&str> =
+        env!("LARP_PIPELINE_TEST_ONLY_FILES").split(',').filter(|p| !p.is_empty()).collect();
+    for test in &tests {
+        assert!(hashed.contains(test), "{test} is test-only but not covered");
+    }
+    for test in ["larp-gpu/src/pipeline/blobs/tests.rs", "larp-gpu/src/pipeline/blobs/hardware_test.rs"] {
+        assert!(tests.contains(test), "{test} is not recognised as test-only: {tests:?}");
+    }
+    for shipped in [
+        "larp-gpu/src/lib.rs",
+        "larp-gpu/src/pipeline.rs",
+        "larp-gpu/src/pipeline/blobs.rs",
+        "larp-gpu/src/pipeline/manifest.rs",
+        "larp-gpu/src/pipeline/make.rs",
+        "larp-gpu/src/pipeline/host.rs",
+        "larp-gpu/src/shader_cache.rs",
+        "larp-gpu/src/shader_replace.rs",
+        "larp-shader/src/lib.rs",
+    ] {
+        assert!(hashed.contains(shipped), "{shipped} is not hashed");
+        assert!(!tests.contains(shipped), "{shipped} is shipped code but hashed by path alone");
+    }
 }
