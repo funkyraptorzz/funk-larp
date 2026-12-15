@@ -174,8 +174,8 @@ fn omm_mode() -> OmmMode {
         let val = env_var("LARP_RT_OMM", "CLANCY_RT_OMM");
         match val.as_deref().map(str::trim) {
             Some("experimental") => OmmMode::Experimental,
-            Some("0" | "off") => OmmMode::Off,
-            _ => OmmMode::Bake,
+            Some("1" | "on" | "true" | "bake") => OmmMode::Bake,
+            _ => OmmMode::Off,
         }
     })
 }

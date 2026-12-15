@@ -14,7 +14,10 @@
 //!   the frames itself at each of our presents. Every present is tagged with
 //!   the copies of the frame's depth and motion vectors that
 //!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
-//!   constants made from the same camera. Reflex's sleep and PCL markers
+//!   constants made from the same camera. [`prepare`] takes them before the
+//!   present's list is recorded, so Reflex 2 Frame Warp ([`crate::framewarp`])
+//!   can warp the frame in it; [`before_present`] tags what was recorded, with
+//!   the warp's distortion field. Reflex's sleep and PCL markers
 //!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
 //! - `ngx` (the default, on Windows and under Wine alike): larp's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
@@ -287,7 +290,8 @@ fn load_and_init() -> Result<(), String> {
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
     let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let latewarp_dir = crate::framewarp::latewarp_search_dir().map(PathBuf::from);
+    let search_dirs = plugin_search_paths(&dir, &[dlss_dir.as_deref(), latewarp_dir.as_deref()]);
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
@@ -462,14 +466,15 @@ fn wide(path: &Path) -> Vec<u16> {
 /// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
 /// omitting the DLSS folder causes larp's subsequent NGX DLSS Super Resolution
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
-/// is duplicated into `<exe>\streamline` (issue #1080).
-fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
-    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
-    let mut dirs = vec![primary.clone()];
-    if let Some(dlss) = dlss_dir {
-        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
-        if !same_path(&primary, &secondary) {
-            dirs.push(secondary);
+/// is duplicated into `<exe>\streamline` (issue #1080). The folder of
+/// `nvngx_latewarp.dll` (Reflex 2 Frame Warp) is last, for the same reason.
+fn plugin_search_paths(streamline_dir: &Path, others: &[Option<&Path>]) -> Vec<PathBuf> {
+    let full = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut dirs = vec![full(streamline_dir)];
+    for other in others.iter().flatten() {
+        let other = full(other);
+        if !dirs.iter().any(|dir| same_path(dir, &other)) {
+            dirs.push(other);
         }
     }
     dirs
@@ -898,10 +903,62 @@ struct State {
     stepped_down: bool,
     /// Whether `BUFFER_HUDLESS_COLOR` was tagged on the previous frame.
     hudless_tagged: bool,
-    /// The input & hudless copies tagged last: kept until later presents finish.
+    /// Frame Warp's distortion field.
+    field: FieldState,
+    /// The frame last tagged, whose token a resize clears the field with.
+    last_frame: u64,
+    /// The inputs, hudless copies and fields tagged last: kept until later presents finish.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+}
+
+/// The distortion field's tag. Streamline holds a `VALID_UNTIL_PRESENT` tag
+/// until it is given another, so a frame no field describes has to clear it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FieldState {
+    /// Streamline may hold a field.
+    field_tagged: bool,
+    /// The field could not be recorded or was refused: no warp with
+    /// generated frames until a resize.
+    field_refused: bool,
+}
+
+/// What a present's tags say of the distortion field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldTag {
+    /// The frame's own field.
+    Set,
+    /// A null tag: the field held is an earlier frame's.
+    Clear,
+    /// Nothing: none is held.
+    Leave,
+}
+
+impl FieldState {
+    /// The tag of a frame, `recorded`: with a field of its own.
+    fn tag(&self, recorded: bool) -> FieldTag {
+        if recorded {
+            FieldTag::Set
+        } else if self.field_tagged {
+            FieldTag::Clear
+        } else {
+            FieldTag::Leave
+        }
+    }
+
+    /// `tag` was given to Streamline, which took it or not (`ok`).
+    fn sent(&mut self, tag: FieldTag, ok: bool) {
+        match tag {
+            FieldTag::Set => {
+                // Held or not after a refusal: cleared at the next chance.
+                self.field_tagged = true;
+                self.field_refused |= !ok;
+            }
+            FieldTag::Clear if ok => self.field_tagged = false,
+            FieldTag::Clear | FieldTag::Leave => {}
+        }
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -912,35 +969,129 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags (depth, motion
-/// vectors, and optional HUD-less color buffer), and frame generation switched
-/// as the layer's setting asks. Call only on a swap chain that is Streamline's
-/// ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12Resource>) {
-    if !live() {
-        return;
+/// How many tagged frames' textures are kept for DLSS-G.
+pub(crate) fn kept_frames() -> usize {
+    buffers().max(4) as usize + 2
+}
+
+/// A present's frame between [`prepare`] and [`before_present`].
+pub(crate) struct Prepared {
+    frame: u64,
+    size: [u32; 2],
+    /// The frames asked to be generated to it, read once for the whole present.
+    wanted: u32,
+    token: Option<*mut abi::FrameToken>,
+    inputs: Option<crate::dlssfg::ForStreamline>,
+    /// The constants Streamline took for the frame.
+    constants: Option<abi::Constants>,
+    sizes: Option<[[u32; 2]; 3]>,
+    field_refused: bool,
+}
+
+impl Prepared {
+    /// Frames are asked to be generated (else this presents like a plain
+    /// swap chain, and the frame's inputs are left to Frame Warp).
+    pub(crate) fn generating(&self) -> bool {
+        self.wanted != 0
     }
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+
+    /// The frame can be tagged: Streamline has its constants.
+    pub(crate) fn usable(&self) -> bool {
+        self.constants.is_some()
+    }
+
+    /// DLSS-G refused the distortion field since the last resize.
+    pub(crate) fn field_refused(&self) -> bool {
+        self.field_refused
+    }
+
+    /// The scale of the motion vectors, as in the frame's constants.
+    pub(crate) fn mvec_scale(&self) -> [f32; 2] {
+        self.constants.map_or([0.0; 2], |c| c.mvec_scale)
+    }
+
+    /// The frame's inputs for Frame Warp, if it has the title's camera.
+    pub(crate) fn for_framewarp(&self) -> Option<crate::framewarp::WarpFrameInputs> {
+        let constants = self.constants.as_ref()?;
+        self.inputs.as_ref()?.for_framewarp(constants.reset == abi::TRUE)
+    }
+}
+
+/// What Frame Warp recorded for a present, for its tags.
+pub(crate) struct Warped {
+    /// How it was asked to warp (`None`: paused or refused).
+    pub(crate) path: Option<crate::framewarp::WarpPath>,
+    /// The back buffer and the HUD-less tag are the warped picture.
+    pub(crate) warped: bool,
+    pub(crate) field: Option<crate::framewarp::field::Field>,
+    pub(crate) field_failed: bool,
+    /// Where the title's interface is, for the log.
+    pub(crate) hud: &'static str,
+}
+
+/// Before the list of the present of frame `frame` (its Reflex number) of a
+/// picture of `size` (the back buffer's) is recorded: the frame's inputs are
+/// taken and its constants given to Streamline, as it was rendered. `None`
+/// on a swap chain that is not Streamline's ([`live`]).
+pub(crate) fn prepare(frame: u64, size: [u32; 2]) -> Option<Prepared> {
+    if !live() {
+        return None;
+    }
+    let sl = SL.get()?;
     PRESENTS.fetch_add(1, Relaxed);
     let wanted = crate::dlssfg::asked_count();
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.previous_sizes.take();
+    // With generation off the inputs stay for `take_for_framewarp`;
+    // [`before_present`] drops what it leaves.
+    let inputs = if wanted != 0 { crate::dlssfg::for_streamline(frame != 0) } else { None };
+    let (previous_sizes, field_refused) = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state.get_or_insert_with(State::default);
+        (state.previous_sizes.take(), state.field.field_refused)
+    };
+    let token = if frame == 0 { None } else { frame_token(sl, index(frame)) };
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
-        return;
-    }
-    let Some(token) = frame_token(sl, index(frame)) else {
+    } else if token.is_none() {
         once!(warn, frame, "Streamline: no frame token");
+    }
+    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let constants = token.zip(inputs.as_ref()).and_then(|(token, f)| {
+        let constants = f.constants(previous_sizes != sizes);
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // SAFETY: constants for this frame and viewport.
+        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if code != 0 {
+            once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+            return None;
+        }
+        Some(constants)
+    });
+    Some(Prepared { frame, size, wanted, token, inputs, constants, sizes, field_refused })
+}
+
+/// Before the present of `prepared`, its list submitted: the frame's tags
+/// (depth, motion vectors, and optional HUD-less color buffer and distortion
+/// field, both of the picture in the back buffer), and frame generation
+/// switched as the layer's setting asks.
+pub(crate) fn before_present(prepared: Prepared, hudless: Option<ID3D12Resource>, warp: Option<Warped>) {
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Prepared { frame, size, wanted, token, inputs, constants, sizes, .. } = prepared;
+    if wanted == 0 {
+        // The frame is consumed even with generation off.
+        drop(crate::dlssfg::for_streamline(false));
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state.get_or_insert_with(State::default);
+    let Some(token) = token else {
         switch(functions, state, false, wanted, size);
         return;
     };
+    let was_refused = state.field.field_refused;
+    state.field.field_refused |= warp.as_ref().is_some_and(|w| w.field_failed);
+    let field = warp.as_ref().and_then(|w| w.field.clone());
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let hudless = hudless.filter(|h| {
         // Streamline requires BUFFER_HUDLESS_COLOR to match the back buffer dimensions.
@@ -948,19 +1099,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
         let desc = unsafe { h.GetDesc() };
         desc.Width as u32 == size[0] && desc.Height == size[1]
     });
-    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
-        // SAFETY: constants for this frame and viewport.
-        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
-            once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            return false;
-        }
+    let tagged = inputs.as_ref().zip(constants.as_ref()).is_some_and(|(f, constants)| {
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         let mut hud_res = hudless.as_ref().map(|h| abi::Resource::texture(h.as_raw(), HUDLESS_STATE));
-        let mut tags = Vec::with_capacity(3);
+        let mut field_res = field
+            .as_ref()
+            .map(|f| abi::Resource::texture(f.texture.as_raw(), crate::framewarp::field::REST.0 as u32));
+        let mut tags = Vec::with_capacity(4);
         tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
         tags.push(abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)));
         if let Some(ref mut hud) = hud_res {
@@ -971,9 +1117,20 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
             tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
             state.hudless_tagged = false;
         }
+        let field_tag = state.field.tag(field_res.is_some());
+        if field_tag != FieldTag::Leave {
+            tags.push(abi::ResourceTag::new(
+                field_res.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+                abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(field.as_ref().map_or(size, |f| f.size)),
+            ));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        state.field.sent(field_tag, code == 0);
+        state.last_frame = frame;
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -995,19 +1152,54 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<ID3D12R
         );
         true
     });
-    if !tagged && state.on {
+    if !tagged && (state.on || state.field.field_tagged) {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let mut kinds = vec![abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR];
+        let field_tag = state.field.tag(false);
+        if field_tag == FieldTag::Clear {
+            kinds.push(abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD);
+        }
+        let tags: Vec<_> = kinds
+            .into_iter()
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)))
+            .collect();
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        state.field.sent(field_tag, code == 0);
         state.hudless_tagged = false;
+    }
+    if let Some(w) = warp.as_ref().filter(|w| w.warped || w.field_failed) {
+        let field_status = if w.field_failed {
+            "not recorded"
+        } else if field.is_none() {
+            "off (LARP_FRAME_WARP_FG_FIELD=0)"
+        } else if tagged {
+            "tagged"
+        } else {
+            "refused"
+        };
+        once!(
+            info,
+            path = ?w.path,
+            hud = w.hud,
+            mvec_scale = ?constants.map(|c| c.mvec_scale),
+            field = field_status,
+            field_size = ?field.as_ref().map(|f| f.size),
+            hudless = hudless.is_some(),
+            generated = wanted,
+            "frame warp: the first warped frame given to Streamline's DLSS Frame Generation"
+        );
+    }
+    if state.field.field_refused && !was_refused {
+        // Later presents say so themselves (`framewarp::present_path`), and
+        // not while generation is off.
+        crate::framewarp::note(crate::framewarp::WarpState::FieldRefused);
+        tracing::warn!("frame warp: distortion field unavailable, frames are generated without the warp until a resize");
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(Box::new((f.keep, hudless)));
-        let keep_max = buffers().max(4) as usize + 2;
-        if state.kept.len() > keep_max {
+        state.kept.push(Box::new((f.keep, hudless, field)));
+        if state.kept.len() > kept_frames() {
             state.kept.remove(0);
         }
     }
@@ -1287,13 +1479,32 @@ fn held_stuck() -> std::sync::MutexGuard<'static, Stuck> {
 }
 
 /// Before the swap chain's buffers are made again: frame generation off
-/// (asked on again at the next present).
+/// (asked on again at the next present), and a refused distortion field
+/// may be tried again.
 pub(crate) fn resizing() {
     if !live() {
         return;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_mut() {
+        if s.field.field_tagged
+            && let Some(sl) = SL.get()
+            && let Some(token) = frame_token(sl, index(s.last_frame))
+        {
+            // Of the old size: not left for the next frames.
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            let tag = abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::default(),
+            );
+            // SAFETY: one null tag.
+            unsafe { (sl.set_tag_for_frame)(token, &viewport, &tag, 1, std::ptr::null_mut()) };
+        }
+        s.field = FieldState::default();
+    }
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1380,10 +1591,54 @@ mod tests {
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
         let sl = Path::new(r"C:\Larp\bin\streamline");
         let dlss = Path::new(r"C:\Larp\bin\dlss");
-        let paths = plugin_search_paths(sl, Some(dlss));
+        // `nvngx_latewarp.dll` beside the DLSS models: no third folder.
+        let paths = plugin_search_paths(sl, &[Some(dlss), Some(dlss)]);
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
         assert!(same_path(&paths[1], dlss));
+        // Elsewhere (`LARP_LATEWARP_PATH`, NVIDIA's downloads): after them.
+        let latewarp = Path::new(r"D:\latewarp");
+        let paths = plugin_search_paths(sl, &[Some(dlss), Some(latewarp)]);
+        assert_eq!(paths.len(), 3);
+        assert!(same_path(&paths[2], latewarp));
+        assert_eq!(plugin_search_paths(sl, &[None, Some(latewarp)]).len(), 2);
+    }
+
+    #[test]
+    fn a_field_no_frame_renews_is_cleared_once() {
+        let mut field = FieldState::default();
+        // Never warped: Streamline hears nothing of a field.
+        assert_eq!(field.tag(false), FieldTag::Leave);
+        // Warped frames, then one without a field.
+        for _ in 0..3 {
+            assert_eq!(field.tag(true), FieldTag::Set);
+            field.sent(FieldTag::Set, true);
+        }
+        assert_eq!(field.tag(false), FieldTag::Clear);
+        // A null tag that did not go through is sent again.
+        field.sent(FieldTag::Clear, false);
+        assert_eq!(field.tag(false), FieldTag::Clear);
+        field.sent(FieldTag::Clear, true);
+        assert_eq!(field.tag(false), FieldTag::Leave);
+        assert_eq!(field, FieldState::default(), "clearing refuses nothing");
+    }
+
+    #[test]
+    fn a_refused_field_is_cleared_and_stays_refused_until_a_resize() {
+        // STATE's, as `resizing` resets it (no Streamline in unit tests).
+        let mut field = FieldState::default();
+        field.sent(field.tag(true), false);
+        assert!(field.field_refused);
+        // Streamline may have kept it all the same.
+        assert_eq!(field.tag(false), FieldTag::Clear);
+        field.sent(FieldTag::Clear, true);
+        assert_eq!(field, FieldState { field_tagged: false, field_refused: true });
+        // Later frames without a field do not lift it.
+        field.sent(field.tag(false), true);
+        assert!(field.field_refused);
+        field = FieldState::default();
+        assert_eq!(field.tag(false), FieldTag::Leave);
+        assert!(!field.field_refused);
     }
 
     #[test]
@@ -1433,7 +1688,7 @@ mod tests {
     fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
         let sl = Path::new(r"C:\Larp\bin\streamline");
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
-        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
-        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[Some(sl_variant)]).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[None, None]).len(), 1);
     }
 }

@@ -789,7 +789,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "Reflex 2 Frame Warp",
-        about: "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll (Launcher -> Runtimes) and an upscaler. Paused while frame generation runs. Off by default.",
+        about: "Experimental. Warps the 3D view to your aim, also with Streamline DLSS-G (not other FG). RTX, upscaler, Launcher -> Runtimes DLL. Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
@@ -1248,6 +1248,7 @@ mod traced_tests {
         assert_eq!(warp.target.layer_default(), Some("off"));
         assert_eq!(warp.choices[0].value, 0.0, "off is the first choice");
         assert!(warp.about.contains("Launcher -> Runtimes") && warp.about.contains("Off by default"));
+        assert!(warp.about.contains("Streamline DLSS-G (not other FG)"));
         let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
         assert_eq!(reach.page, Page::Picture);
         assert_eq!(reach.target, Target::FrameWarpReach);

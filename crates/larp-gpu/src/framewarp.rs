@@ -32,11 +32,8 @@ use windows::core::Interface;
 use crate::dlssfg::View;
 use crate::host::Host;
 
-/// The DLSS-G distortion field (`tomk134`'s Frame-Warp-with-Frame-Gen fix):
-/// compiled and unit-tested here, but not yet wired into funk-larp's frame
-/// generation backends (`crate::slfg` / `crate::dlssfg`), which present
-/// through a different ABI than VODKA's `streamline_frame`.
-#[allow(dead_code)]
+/// The DLSS-G distortion field (`tomk134`'s Frame-Warp-with-Frame-Gen fix),
+/// recorded by [`record_for_generation`] and tagged by `crate::slfg`.
 pub(crate) mod field;
 mod margin;
 
@@ -115,8 +112,8 @@ fn switch(value: Option<&str>, default: bool) -> bool {
 }
 
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
-/// On unless `LARP_FRAME_WARP_WITH_FG` disables it: with DLSS-G running and this
-/// off, no warp is ever recorded.
+/// On unless `LARP_FRAME_WARP_WITH_FG` disables it: with Streamline's DLSS-G
+/// running and this off, no warp is recorded.
 static WITH_FG: AtomicBool = AtomicBool::new(true);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 const DEFAULT_REACH_DEG: f32 = 1.9;
@@ -166,9 +163,9 @@ pub(crate) enum WarpState {
     MissingDll = 2,
     /// NGX or feature 15 failed (sticky for this session).
     NgxFailed = 3,
-    /// Frame generation presents this frame. No funk-larp generator (DLSS-G,
-    /// Streamline, FSR or XeSS FG) records a warp yet, so any of them pauses it;
-    /// `LARP_FRAME_WARP_WITH_FG=0` only changes the reason shown.
+    /// Frame generation that takes no warped picture presents this frame: the
+    /// built-in `ngx` DLSS-G, FSR or XeSS FG, or Streamline's DLSS-G with
+    /// `LARP_FRAME_WARP_WITH_FG=0`.
     BlockedByFg = 4,
     /// Streamline refused the distortion field (until resize).
     FieldRefused = 5,
@@ -317,6 +314,8 @@ pub fn set_mode(mode: Mode) {
             LAST_GPU_US.store(0, Ordering::Relaxed);
             LAST_AGE_MS_X10.store(0, Ordering::Relaxed);
             LAST_WARP_DEG_X100.store(0, Ordering::Relaxed);
+            // Lists and DLSS-G keep their own references to what they still read.
+            *GENERATION_WORK.lock().unwrap_or_else(|e| e.into_inner()) = GenerationWork::new();
         }
     }
 }
@@ -340,9 +339,8 @@ pub(crate) fn wants_inputs() -> bool {
     active()
 }
 
-/// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
+/// Whether Frame Warp should also warp the HUDless frame when Streamline's DLSS FG / MFG is on.
 #[inline]
-#[allow(dead_code)] // The Frame-Warp-with-FG present path (`LARP_FRAME_WARP_WITH_FG`).
 pub(crate) fn with_fg_active() -> bool {
     active() && WITH_FG.load(Ordering::Relaxed)
 }
@@ -350,16 +348,17 @@ pub(crate) fn with_fg_active() -> bool {
 /// The optional field describes a rotation around the eye. A translated
 /// view needs depth-dependent disocclusion handling and cannot use it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // `FrameGeneration` / `RotationField` belong to the Frame-Warp-with-FG path.
 pub(crate) enum WarpPath {
+    /// No frame is generated: the warped picture goes to the back buffer.
     Direct,
+    /// DLSS-G is given the warped picture without a field (`LARP_FRAME_WARP_FG_FIELD=0`).
     FrameGeneration,
+    /// DLSS-G is given the warped picture and its distortion field.
     RotationField,
 }
 
 impl WarpPath {
-    #[allow(dead_code)] // Only the Frame-Warp-with-FG present path selects a non-direct path.
-    pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
+    fn for_generation(field: bool, refused: bool) -> Option<Self> {
         match (field, refused) {
             (false, _) => Some(Self::FrameGeneration),
             (true, false) => Some(Self::RotationField),
@@ -372,12 +371,41 @@ impl WarpPath {
     }
 }
 
-#[allow(dead_code)] // Selected only by the Frame-Warp-with-FG present path.
-pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
-    if !with_fg_active() {
-        return None;
+/// How this present is warped, or why it is not. `foreign`: a generator that
+/// takes no warped picture presents it (the built-in `ngx`, FSR or XeSS);
+/// `generating`: Streamline's DLSS-G is asked for frames; `refused`: it
+/// refused the distortion field since the last resize. A Streamline swap
+/// chain with no frames asked of it presents like a plain one.
+pub(crate) fn present_path(foreign: bool, generating: bool, refused: bool) -> Result<WarpPath, WarpState> {
+    choose_path(foreign, generating, refused, WITH_FG.load(Ordering::Relaxed), fg_field())
+}
+
+fn choose_path(
+    foreign: bool,
+    generating: bool,
+    refused: bool,
+    with_fg: bool,
+    field: bool,
+) -> Result<WarpPath, WarpState> {
+    if foreign || (generating && !with_fg) {
+        Err(WarpState::BlockedByFg)
+    } else if generating {
+        WarpPath::for_generation(field, refused).ok_or(WarpState::FieldRefused)
+    } else {
+        Ok(WarpPath::Direct)
     }
-    WarpPath::for_generation(fg_field(), refused)
+}
+
+/// Whether the warped picture may reach the back buffer and DLSS-G. A field
+/// describes one frame's warp only: on the field path a warp whose field was
+/// not recorded stays out of both, though its card work ran.
+fn use_warped_picture(path: Option<WarpPath>, warped: bool, recorded: bool) -> bool {
+    warped
+        && match path {
+            Some(WarpPath::Direct | WarpPath::FrameGeneration) => true,
+            Some(WarpPath::RotationField) => recorded,
+            None => false,
+        }
 }
 
 /// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
@@ -430,24 +458,32 @@ impl OverlayStats {
         }
     }
 
-    /// The F10 status line.
-    fn status(&self) -> String {
+    /// The F10 status line. `shown`: the frames Streamline's DLSS-G shows for
+    /// each of the title's (1: none generated).
+    fn status(&self, shown: u32) -> String {
+        let with = if shown > 1 { format!(" + DLSS-G {shown}x") } else { String::new() };
         match self.state {
             WarpState::MissingDll => "nvngx_latewarp.dll not found (install via Launcher -> Runtimes)".to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
             }
-            WarpState::BlockedByFg => "Paused: frame generation is on (turn it off to warp)".to_owned(),
+            WarpState::BlockedByFg => {
+                "Paused: frame generation is on (only Streamline DLSS-G can warp)".to_owned()
+            }
             WarpState::FieldRefused => "Paused: DLSS-G refused the distortion field (until resize)".to_owned(),
             WarpState::Stretched => "Paused: picture stretched to the window".to_owned(),
             WarpState::CalibratingMouse => "NVIDIA Reflex 2 (calibrating mouse...)".to_owned(),
-            WarpState::Ready => "NVIDIA Reflex 2 ready (warps while the camera turns)".to_owned(),
+            WarpState::Ready => format!("NVIDIA Reflex 2{with} ready (warps while the camera turns)"),
+            WarpState::Active if self.gpu_us > 0 && shown > 1 => format!(
+                "Reflex 2{with} | {} us GPU | input age {:.1} ms | {:.2} deg",
+                self.gpu_us, self.age_ms, self.warp_deg
+            ),
             WarpState::Active if self.gpu_us > 0 => format!(
                 "NVIDIA Reflex 2 (NGX) | {} us GPU | input age {:.1} ms | {:.2} deg",
                 self.gpu_us, self.age_ms, self.warp_deg
             ),
-            WarpState::Active => "NVIDIA Reflex 2 (NGX)".to_owned(),
+            WarpState::Active => format!("NVIDIA Reflex 2 (NGX){with}"),
         }
     }
 }
@@ -460,7 +496,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
 
 /// Live status string for the in-game F10 menu.
 pub fn status() -> String {
-    overlay_stats().map(|s| s.status()).unwrap_or_default()
+    overlay_stats().map(|s| s.status(crate::slfg::shown_per_frame())).unwrap_or_default()
 }
 
 // ============================================================================
@@ -1868,6 +1904,8 @@ static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
 pub(crate) fn before_resize() {
     // A resize clears a refused field; the next frame states its own reason.
     clear_field_refused();
+    // Lists and DLSS-G keep their own references to what they still read.
+    *GENERATION_WORK.lock().unwrap_or_else(|e| e.into_inner()) = GenerationWork::new();
     // A previously active engine can still own the old size after a toggle.
     if let Some(engine) = ENGINE.get() && let Ok(mut eng) = engine.lock() {
         eng.before_resize();
@@ -2081,6 +2119,145 @@ pub(crate) fn record_warp(
     Some(target_view)
 }
 
+/// The pictures given to DLSS-G without the interface, in turn: a tag is
+/// valid until its present, and the generator may read it a little longer.
+struct HudlessRing {
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    next: usize,
+    textures: Vec<ID3D12Resource>,
+}
+
+impl HudlessRing {
+    fn take(slot: &mut Option<Self>, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if slot.as_ref().is_none_or(|ring| ring.size != size || ring.format != format) {
+            *slot = Some(Self { size, format, next: 0, textures: Vec::new() });
+        }
+        let ring = slot.as_mut()?;
+        // As many as `crate::slfg` keeps tagged frames.
+        let at = ring.next % crate::slfg::kept_frames();
+        if at == ring.textures.len() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            ring.textures.push(crate::dlssfg::texture(&desc, crate::hudless::HUDLESS_REST)?);
+        }
+        ring.next = at + 1;
+        ring.textures.get(at).cloned()
+    }
+}
+
+/// What the presents with Streamline's frame generation keep between frames.
+struct GenerationWork {
+    field: Option<field::Field>,
+    ring: Option<HudlessRing>,
+}
+
+impl GenerationWork {
+    const fn new() -> Self {
+        Self { field: None, ring: None }
+    }
+}
+
+static GENERATION_WORK: Mutex<GenerationWork> = Mutex::new(GenerationWork::new());
+
+/// What [`record_for_generation`] recorded for a present: the back buffer,
+/// the HUD-less tag and the field all describe the same picture.
+pub(crate) struct GenerationFrame {
+    /// The warped scene, in `COPY_SOURCE`, for the back buffer (`None`: the
+    /// title's own picture).
+    pub(crate) picture: Option<ID3D12Resource>,
+    /// The same picture for DLSS-G, in `HUDLESS_REST`.
+    pub(crate) hudless: Option<ID3D12Resource>,
+    /// The field to tag, in [`field::REST`].
+    pub(crate) field: Option<field::Field>,
+    /// The field could not be made or recorded: no warp until a resize.
+    pub(crate) field_failed: bool,
+}
+
+/// Records the warp of a frame Streamline's DLSS-G generates from, its
+/// distortion field and the copy of the scene without the interface DLSS-G
+/// is tagged with, on `copy`, which holds all of it until it has run. `path`
+/// is `None` while the warp is refused; `raw_hudless` is the scene in front
+/// of an interface the title drew into `shown` itself. A frame that is not
+/// warped is tagged the same way, so the tags do not come and go as the
+/// camera turns and stops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_for_generation(
+    host: &Host,
+    copy: &crate::host::HostList,
+    shown: &crate::resource::HostTexture,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    inputs: Option<WarpFrameInputs>,
+    path: Option<WarpPath>,
+    mvec_scale: [f32; 2],
+    raw_hudless: Option<&ID3D12Resource>,
+) -> GenerationFrame {
+    let list = &copy.list;
+    let mut work = WarpWork::default();
+    let target = path
+        .zip(inputs.as_ref())
+        .and_then(|(path, inputs)| record_warp(host, list, shown, size, format, inputs, path, &mut work));
+    let mut kept = GENERATION_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut recorded, mut field_failed) = (false, false);
+    // From the first warp on, a still frame writes a zero field: DLSS-G never
+    // sees an earlier frame's rotation.
+    if path == Some(WarpPath::RotationField)
+        && (target.is_some() || kept.field.is_some())
+        && let Some(inputs) = &inputs
+    {
+        match field::Field::ensure(&mut kept.field, &host.device, size) {
+            Ok(()) => {
+                recorded = kept
+                    .field
+                    .as_ref()
+                    .is_some_and(|f| f.record(list, &inputs.view, &target.unwrap_or(inputs.view), mvec_scale));
+            }
+            Err(error) => tracing::warn!(%error, "frame warp: could not create the DLSS-G distortion field"),
+        }
+        field_failed = !recorded;
+    }
+    let field = kept.field.clone().filter(|_| recorded);
+    if field_failed {
+        kept.field = None;
+    }
+    let warped = use_warped_picture(path, target.is_some(), recorded);
+    let picture = work.output.clone().filter(|_| warped);
+    let hudless = match (&picture, raw_hudless) {
+        // Not warped, and the title's interface is in its picture.
+        (None, Some(raw)) => Some(raw.clone()),
+        // Without a texture for it nothing is tagged: the picture as it was
+        // before the warp would not be the back buffer's.
+        _ => HudlessRing::take(&mut kept.ring, size, format).inspect(|ours| {
+            let (read, unread) = if picture.is_none() {
+                crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE)
+            } else {
+                Default::default()
+            };
+            crate::barriers::record_textures(list, &read);
+            // SAFETY: an open list; the warp's output rests in COPY_SOURCE and
+            // the title's picture is bracketed to it; ours leaves its state of
+            // rest for the copy and returns. Same size, one level, one family.
+            unsafe {
+                list.ResourceBarrier(&[transition(ours, crate::hudless::HUDLESS_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(ours, picture.as_ref().unwrap_or(&shown.texture));
+                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::HUDLESS_REST)]);
+            }
+            crate::barriers::record_textures(list, &unread);
+        }),
+    };
+    copy.hold(Box::new((inputs.map(|i| i.depth), work, field.clone(), hudless.clone())));
+    GenerationFrame { picture, hudless, field, field_failed }
+}
+
 #[cfg(test)]
 mod camera_tests;
 
@@ -2106,6 +2283,47 @@ mod tests {
         assert_eq!(margin_pixels(Some(" 96 ")), 96);
         assert_eq!(margin_pixels(Some("99")), 96);
         assert_eq!(margin_pixels(Some("1024")), 256);
+    }
+
+    #[test]
+    fn a_present_is_warped_unless_its_generator_takes_no_warped_picture() {
+        // Arguments: foreign generator, Streamline generating, field refused,
+        // LARP_FRAME_WARP_WITH_FG, LARP_FRAME_WARP_FG_FIELD.
+        for (with_fg, field) in [(false, false), (false, true), (true, false), (true, true)] {
+            for refused in [false, true] {
+                // A Streamline swap chain with generation off, or a plain one.
+                assert_eq!(choose_path(false, false, refused, with_fg, field), Ok(WarpPath::Direct));
+                // The built-in ngx, FSR and XeSS always pause it.
+                for generating in [false, true] {
+                    assert_eq!(
+                        choose_path(true, generating, refused, with_fg, field),
+                        Err(WarpState::BlockedByFg)
+                    );
+                }
+            }
+        }
+        assert_eq!(choose_path(false, true, false, true, true), Ok(WarpPath::RotationField));
+        assert_eq!(choose_path(false, true, true, true, true), Err(WarpState::FieldRefused));
+        // Without the field there is nothing to refuse.
+        for refused in [false, true] {
+            assert_eq!(choose_path(false, true, refused, true, false), Ok(WarpPath::FrameGeneration));
+            assert_eq!(choose_path(false, true, refused, false, true), Err(WarpState::BlockedByFg));
+        }
+    }
+
+    #[test]
+    fn a_warped_picture_is_shown_only_with_the_field_that_describes_it() {
+        use WarpPath::{Direct, FrameGeneration, RotationField};
+        assert!(use_warped_picture(Some(RotationField), true, true));
+        assert!(!use_warped_picture(Some(RotationField), true, false), "warped, its field failed");
+        assert!(!use_warped_picture(Some(RotationField), false, true), "a still frame's zero field");
+        for path in [Direct, FrameGeneration] {
+            assert!(use_warped_picture(Some(path), true, false), "{path:?} has no field");
+            assert!(!use_warped_picture(Some(path), false, false), "{path:?}");
+        }
+        for recorded in [false, true] {
+            assert!(!use_warped_picture(None, true, recorded), "refused or paused");
+        }
     }
 
     #[test]
@@ -2196,25 +2414,37 @@ mod tests {
             WarpState::MissingDll, WarpState::NgxFailed, WarpState::BlockedByFg, WarpState::FieldRefused,
             WarpState::Stretched, WarpState::Ready, WarpState::Active,
         ] {
-            let text = stats(state).status();
-            assert!(!text.contains("calibrating"), "{state:?}: {text}");
-            assert!(!text.is_empty(), "{state:?}");
+            for shown in [1, 4] {
+                let text = stats(state).status(shown);
+                assert!(!text.contains("calibrating"), "{state:?}: {text}");
+                assert!(!text.is_empty(), "{state:?}");
+            }
         }
-        assert!(stats(WarpState::CalibratingMouse).status().contains("calibrating mouse"));
-        assert!(stats(WarpState::MissingDll).status().contains("nvngx_latewarp.dll"));
-        assert!(stats(WarpState::NgxFailed).status().contains("NGX feature 15 failed"));
-        assert!(stats(WarpState::BlockedByFg).status().contains("frame generation is on"));
-        assert!(stats(WarpState::MissingDll).status().contains("Launcher -> Runtimes"));
+        assert!(stats(WarpState::CalibratingMouse).status(1).contains("calibrating mouse"));
+        assert!(stats(WarpState::MissingDll).status(1).contains("nvngx_latewarp.dll"));
+        assert!(stats(WarpState::NgxFailed).status(1).contains("NGX feature 15 failed"));
+        let blocked = stats(WarpState::BlockedByFg).status(1);
+        assert!(blocked.contains("frame generation is on") && blocked.contains("Streamline"), "{blocked}");
+        assert!(stats(WarpState::MissingDll).status(1).contains("Launcher -> Runtimes"));
         let env_off = OverlayStats { with_fg: false, ..stats(WarpState::BlockedByFg) };
-        assert!(env_off.status().contains("LARP_FRAME_WARP_WITH_FG=0"));
+        assert!(env_off.status(1).contains("LARP_FRAME_WARP_WITH_FG=0"));
         let ready_after_warp = OverlayStats { gpu_us: 120, age_ms: 9.5, warp_deg: 0.4, ..stats(WarpState::Ready) };
-        assert!(ready_after_warp.status().contains("ready"));
+        assert!(ready_after_warp.status(1).contains("ready"));
         let warped = OverlayStats { state: WarpState::Active, ..ready_after_warp };
-        assert!(warped.status().contains("120 us GPU"));
+        assert!(warped.status(1).contains("120 us GPU") && !warped.status(1).contains("DLSS-G"));
+        // Beside Streamline's DLSS-G the multiplier is named; a pause never claims it.
+        for shown in 2..=4 {
+            let with = format!("Reflex 2 + DLSS-G {shown}x");
+            assert!(warped.status(shown).contains(&with) && warped.status(shown).contains("120 us GPU"));
+            assert!(ready_after_warp.status(shown).contains(&with));
+            assert!(!stats(WarpState::FieldRefused).status(shown).contains(&with));
+        }
         // The F10 status row is 74 columns wide.
         let widest = OverlayStats { gpu_us: 50_000, age_ms: 100.0, warp_deg: 15.0, ..warped };
         for s in (0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..widest }).chain([env_off]) {
-            assert!(s.status().chars().count() <= 74, "{}", s.status());
+            for shown in [1, 4] {
+                assert!(s.status(shown).chars().count() <= 74, "{}", s.status(shown));
+            }
         }
         for v in 0..=8 {
             let state = WarpState::from_u8(v);

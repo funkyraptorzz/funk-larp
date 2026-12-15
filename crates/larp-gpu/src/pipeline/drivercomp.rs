@@ -58,10 +58,11 @@ fn nvidia_host() -> bool {
     nvidia_host_for(crate::host::host_vendor(), crate::host::on_wine())
 }
 
-/// [`on`]'s decision, pure for tests: the parsed setting, or the default on
-/// a native NVIDIA host.
-fn enabled(setting: Option<bool>, nvidia: bool) -> bool {
-    setting.unwrap_or(nvidia)
+/// [`on`]'s decision, pure for tests: opt-in only (`LARP_THROTTLE_NV_COMPILER=1`).
+/// Defaulting off avoids periodic CreateToolhelp32Snapshot thread-table locks and
+/// keeps in-world shader compiles at full speed.
+fn enabled(setting: Option<bool>, _nvidia: bool) -> bool {
+    setting.unwrap_or(false)
 }
 
 fn on() -> bool {
@@ -793,13 +794,14 @@ mod tests {
     }
 
     #[test]
-    fn default_is_on_nvidia_and_zero_disables_it() {
-        // Unset: on only for a native NVIDIA host.
-        assert!(enabled(None, true));
+    fn default_is_off_and_explicit_one_enables_it() {
+        // Unset: off by default so in-world compiles run at full speed.
+        assert!(!enabled(None, true));
         assert!(!enabled(None, false));
-        // `LARP_THROTTLE_NV_COMPILER=0` disables it even on NVIDIA.
+        // `LARP_THROTTLE_NV_COMPILER=0` keeps it disabled.
         assert!(!enabled(Some(false), true));
-        // `=1` turns it on elsewhere.
+        // `=1` opts in on any host.
+        assert!(enabled(Some(true), true));
         assert!(enabled(Some(true), false));
     }
 

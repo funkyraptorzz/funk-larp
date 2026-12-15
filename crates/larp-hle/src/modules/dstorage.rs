@@ -597,14 +597,14 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
-/// On smaller non-hybrid CPUs (<= 12 threads), cap default DirectStorage
-/// decompression workers to 2 so aiming/zoom streaming bursts don't starve
-/// title recording and command-list translation (VODKA v0.6.2).
+/// On smaller non-hybrid CPUs (<= 12 threads), keep at least 4 (or half the
+/// logical thread count) DirectStorage decompression workers so open-world
+/// texture and mesh streaming isn't starved on 6-core CPUs.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
     } else if parallelism <= 12 {
-        base.min(2)
+        base.min((parallelism / 2).max(4))
     } else {
         base
     }

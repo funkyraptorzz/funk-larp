@@ -94,15 +94,68 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
-/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`, default on).
+/// Largest card (dedicated VRAM, MiB) that runs without WDDM residency
+/// priorities unless explicitly opted in (`LARP_RESIDENCY_PRIORITY=1`): 12.5 GiB.
+/// Ported from `dilih-stable 1.4`: pinning heaps at High/Maximum takes extra
+/// VRAM and causes stalls on 8-12 GB cards.
+const SMALL_CARD_MB: u32 = 12_800;
+
+fn on_by_card(asked: Option<&std::ffi::OsStr>, own_mb: u32) -> bool {
+    match asked {
+        Some(v) => flag_on(Some(v)),
+        None => own_mb == 0 || own_mb > SMALL_CARD_MB,
+    }
+}
+
+/// Whether WDDM residency priority tagging is active (`LARP_RESIDENCY_PRIORITY`).
+/// Defaults off on <= 12 GiB dedicated VRAM cards unless explicitly opted in.
 #[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LARP_RESIDENCY_PRIORITY").as_deref());
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    if let Some(on) = *EXPLICIT.get_or_init(|| {
+        let val = std::env::var_os("LARP_RESIDENCY_PRIORITY")?;
+        let on = flag_on(Some(val.as_os_str()));
         tracing::info!(on, "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY)");
+        Some(on)
+    }) {
+        return on;
+    }
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = AUTO.get() {
+        return on;
+    }
+    let own_mb = crate::host::host_if_initialized()
+        .map(|h| (h.adapter_memory() >> 20) as u32)
+        .filter(|&mb| mb != 0)
+        .or_else(|| crate::cardmem::figures().map(|f| (f.system >> 20) as u32))
+        .unwrap_or(0);
+    if own_mb == 0 {
+        return true;
+    }
+    *AUTO.get_or_init(|| {
+        let on = on_by_card(None, own_mb);
+        if on {
+            tracing::info!(own_mb, "residency: WDDM tiered residency priorities on (> 12.5 GiB VRAM)");
+        } else {
+            tracing::info!(
+                own_mb,
+                "residency: priorities off on <= 12 GiB card (keeps more VRAM free; LARP_RESIDENCY_PRIORITY=1 turns them on)"
+            );
+        }
         on
     })
+}
+
+#[cfg(test)]
+#[test]
+fn priorities_are_off_by_default_on_small_cards() {
+    use std::ffi::OsStr;
+    assert!(!on_by_card(None, 8_188), "8 GB");
+    assert!(!on_by_card(None, 12_282), "12 GB");
+    assert!(on_by_card(None, 16_303), "16 GB");
+    assert!(on_by_card(None, 0), "unknown");
+    assert!(on_by_card(Some(OsStr::new("1")), 8_188), "asked on");
+    assert!(!on_by_card(Some(OsStr::new("0")), 16_303), "asked off");
 }
 
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a

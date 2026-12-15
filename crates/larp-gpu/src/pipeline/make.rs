@@ -3403,7 +3403,9 @@ fn spawn_worker(i: usize, steady: usize, preload: bool) -> bool {
                     set_own_thread_priority(normal);
                 });
                 crate::cpus::bulk_thread("pipeline makers");
-                if !offloaded {
+                if !offloaded && i > 0 {
+                    // Always keep worker 0 on fast cores so late REQUESTED
+                    // gameplay pipelines don't stall behind E-core compiles.
                     let warm_done = crate::cpus::WARM_OVER.load(Ordering::Relaxed)
                         || PHASES_DONE.load(Ordering::Relaxed);
                     if should_offload_now(i, steady, preload, warm_done, bulk_building()) {

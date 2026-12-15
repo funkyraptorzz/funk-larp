@@ -2311,8 +2311,9 @@ const COMPACT_NEAR: u64 = 256 << 20;
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `LARP_COMPACT_TEXTURES`: unset, on under pressure; `0`, off; `always`,
-/// on without the pressure gate. Read once.
+/// `LARP_COMPACT_TEXTURES`: unset or `0`, off by default (prevents synchronous
+/// D3D12MA scans and driver allocations under `Host::submit`'s lock on 8 GB GPUs);
+/// `1`/`on`/`true`, on under pressure; `always`, on without the pressure gate. Read once.
 fn compact_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| parse_compact_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
@@ -2320,9 +2321,9 @@ fn compact_mode() -> u8 {
 
 fn parse_compact_mode(v: Option<&str>) -> u8 {
     match v.map(str::trim) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => 0,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => 1,
         Some(v) if v.eq_ignore_ascii_case("always") => 2,
-        _ => 1,
+        _ => 0,
     }
 }
 
@@ -2722,11 +2723,13 @@ mod compaction_tests {
     }
 
     #[test]
-    fn compaction_is_on_by_default_and_can_be_switched() {
-        assert_eq!(parse_compact_mode(None), 1);
-        assert_eq!(parse_compact_mode(Some("")), 1);
+    fn compaction_is_off_by_default_and_can_be_switched() {
+        assert_eq!(parse_compact_mode(None), 0);
+        assert_eq!(parse_compact_mode(Some("")), 0);
         assert_eq!(parse_compact_mode(Some(" 0 ")), 0);
         assert_eq!(parse_compact_mode(Some("OFF")), 0);
+        assert_eq!(parse_compact_mode(Some("1")), 1);
+        assert_eq!(parse_compact_mode(Some("on")), 1);
         assert_eq!(parse_compact_mode(Some("always")), 2);
     }
 }

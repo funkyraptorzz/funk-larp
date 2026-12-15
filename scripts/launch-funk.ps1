@@ -116,6 +116,10 @@ if (Test-Path -LiteralPath $ini) {
         $k = $parts[0].Trim().ToLowerInvariant()
         $v = $parts[1].Trim().Trim('"').Trim("'").Trim()
         if ($k -notin @('data_dir', 'cache_dir', 'mfg_dll', 'shader_replace_dir')) { $v = $v.ToLowerInvariant() }
+        if ($k -in @('pipeline_wait_ms', 'pipeline_drop_ms')) {
+            Write-Warning "${ini}: ignoring removed v1.4 option '$k' (use shader_wait = full or skip instead)"
+            continue
+        }
         if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: unknown option: $line" }
         $opt[$k] = $v
     }

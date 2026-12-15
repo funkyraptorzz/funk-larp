@@ -18685,23 +18685,39 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            // Streamline takes the frame's inputs and constants before anything is
+            // recorded: the warp reads them too.
+            let sl_frame = if streamline {
+                crate::slfg::prepare(crate::reflex::presenting(), [width, height])
+            } else {
+                None
+            };
+            let generating = sl_frame.as_ref().is_some_and(|f| f.generating());
             // Experimental native Frame Warp: warps the HUDless 3D scene before
             // the interface planes composite unwarped on top. Only when the whole
-            // picture is copied directly, and never under Streamline or XeSS FG.
-            if crate::framewarp::active() {
+            // picture is copied directly; with frames generated, only by
+            // Streamline's DLSS-G, which is told of the warp. A Streamline swap
+            // chain with generation off is warped like a plain one.
+            let warp_path = crate::framewarp::active().then(|| {
+                crate::framewarp::present_path(
+                    xefg || (!streamline && crate::dlssfg::generated_each() != 0),
+                    generating,
+                    sl_frame.as_ref().is_some_and(|f| f.field_refused()),
+                )
+            });
+            if let Some(path) = warp_path {
                 // Say why no warp is recorded; a recorded one says its own.
                 use crate::framewarp::{WarpState, note};
-                if streamline {
-                    note(WarpState::BlockedByFg);
-                } else if own != (width, height) && !xefg {
-                    note(WarpState::Stretched);
-                } else if !xefg {
+                note(match path {
+                    Err(why) => why,
+                    Ok(_) if own != (width, height) => WarpState::Stretched,
                     // Not blocked here: a frame without warp inputs stays armed,
                     // so a reason from an earlier frame (FG since turned off) clears.
-                    note(WarpState::Ready);
-                }
+                    Ok(_) => WarpState::Ready,
+                });
             }
-            let direct_warped = if whole && !streamline && !xefg && crate::framewarp::active() {
+            let mut sl_warp = None;
+            let warped_picture = if whole && warp_path == Some(Ok(crate::framewarp::WarpPath::Direct)) {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
                     let target = crate::framewarp::record_warp(
@@ -18718,6 +18734,41 @@ impl Host {
                     copy.hold(Box::new((fw_in.depth, work)));
                     res
                 })
+            } else if whole
+                && generating
+                && crate::framewarp::with_fg_active()
+                && let Some(prepared) = sl_frame.as_ref().filter(|f| f.usable())
+            {
+                // The warped scene goes to the back buffer and, through a ring of
+                // ours, to DLSS-G as the HUD-less picture, with the field that
+                // describes the warp; the interface goes over it below.
+                let path = warp_path.and_then(Result::ok);
+                let made = crate::framewarp::record_for_generation(
+                    self,
+                    copy,
+                    shown,
+                    [width, height],
+                    format,
+                    prepared.for_framewarp(),
+                    path,
+                    prepared.mvec_scale(),
+                    raw_hudless.as_ref(),
+                );
+                streamline_hudless = made.hudless;
+                sl_warp = Some(crate::slfg::Warped {
+                    path,
+                    warped: made.picture.is_some(),
+                    field: made.field,
+                    field_failed: made.field_failed,
+                    hud: if raw_hudless.is_some() {
+                        "drawn into the title's picture (warped with it)"
+                    } else if over.is_empty() {
+                        "none seen"
+                    } else {
+                        "planes over the picture (not warped)"
+                    },
+                });
+                made.picture
             } else {
                 None
             };
@@ -18774,7 +18825,7 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, direct_warped.as_ref().unwrap_or(texture));
+                list.CopyResource(&back, warped_picture.as_ref().unwrap_or(texture));
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -18863,9 +18914,9 @@ impl Host {
                 let called = std::time::Instant::now();
                 // The frame cap and pacing (`crate::framecap`): with Streamline's or Intel's frame generation
                 // one present is all of a frame's pictures.
-                crate::framecap::pace((streamline && crate::dlssfg::asked_count() != 0) || xefg, true);
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], streamline_hudless);
+                crate::framecap::pace(generating || xefg, true);
+                if let Some(prepared) = sl_frame {
+                    crate::slfg::before_present(prepared, streamline_hudless, sl_warp);
                 } else if xefg {
                     crate::xefg::before_present();
                 }

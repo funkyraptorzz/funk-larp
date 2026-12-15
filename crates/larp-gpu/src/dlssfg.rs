@@ -3044,6 +3044,8 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
+    /// The look input the frame was made with, for Reflex 2 Frame Warp.
+    pub consumed: crate::framewarp::ConsumedInput,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
 }
@@ -3380,11 +3382,30 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         reset: inputs.reset || anew,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
+        consumed: inputs.consumed,
         keep: Box::new(inputs.copies.clone()),
     })
 }
 
 impl ForStreamline {
+    /// The title's camera of the frame, as it was rendered.
+    pub(crate) fn view(&self) -> Option<View> {
+        self.camera.as_ref().map(|camera| camera.view)
+    }
+
+    /// What Reflex 2 Frame Warp reads of the frame: the same depth and camera
+    /// Streamline is given. `reset`: the frame's constants start history anew.
+    pub(crate) fn for_framewarp(&self, reset: bool) -> Option<crate::framewarp::WarpFrameInputs> {
+        Some(crate::framewarp::WarpFrameInputs {
+            depth: self.depth.clone(),
+            depth_size: self.render,
+            depth_inverted: self.depth_inverted,
+            reset,
+            view: self.view()?,
+            consumed: self.consumed,
+        })
+    }
+
     /// Whether the frame's constants are of the title's camera (else of the
     /// dispatch's projection alone, with identity clip-to-clip transforms).
     pub(crate) fn has_camera(&self) -> bool {

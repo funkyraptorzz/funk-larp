@@ -375,7 +375,9 @@ fn lower_budget() {
     BUDGET_FROM.store(from, Relaxed);
     if from == BUDGET_AUTO {
         let arena = (ARENA[1].load(Relaxed) as u64) & !0xFFFF;
-        ELASTIC_MOST.store(own.min(arena).max(asked), Relaxed);
+        // Cap automatic elastic growth at +512 MiB above the lowered budget so
+        // repeated refusals cannot overshoot into WDDM shared-RAM spill.
+        ELASTIC_MOST.store(own.min(arena).min(asked.saturating_add(512 << 20)).max(asked), Relaxed);
         ELASTIC_BASE.store(asked, Relaxed);
     } else {
         ELASTIC_BASE.store(0, Relaxed);
@@ -1206,7 +1208,9 @@ impl RefusalKind {
 /// immediately with zero wait.
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
 /// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
-const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+/// Disabled by default (restores v1.4 immediate return on streaming refusals):
+/// parking 1 ms per refusal turns title retry bursts into multi-second freezes.
+const REFUSAL_BACKOFF: Duration = Duration::ZERO;
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1262,9 +1266,6 @@ impl Drop for WaiterGuard<'_> {
 /// and core burn). Must be called AFTER dropping [`Locked`] and [`state()`].
 /// Wakes immediately when [`free_map`] advances the matching signal.
 fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
-    if backoff.is_zero() {
-        return;
-    }
     let epoch = kind.epoch();
     let idx = kind.spin_index();
     let should_wait = REFUSAL_SPIN.with(|cell| {
@@ -1280,7 +1281,7 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
+    if backoff.is_zero() || !should_wait {
         return;
     }
     kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
@@ -1662,12 +1663,22 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
     } else {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
+    if CEILING.load(Relaxed) != 0 {
+        return None;
+    }
+    // Check lock-free snapshot first so calm / no-op frames never block the
+    // frame-origin callback on the title's pager lock.
+    let most = ELASTIC_MOST.load(Relaxed);
+    let (snap_used, snap_budget) = title_use();
+    if elastic_next(snap_budget, base, most, snap_used, refused, calm, card, target) == snap_budget {
+        return None;
+    }
     let t = Locked::take();
     if CEILING.load(Relaxed) != 0 || t.streaming_pause() {
         return None;
     }
     let budget = t.budget();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), t.used(), refused, calm, card, target);
+    let next = elastic_next(budget, base, most, t.used(), refused, calm, card, target);
     if next == budget {
         return None;
     }
@@ -1675,7 +1686,9 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
         ELASTIC_SHRINK_COOL.store(0, Relaxed);
         LOWERED.store(next, Relaxed);
     } else {
-        if !ELASTIC_SHRINK_COOL.fetch_add(1, Relaxed).is_multiple_of(ELASTIC_SHRINK_EVERY) {
+        // When the card is already past target, shrink immediately rather than
+        // waiting ELASTIC_SHRINK_EVERY frames.
+        if card <= target && !ELASTIC_SHRINK_COOL.fetch_add(1, Relaxed).is_multiple_of(ELASTIC_SHRINK_EVERY) {
             return None;
         }
         LOWERED.fetch_min(next, Relaxed);

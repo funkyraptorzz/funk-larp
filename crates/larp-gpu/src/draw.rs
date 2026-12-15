@@ -1834,8 +1834,15 @@ impl<'a> HeapPass<'a> {
         if completed.load(Ordering::Acquire) >= stamp {
             return None;
         }
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder for this frame or a newer one may have finished while we waited.
+        // Non-blocking try_lock (restores v1.4 parallel recording): if another
+        // recording thread is already running the per-frame heap pass, don't
+        // stall the other 7 recording threads behind a global mutex.
+        let guard = match lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        // A recorder for this frame or a newer one may have finished while we raced.
         (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
     }
 

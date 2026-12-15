@@ -144,11 +144,13 @@ pub(crate) fn looked(host: &crate::host::Host, system_budget: u64, target: u64) 
 fn trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_CARD_TRIM").is_ok_and(|v| asked_off(&v));
+        let on = std::env::var("LARP_CARD_TRIM")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && !asked_off(&v));
         tracing::info!(
             on,
             "card memory: no streamed texture is kept for later while the card's use is over the target \
-             (LARP_CARD_TRIM, on unless 0)"
+             (LARP_CARD_TRIM, opt-in)"
         );
         on
     })
