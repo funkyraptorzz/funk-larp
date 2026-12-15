@@ -117,10 +117,25 @@ function Find-GateCrashLine($Lines) {
     return $null
 }
 
+# Every way the layer says a replacement shader it should run was not used (shader_replace.rs).
+# 'not used' is counted apart from refused=: the program does not translate and its .interface is
+# missing, so the folder still reads refused=0. Only shader replacement lines: pagers log refused= too.
+function Get-GateReplacementFaults($Lines) {
+    $faults = New-Object Collections.Generic.List[string]
+    foreach ($l in $Lines) {
+        $hit = $l -match 'shader replacement( interface)? refused:|shader replacement not used:'
+        if (-not $hit -and $l -match 'shader replacements: folder read|shader replacements since the start') {
+            $hit = $l -match '\b(refused|untranslated)=0*[1-9]'
+        }
+        if ($hit) { $faults.Add($l.Trim()) }
+    }
+    return , $faults.ToArray()
+}
+
 # Reads one Run-Profile.ps1 results folder into a hashtable scene -> run record.
-# 'problems' lists anything that makes a scene's data unusable.
+# 'problems' lists anything that makes a scene's data unusable; 'refusals' the replacement shaders not used.
 function Read-GateResults([string]$Dir) {
-    $out = @{ dir = $Dir; scenes = @{}; problems = New-Object Collections.Generic.List[object] }
+    $out = @{ dir = $Dir; scenes = @{}; problems = New-Object Collections.Generic.List[object]; refusals = New-Object Collections.Generic.List[object] }
     $summary = Join-Path $Dir 'summary.csv'
     $report = Join-Path $Dir 'report.md'
     if (-not (Test-Path -LiteralPath $summary)) {
@@ -174,6 +189,11 @@ function Read-GateResults([string]$Dir) {
                 $rec.crashed = $true
                 if ($hit.Length -gt 240) { $hit = $hit.Substring(0, 240) + '...' }
                 $out.problems.Add(@{ code = 'crash'; scene = $scene; message = "Game log: $hit" })
+            }
+            $faults = Get-GateReplacementFaults $log
+            if ($faults.Count) {
+                $first = $faults[0]; if ($first.Length -gt 240) { $first = $first.Substring(0, 240) + '...' }
+                $out.refusals.Add(@{ scene = $scene; message = "$($faults.Count) log line(s) report replacement shaders not used, first: $first" })
             }
             foreach ($l in $log) {
                 if ($l -match 'vram ([\d.]+)/[\d.]+ GB') {
@@ -238,6 +258,12 @@ function Compare-GateResults($State, [object[]]$BaseRuns, [object[]]$CandRuns, $
     }
     foreach ($entry in $all) {
         foreach ($p in $entry[2].problems) { Add-GateFailure $State $p.code $p.scene "$($entry[0]) $($entry[1]): $($p.message)" }
+        # A baseline released with the fault must not block the candidate that fixes it.
+        foreach ($p in $entry[2].refusals) {
+            $text = "$($entry[0]) $($entry[1]): $($p.message)"
+            if ($entry[0] -eq 'candidate') { Add-GateFailure $State 'replacement_refused' $p.scene $text }
+            else { Add-GateWarning $State 'replacement_refused' $p.scene $text }
+        }
     }
 
     if (@($BaseRuns).Count -ne @($CandRuns).Count -or @($BaseRuns).Count -eq 0) {

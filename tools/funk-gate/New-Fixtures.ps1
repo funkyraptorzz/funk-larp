@@ -13,6 +13,11 @@ function Save([string]$Path, [string[]]$Lines) {
 }
 function N($v) { ([double]$v).ToString($inv) }
 
+# The layer's line when it has read shader-replace.
+function Replace-Line([int]$Refused) {
+    "2026-01-01T12:00:02.000000Z  INFO larp_gpu::shader_replace: shader replacements: folder read folder=shader-replace usable=2 with_structure_views=1 with_interface=1 refused=$Refused"
+}
+
 # scene -> fps, 1% low, p99 ms, launch-to-world s, peak VRAM MiB
 function Scenes-Base { [ordered]@{ 'ss-openworld' = @{ fps = 50.0; low = 45.5; p99 = 22.0; world = 44; vram = 7600; crashed = 'False'; log = '' }
         'sx-openworld' = @{ fps = 36.0; low = 33.3; p99 = 30.0; world = 45; vram = 10400; crashed = 'False'; log = '' } } }
@@ -29,6 +34,8 @@ function Write-Run([string]$Dir, $Scenes) {
         $run += "12:01:05 $s-clean : measuring 45 s"
         $md += "| $s | $(N $v.fps) (translator) |"
         $log = @('[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).',
+            (Replace-Line 0),
+            '2026-01-01T12:00:40.000000Z DEBUG larp_gpu::cardmem: card memory: pool pressure refused=7 (not a shader)',
             "2026-01-01T12:00:45.000000Z  INFO larp_gpu::host: $(N $v.fps) fps, 20.0 ms/frame; the card about 90% busy; vram $(N ([math]::Round($v.vram / 1024, 1)))/15.9 GB (shared 0.6 GB)")
         if ($v.log) { $log += $v.log }
         Save (Join-Path $Dir "$s-clean.game.log") $log
@@ -59,7 +66,7 @@ foreach ($i in 1, 2) {
 Write-Cold (Join-Path $base 'baseline\cold') (Scenes-Base)
 Write-Cold (Join-Path $base 'candidate\cold') (Scenes-Candidate)
 $shaders = @{ '0000000000000001.compute.dxil' = 'synthetic dxil A'; '0000000000000002.pixel.dxil' = 'synthetic dxil B'
-    '0000000000000001.compute.views' = 'synthetic views'; 'heap-2097152\0000000000000001.compute.dxil' = 'synthetic dxil A heap' }
+    '0000000000000001.compute.views' = 'synthetic views'; '0000000000000001.compute.interface' = 'synthetic interface'; 'heap-2097152\0000000000000001.compute.dxil' = 'synthetic dxil A heap' }
 foreach ($k in $shaders.Keys) { foreach ($d in 'built', 'staged') { Save (Join-Path $base "shaders\$d\$k") @($shaders[$k]) } }
 
 function New-Case([string]$Name, [string]$Expect, [string[]]$Codes = @(), [string[]]$Warnings = @(), [string[]]$Delete = @()) {
@@ -85,6 +92,15 @@ Save (Join-Path $o 'shaders\staged\0000000000000002.pixel.dxil') @('synthetic dx
 New-Case 'missing-dxil' 'FAIL' 'shader_missing' -Delete 'shaders\staged\heap-2097152\0000000000000001.compute.dxil' | Out-Null
 $o = New-Case 'orphan-dxil' 'FAIL' 'shader_orphan'
 Save (Join-Path $o 'shaders\staged\00000000000000ff.compute.dxil') @('synthetic retired shader')
+New-Case 'missing-interface' 'FAIL' 'shader_missing' -Delete 'shaders\staged\0000000000000001.compute.interface' | Out-Null
+$o = New-Case 'replacement-refused-count' 'FAIL' 'replacement_refused'
+Break-Runs $o @(1) 'ss-openworld' { param($v) $v.log = Replace-Line 1 }
+# A missing .interface: the folder reads refused=0 and only this line tells.
+$notUsed = '2026-01-01T12:00:30.000000Z  WARN larp_gpu::shader_replace: shader replacement not used: the program does not translate, and its binding interface comes from the translation hash="0000000000000001" stage="compute"'
+$o = New-Case 'replacement-not-used' 'FAIL' 'replacement_refused'
+Break-Runs $o @(2) 'sx-openworld' { param($v) $v.log = $notUsed }
+$o = New-Case 'good-baseline-refused' 'PASS' -Warnings 'replacement_refused'
+$s = Scenes-Base; $s['ss-openworld'].log = $notUsed; Write-Run (Join-Path $o 'baseline\run1') $s
 $o = New-Case 'fps-drop-2.5pct' 'FAIL' 'avg_fps'
 Break-Runs $o @(1, 2) 'sx-openworld' { param($v) $v.fps = 35.1 }
 $o = New-Case 'low1-drop-4pct' 'FAIL' 'low1_fps'

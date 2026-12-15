@@ -30,6 +30,7 @@ Exit code: `0` PASS, `1` FAIL, `2` the gate could not run. Output goes to `targe
 |---|---|
 | pre-flight | release build fails, or `pipeline_sources` / the PR #376 blob tests fail or do not run |
 | shader deployment | a `.dxil`, `.views` or `.interface` is missing, differs (SHA-256) or is left over |
+| replacement shaders | a candidate game log says one was refused (`refused=` above 0) or not used (no `.interface`); in the baseline it is a warning |
 | startup, launch to world | candidate over 20% slower (cold or warm cache), or any candidate launch over 300 s |
 | Avg FPS / 1% low / p99 | worse by more than 1% / 3% / 3% |
 | peak VRAM | more than 256 MiB higher |

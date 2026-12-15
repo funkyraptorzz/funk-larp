@@ -1,0 +1,4 @@
+[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).
+2026-01-01T12:00:02.000000Z  INFO larp_gpu::shader_replace: shader replacements: folder read folder=shader-replace usable=2 with_structure_views=1 with_interface=1 refused=0
+2026-01-01T12:00:40.000000Z DEBUG larp_gpu::cardmem: card memory: pool pressure refused=7 (not a shader)
+2026-01-01T12:00:45.000000Z  INFO larp_gpu::host: 35.928 fps, 20.0 ms/frame; the card about 90% busy; vram 10.2/15.9 GB (shared 0.6 GB)

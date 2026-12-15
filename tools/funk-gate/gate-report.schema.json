@@ -88,7 +88,7 @@
       "type": "object",
       "required": ["code", "scene", "message"],
       "properties": {
-        "code": { "enum": ["preflight", "shader_no_outputs", "shader_missing", "shader_stale", "shader_orphan", "shader_not_checked", "startup_regression", "startup_hard_limit", "avg_fps", "low1_fps", "p99_frametime", "vram_peak", "crash", "missing_data", "gate_error"] },
+        "code": { "enum": ["preflight", "shader_no_outputs", "shader_missing", "shader_stale", "shader_orphan", "shader_not_checked", "replacement_refused", "startup_regression", "startup_hard_limit", "avg_fps", "low1_fps", "p99_frametime", "vram_peak", "crash", "missing_data", "gate_error"] },
         "scene": { "type": "string" },
         "message": { "type": "string" }
       }
