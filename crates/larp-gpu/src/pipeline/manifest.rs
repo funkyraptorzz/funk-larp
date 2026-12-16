@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 96] = [
+const RUNTIME_ONLY: [&str; 97] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -110,6 +110,9 @@ const RUNTIME_ONLY: [&str; 96] = [
     "LARP_DSTORAGE_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
+    // Lock-free descriptor-index switch: membership and dirty-drain are
+    // runtime data structures, never a pipeline's description.
+    "LARP_OPT_BUFFER_INDEX",
     // The card memory reservation and kept-texture trim
     // (`crate::cardmem::reserve`): accounting with the system and a cache's
     // size, never a pipeline's description.
