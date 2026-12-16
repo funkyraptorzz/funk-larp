@@ -278,14 +278,14 @@ if ($opt['f16_native'] -eq 'on') { $env:LARP_F16_NATIVE = '1' }
 if ($opt['interp_high_half'] -eq 'on') { $env:LARP_INTERP_HIGH_HALF = '1' }
 if ($opt['trainer'] -eq 'on') { $env:LARP_TRAINER = '1' }
 # Opt-in RT Ultra tuning presets (off by default). An unknown value warns and stays off.
-$rtUltraValues = @('off', 'auto', 'crisp', 'max', 'raw', 'gi')
+$rtUltraValues = @('off', 'auto', 'crisp', 'max', 'raw')
 if ($rtUltraValues -notcontains $opt['rt_ultra']) {
     Write-Warning "${ini}: rt_ultra must be one of: $($rtUltraValues -join ', '); off is used"
     $opt['rt_ultra'] = 'off'
 }
 if ($opt['rt_ultra'] -ne 'off') { $env:LARP_RT_ULTRA = $opt['rt_ultra'] }
-# Texture LOD bias: auto (the engine's own choice), default, or a bias from 0 to -2. An unknown value warns and stays auto.
-$textureBiasValues = @('auto', 'default', '0', '-0.5', '-1', '-1.5', '-2')
+# Texture LOD bias softening (LARP_TEXTURE_BIAS): auto (default), off/0 (raw title bias), or softening offset 0..2.
+$textureBiasValues = @('auto', 'off', '0', '0.25', '0.5', '1', '1.5', '2')
 if ($textureBiasValues -notcontains $opt['texture_bias']) {
     Write-Warning "${ini}: texture_bias must be one of: $($textureBiasValues -join ', '); auto is used"
     $opt['texture_bias'] = 'auto'

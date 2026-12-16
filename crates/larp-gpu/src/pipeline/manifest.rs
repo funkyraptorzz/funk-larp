@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 78] = [
+const RUNTIME_ONLY: [&str; 96] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -192,6 +192,27 @@ const RUNTIME_ONLY: [&str; 78] = [
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
+    // Frontier-ported runtime-only knobs (sampler LOD bias, D3D12 background
+    // processing, tile/shadow/allocator/pacing/RT/water/hair/jobpool/letterbox/files):
+    // none alters a pipeline description or shader translation.
+    "LARP_TEXTURE_BIAS",
+    "LARP_D3D12_BACKGROUND",
+    "LARP_TILES_AFTER_COPIES",
+    "LARP_SHADOW_WAIT",
+    "LARP_ALLOCATOR_TRIM",
+    "LARP_FRAME_PACING",
+    "LARP_FRAME_PACING_FPS",
+    "LARP_RT_COPY_DISJOINT",
+    "LARP_WATER_CLEAR",
+    "LARP_RT_ULTRA",
+    "LARP_RT_EXPERIMENTAL",
+    "LARP_RT_ULTRA_GI",
+    "LARP_RT_Q3_PROBES",
+    "LARP_HAIR_TILE_SHADOWS",
+    "LARP_JOBPOOL_SCALE",
+    "LARP_JOBPOOL_LOG",
+    "LARP_NO_LETTERBOX",
+    "LARP_FILES_BUFFERED",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
