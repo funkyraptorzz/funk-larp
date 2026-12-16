@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 97] = [
+const RUNTIME_ONLY: [&str; 104] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -216,6 +216,14 @@ const RUNTIME_ONLY: [&str; 97] = [
     "LARP_JOBPOOL_LOG",
     "LARP_NO_LETTERBOX",
     "LARP_FILES_BUFFERED",
+    // The launcher strips screen effects and skips draw/dispatch passes at runtime.
+    "LARP_NO_VIGNETTE",
+    "LARP_NO_AIM_VIGNETTE",
+    "LARP_NO_SCREEN_GRADIENT",
+    "LARP_NO_SCREEN_OVERLAY",
+    "LARP_NO_LENS_FLARE",
+    "LARP_NO_DOF",
+    "LARP_SKIP_PIPELINES",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
@@ -1100,6 +1108,13 @@ mod tests {
             ("LARP_RR_PREWARM_SR", "0"),
             ("LARP_DLSS_KEEP_SR", "0"),
             ("LARP_TITLE_DENOISERS", "0"),
+            ("LARP_NO_VIGNETTE", "1"),
+            ("LARP_NO_AIM_VIGNETTE", "1"),
+            ("LARP_NO_SCREEN_GRADIENT", "1"),
+            ("LARP_NO_SCREEN_OVERLAY", "1"),
+            ("LARP_NO_LENS_FLARE", "1"),
+            ("LARP_NO_DOF", "1"),
+            ("LARP_SKIP_PIPELINES", "456f02b52910aabc,03c01507703d7449"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

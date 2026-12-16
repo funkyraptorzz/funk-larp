@@ -78,9 +78,6 @@ pub(super) fn reserve<T: Clone>(
             .then_some((i, arena.used))
     });
     let available = active.or_else(|| {
-        if !limits.create {
-            return None;
-        }
         pool.arenas
             .iter()
             .position(|arena| Arc::strong_count(&arena.hold) == 1)
@@ -246,10 +243,15 @@ mod tests {
         assert!(reserve(&pool, 512, 2, pressure, |_| panic!("pressure allocation")).is_none());
         assert!(trim(&pool, now, pressure).is_empty());
         assert_eq!(pool.lock().unwrap().arenas.len(), 1);
+        let original = Arc::downgrade(&first.2);
         drop(first);
-        assert!(reserve(&pool, 512, 2, pressure, |_| panic!("pressure allocation")).is_none());
+        let reused = reserve(&pool, 512, 2, pressure, |_| panic!("pressure allocation")).unwrap();
+        assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &reused.2));
+        assert_eq!(reused.1, 0);
+        drop(reused);
         assert_eq!(trim(&pool, now, pressure).len(), 1);
         assert!(pool.lock().unwrap().arenas.is_empty());
+        assert!(reserve(&pool, 512, 3, pressure, |_| panic!("pressure allocation")).is_none());
     }
 
     #[test]
