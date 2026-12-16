@@ -3,11 +3,17 @@
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
+//!
+//! `LARP_RENODX=1` on top of it ([`renodx_asked`]) puts the RenoDX tone map
+//! of sov87/hdr-larp (GPL-3.0-or-later) in the title's last passes:
+//! `shaders/replace/renodx/`, chosen by `crate::shader_replace`, its live
+//! values kept here.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
@@ -15,7 +21,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
-use windows::core::Interface;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{Interface, w};
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -418,9 +425,383 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     }
 }
 
+/// The raw SRV `t247 space1` a RenoDX shader reads its live values from
+/// (`shaders/replace/renodx/renodx_constants.hlsli`): the layer's own, below
+/// the slots of `larp_shader::emit` (248 up).
+pub const SLOT_RENODX: u8 = 247;
+
+/// The curve that takes the picture to the display's peak, numbered as in
+/// hdr-larp and in the shaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ToneMap {
+    /// The title's own curve, held to the peak.
+    VanillaPlus = 0,
+    RenoDrt = 1,
+    Neutwo = 5,
+    ExpRolloff = 6,
+}
+
+impl ToneMap {
+    pub const ALL: [(ToneMap, &'static str); 4] = [
+        (ToneMap::RenoDrt, "renodrt"),
+        (ToneMap::Neutwo, "neutwo"),
+        (ToneMap::ExpRolloff, "exprolloff"),
+        (ToneMap::VanillaPlus, "vanilla+"),
+    ];
+
+    pub fn parse(text: &str) -> Option<ToneMap> {
+        Self::ALL.iter().find(|(_, name)| text.trim().eq_ignore_ascii_case(name)).map(|&(t, _)| t)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(t, _)| *t == self).map_or("", |&(_, name)| name)
+    }
+}
+
+/// What a `LARP_RENODX` value asks for: `None` off, else on, with the curve
+/// it names if it names one.
+fn parse_renodx(value: &str) -> Option<Option<ToneMap>> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(None),
+        name => ToneMap::parse(name).map(Some),
+    }
+}
+
+fn renodx_env() -> Option<Option<ToneMap>> {
+    static ENV: OnceLock<Option<Option<ToneMap>>> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("LARP_RENODX").ok().as_deref().and_then(parse_renodx))
+}
+
+/// Whether the native RenoDX tone map is asked for: `LARP_RENODX=1` (or a
+/// curve's name) with `LARP_HDR=1`. Fixed for the run, since it chooses
+/// shaders; off unless asked for.
+pub fn renodx_asked() -> bool {
+    hdr_enabled() && renodx_env().is_some()
+}
+
+/// Whether the ReShade add-on hdr-larp is in the process. It hooks the same
+/// three passes, so the native path then stays out of them. Looked for again
+/// until found: ReShade loads its add-ons with the first device.
+fn external_renodx() -> bool {
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    if FOUND.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: a plain query by a static name.
+    let found = unsafe { GetModuleHandleW(w!("larp-hdr.addon64")) }.is_ok();
+    if found && !FOUND.swap(true, Ordering::Relaxed) {
+        tracing::info!("RenoDX: the ReShade add-on larp-hdr.addon64 is loaded; the native tone map stays off");
+    }
+    found
+}
+
+/// Whether the RenoDX shaders are to be used: asked for, on a display in HDR
+/// mode, and no ReShade add-on does the same.
+pub(crate) fn renodx_in_use() -> bool {
+    renodx_asked() && display_info().is_some() && !external_renodx()
+}
+
+/// Whether RenoDX shapes the frames presented now.
+fn renodx_live() -> bool {
+    hdr_active() && renodx_in_use()
+}
+
+/// How the native RenoDX tone map stands, for the settings menu: empty when
+/// it is not asked for.
+pub fn renodx_status() -> String {
+    if !renodx_asked() {
+        String::new()
+    } else if external_renodx() {
+        "Off: the ReShade add-on larp-hdr.addon64 does it.".into()
+    } else if !renodx_live() {
+        "No effect while HDR10 is inactive.".into()
+    } else {
+        format!("Active: {}.", tone_map().name())
+    }
+}
+
+/// A live RenoDX value. Each is `(default, least, most)` in [`RenoDx::range`];
+/// a default of 0 for nits, `WhiteClip` and `ShoulderStart` means automatic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum RenoDx {
+    /// The display's peak in nits (automatic: what Windows reports, or
+    /// `LARP_HDR_MAX_NITS`).
+    PeakNits,
+    /// The scene's paper white in nits.
+    GameNits,
+    /// The interface's white in nits (automatic: [`paper_white`]).
+    UiNits,
+    Exposure,
+    Highlights,
+    Shadows,
+    Contrast,
+    Saturation,
+    HighlightSaturation,
+    Blowout,
+    /// The black floor: how far the darkest values are pulled to black.
+    Flare,
+    HueCorrection,
+    /// How much of the title's own colour grade is kept.
+    GradeStrength,
+    Vignette,
+    /// The title's dark screen edges.
+    Gradient,
+    /// In paper whites.
+    WhiteClip,
+    /// As a share of the peak.
+    ShoulderStart,
+}
+
+const RENODX_VALUES: usize = RenoDx::ShoulderStart as usize + 1;
+
+impl RenoDx {
+    /// hdr-larp's defaults and sliders, but for the vignette and the screen
+    /// gradient, which it takes out: here the title's stay, and
+    /// `LARP_NO_VIGNETTE` and `LARP_NO_SCREEN_GRADIENT` take them out.
+    pub const fn range(self) -> (f32, f32, f32) {
+        match self {
+            RenoDx::PeakNits => (0.0, 200.0, 4000.0),
+            RenoDx::GameNits => (203.0, 80.0, 500.0),
+            RenoDx::UiNits => (0.0, 50.0, 500.0),
+            RenoDx::Exposure
+            | RenoDx::Highlights
+            | RenoDx::Shadows
+            | RenoDx::Contrast
+            | RenoDx::Saturation
+            | RenoDx::HighlightSaturation => (1.0, 0.0, 2.0),
+            RenoDx::Blowout | RenoDx::Flare => (0.0, 0.0, 1.0),
+            RenoDx::HueCorrection => (0.75, 0.0, 1.0),
+            RenoDx::GradeStrength | RenoDx::Vignette | RenoDx::Gradient => (1.0, 0.0, 1.0),
+            RenoDx::WhiteClip => (0.0, 4.0, 50.0),
+            RenoDx::ShoulderStart => (0.0, 0.15, 0.80),
+        }
+    }
+
+    fn held(self, value: f32) -> Option<f32> {
+        let (_, least, most) = self.range();
+        value.is_finite().then(|| value.clamp(least, most))
+    }
+}
+
+/// The bits of no value asked for (a NaN, which [`RenoDx::held`] never gives).
+const UNASKED: u32 = u32::MAX;
+static RENODX_ASKED: [AtomicU32; RENODX_VALUES] = [const { AtomicU32::new(UNASKED) }; RENODX_VALUES];
+/// The curve asked for while running (`UNASKED`: none).
+static TONE_MAP_ASKED: AtomicU32 = AtomicU32::new(UNASKED);
+
+/// Sets a live RenoDX value, held to its range (`None`: its default). Shows
+/// from the next frame; does nothing while the tone map is not in use.
+pub fn ask_renodx(which: RenoDx, value: Option<f32>) {
+    let bits = value.and_then(|v| which.held(v)).map_or(UNASKED, f32::to_bits);
+    RENODX_ASKED[which as usize].store(bits, Ordering::Relaxed);
+}
+
+/// Sets the curve while running (`None`: RenoDRT). One named by
+/// `LARP_RENODX` wins over it.
+pub fn ask_tone_map(curve: Option<ToneMap>) {
+    TONE_MAP_ASKED.store(curve.map_or(UNASKED, |t| t as u32), Ordering::Relaxed);
+}
+
+fn tone_map() -> ToneMap {
+    let asked = TONE_MAP_ASKED.load(Ordering::Relaxed);
+    renodx_env()
+        .flatten()
+        .or_else(|| ToneMap::ALL.iter().find(|(t, _)| *t as u32 == asked).map(|&(t, _)| t))
+        .unwrap_or(ToneMap::RenoDrt)
+}
+
+fn renodx_value(which: RenoDx) -> f32 {
+    match RENODX_ASKED[which as usize].load(Ordering::Relaxed) {
+        UNASKED => which.range().0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// The white of the title's interface plane on an HDR10 output: RenoDX's own
+/// when it is set and in use, else [`paper_white`].
+pub(crate) fn ui_white() -> f32 {
+    let asked = renodx_value(RenoDx::UiNits);
+    if asked > 0.0 && renodx_live() { asked } else { paper_white() }
+}
+
+/// What became of the two programs that share the output's black point: the
+/// display output (`6c948c6e56430fb7`) has ours, the interface's
+/// (`886e627be0526323`) kept the title's.
+static OUTPUT_OURS: AtomicBool = AtomicBool::new(false);
+static INTERFACE_TITLES: AtomicBool = AtomicBool::new(false);
+
+/// Whether our shader went in for one of those two programs (`output`, else
+/// the interface's).
+pub(crate) fn renodx_pass_made(output: bool, ours: bool) {
+    if output {
+        OUTPUT_OURS.store(ours, Ordering::Relaxed);
+    } else if !ours {
+        INTERFACE_TITLES.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Dwords of the live values' buffer; the shaders' list names 21.
+const RENODX_WORDS: usize = 24;
+
+/// The live values as `renodx_constants.hlsli` lists them. All zeros when not
+/// `live`, which the shaders take as off.
+fn renodx_words(live: bool, true_black: bool, strip: u32, display_peak: f32) -> [u32; RENODX_WORDS] {
+    let mut words = [0; RENODX_WORDS];
+    // The strips stand with the tone map off too: the programs they were
+    // patched into are replaced either way.
+    words[19] = strip;
+    if !live {
+        return words;
+    }
+    let value = |which| renodx_value(which);
+    let peak = match value(RenoDx::PeakNits) {
+        0.0 => RenoDx::PeakNits.held(display_peak).unwrap_or(1000.0),
+        asked => asked,
+    };
+    let ui = match value(RenoDx::UiNits) {
+        0.0 => paper_white(),
+        asked => asked,
+    };
+    words[0] = 1;
+    words[1] = tone_map() as u32;
+    let floats = [
+        (2, peak),
+        (3, value(RenoDx::GameNits)),
+        (4, value(RenoDx::Exposure)),
+        (5, value(RenoDx::Highlights)),
+        (6, value(RenoDx::Shadows)),
+        (7, value(RenoDx::Contrast)),
+        (8, value(RenoDx::Saturation)),
+        (9, value(RenoDx::HighlightSaturation)),
+        (10, value(RenoDx::Blowout)),
+        (11, value(RenoDx::Flare)),
+        (12, value(RenoDx::HueCorrection)),
+        (13, value(RenoDx::GradeStrength)),
+        (14, value(RenoDx::Vignette)),
+        (15, value(RenoDx::Gradient)),
+        (16, ui),
+        (17, value(RenoDx::WhiteClip)),
+        (18, value(RenoDx::ShoulderStart)),
+    ];
+    for (at, v) in floats {
+        words[at] = v.to_bits();
+    }
+    words[20] = u32::from(true_black);
+    words
+}
+
+/// The live values' buffer, mapped for good.
+struct Live {
+    resource: ID3D12Resource,
+    data: *const AtomicU32,
+}
+// SAFETY: D3D12 resources are free-threaded, and the mapping is written only
+// through atomics.
+unsafe impl Send for Live {}
+unsafe impl Sync for Live {}
+
+/// The address of the live values, brought up to date, for the root SRV
+/// [`SLOT_RENODX`] of a draw. `None` without a buffer: zeros are then to be
+/// bound. A value moved while the card draws shows in part of that frame.
+pub(crate) fn renodx_constants() -> Option<u64> {
+    static LIVE: OnceLock<Option<Live>> = OnceLock::new();
+    static WRITTEN: [AtomicU32; RENODX_WORDS] = [const { AtomicU32::new(0) }; RENODX_WORDS];
+    let live = LIVE
+        .get_or_init(|| {
+            let (resource, data) =
+                crate::host::host()?.upload_buffer(crate::hostmem::Pool::Upload, (RENODX_WORDS * 4) as u64)?;
+            // SAFETY: a mapping of that many bytes; nothing reads it yet.
+            unsafe { std::ptr::write_bytes(data, 0, RENODX_WORDS * 4) };
+            Some(Live { resource, data: data.cast_const().cast() })
+        })
+        .as_ref()?;
+    let strips = crate::postfx::asked();
+    let strip = u32::from(strips.gradient) | u32::from(strips.overlay) << 1 | u32::from(strips.vignette) << 2;
+    let true_black = OUTPUT_OURS.load(Ordering::Relaxed) && !INTERFACE_TITLES.load(Ordering::Relaxed);
+    let peak = display_info().map_or(0.0, |[_, max, _]| max);
+    for (at, word) in renodx_words(renodx_live(), true_black, strip, peak).into_iter().enumerate() {
+        if WRITTEN[at].swap(word, Ordering::Relaxed) != word {
+            // SAFETY: inside the mapping, aligned for a dword, live as long as the process.
+            unsafe { (*live.data.add(at)).store(word, Ordering::Relaxed) };
+        }
+    }
+    // SAFETY: a plain query of a live resource.
+    Some(unsafe { live.resource.GetGPUVirtualAddress() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renodx_is_off_unless_asked_for() {
+        for v in ["", "0", " 0 ", "off", "false", "aces", "2"] {
+            assert_eq!(parse_renodx(v), None, "{v:?}");
+        }
+        for v in ["1", "1 ", "on", "TRUE"] {
+            assert_eq!(parse_renodx(v), Some(None), "{v:?}");
+        }
+        for (t, name) in ToneMap::ALL {
+            assert_eq!(parse_renodx(name), Some(Some(t)));
+            assert_eq!(t.name(), name);
+        }
+        // Neither does it run without HDR10.
+        if std::env::var_os("LARP_RENODX").is_none() {
+            assert!(!renodx_asked() && !renodx_in_use() && !renodx_live());
+            assert_eq!(renodx_status(), "");
+        }
+    }
+
+    /// The one test of the live values: they are the process's.
+    #[test]
+    fn renodx_words_are_zero_when_off_and_hold_their_ranges_when_on() {
+        let mut off = [0; RENODX_WORDS];
+        assert_eq!(renodx_words(false, true, 0, 1000.0), off);
+        off[19] = 0b101;
+        assert_eq!(renodx_words(false, true, 0b101, 1000.0), off);
+
+        let at = |w: &[u32; RENODX_WORDS], i: usize| f32::from_bits(w[i]);
+        let on = renodx_words(true, true, 0b010, 1500.0);
+        assert_eq!((on[0], on[19], on[20], on[21..].iter().sum::<u32>()), (1, 0b010, 1, 0));
+        assert_eq!((at(&on, 2), at(&on, 3), at(&on, 12)), (1500.0, 203.0, 0.75));
+        assert!((4..10).chain(13..16).all(|i| at(&on, i) == 1.0));
+        assert!([10, 11, 17, 18].iter().all(|&i| at(&on, i) == 0.0));
+        // The display's peak is held to what the curves take.
+        assert_eq!(at(&renodx_words(true, false, 0, 10_000.0), 2), 4000.0);
+        assert_eq!(at(&renodx_words(true, false, 0, 0.0), 2), 200.0);
+        assert_eq!(at(&renodx_words(true, false, 0, f32::NAN), 2), 1000.0);
+
+        ask_renodx(RenoDx::PeakNits, Some(800.0));
+        ask_renodx(RenoDx::UiNits, Some(9000.0));
+        ask_renodx(RenoDx::Flare, Some(f32::NAN));
+        ask_tone_map(Some(ToneMap::Neutwo));
+        let asked = renodx_words(true, false, 0, 1500.0);
+        assert_eq!((at(&asked, 2), at(&asked, 16), at(&asked, 11), asked[20]), (800.0, 500.0, 0.0, 0));
+        if renodx_env().flatten().is_none() {
+            assert_eq!((on[1], asked[1]), (ToneMap::RenoDrt as u32, ToneMap::Neutwo as u32));
+        }
+        ask_renodx(RenoDx::PeakNits, None);
+        ask_renodx(RenoDx::UiNits, None);
+        ask_tone_map(None);
+        assert_eq!(renodx_words(true, true, 0b010, 1500.0)[..16], on[..16]);
+    }
+
+    #[test]
+    fn the_shaders_list_the_live_values_at_our_dwords() {
+        let source = include_str!("../../../shaders/replace/renodx/renodx_constants.hlsli");
+        assert!(source.contains(&format!("register(t{SLOT_RENODX}, space1)")));
+        let listed: Vec<usize> = source
+            .lines()
+            .filter(|l| l.starts_with("static "))
+            .map(|l| l.split_once("// [").unwrap().1.split_once(']').unwrap().0.parse().unwrap())
+            .collect();
+        assert_eq!(listed, (0..21).collect::<Vec<_>>());
+        for (which, name) in [("rdx_peak_nits;", 2), ("rdx_hue_correction;", 12), ("rdx_ui_nits;", 16), ("rdx_strip;", 19)] {
+            assert!(source.lines().any(|l| l.contains(which) && l.contains(&format!("// [{name}]"))), "{which}");
+        }
+    }
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {

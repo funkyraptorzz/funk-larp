@@ -38,6 +38,10 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! The folder's `renodx\` holds the RenoDX tone map's shaders
+//! (`crate::hdr`), read only with `LARP_RENODX` and then put before the
+//! others ([`apply_renodx`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -202,6 +206,18 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
         }
     }
+    // Only with `LARP_RENODX`: without it the identity is what it was. The
+    // manifest's own walk of the folder then does not give this identity, so
+    // it scopes nothing by program, which is its safe side.
+    if let Some(files) = RENODX.get().filter(|f| !f.is_empty()) {
+        hash.update(b"renodx");
+        hash.update(&[u8::from(crate::hdr::renodx_in_use())]);
+        for file in files.values() {
+            for file in [Some(file), file.wide.as_deref()].into_iter().flatten() {
+                hash.update(blake3::hash(&file.bytes).as_bytes());
+            }
+        }
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -289,7 +305,11 @@ pub fn open() -> Result<(), String> {
             folder().and_then(|dir| {
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
+                let files = read(&dir).map(compact)?;
+                if crate::hdr::renodx_asked() {
+                    let _ = RENODX.set(read_renodx(&dir));
+                }
+                Ok(files)
             })
         })
         .as_ref()
@@ -739,6 +759,156 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// The title's display output, and its interface drawn into the picture ahead
+/// of it, as [`RENODX_FILES`] names them.
+const RENODX_OUTPUT: &str = "6c948c6e56430fb7";
+const RENODX_INTERFACE: &str = "886e627be0526323";
+
+/// The RenoDX pixel shaders, `renodx\<name>.pixel.dxil`: two programs by
+/// hash, and the twelve of PS_Composite by what they read
+/// ([`composite_file`]).
+const RENODX_FILES: [&str; 14] = [
+    RENODX_OUTPUT,
+    RENODX_INTERFACE,
+    "composite_plain",
+    "composite_distortion",
+    "composite_near_blur",
+    "composite_near_blur_distortion",
+    "composite_noise",
+    "composite_noise_distortion",
+    "composite_noise_near_blur",
+    "composite_noise_near_blur_distortion",
+    "composite_masked_luts",
+    "composite_masked_luts_distortion",
+    "composite_masked_luts_near_blur",
+    "composite_masked_luts_near_blur_distortion",
+];
+
+/// The RenoDX shaders, read by [`open`] only when they are asked for: all of
+/// [`RENODX_FILES`], or none.
+static RENODX: OnceLock<std::collections::BTreeMap<&'static str, File>> = OnceLock::new();
+
+/// Reads the folder's `renodx\`. Without every file for both view heaps it
+/// gives none: a scene that changes between PS_Composite's programs would
+/// change its tone map with them. A file missing here is no reason for the
+/// smaller view heap ([`missing_wide_variants`]).
+fn read_renodx(dir: &Path) -> std::collections::BTreeMap<&'static str, File> {
+    let dir = dir.join("renodx");
+    let one = |name: &'static str| {
+        let file = format!("{name}.pixel.dxil");
+        let at = |path: PathBuf| load_as(&path, "pixel", ShaderKind::Pixel).map_err(|e| format!("{}: {e}", path.display()));
+        let mut base = at(dir.join(&file))?;
+        base.wide = Some(Box::new(at(dir.join("heap-2097152").join(&file))?));
+        Ok((name, base))
+    };
+    match RENODX_FILES.into_iter().map(one).collect::<Result<_, String>>() {
+        Ok(files) => {
+            tracing::info!(folder = %dir.display(), "RenoDX: shaders read (LARP_RENODX)");
+            files
+        }
+        Err(why) => {
+            tracing::warn!("RenoDX: not used, its shaders are not all there: {why}");
+            Default::default()
+        }
+    }
+}
+
+/// The entries of PS_Composite's table B all twelve programs read, a bit each.
+/// The vignette's curve (5) and the overlay (33) are read too, unless
+/// `crate::postfx` took them out.
+const COMPOSITE_ENTRIES: u64 = entries(&[0, 1, 4, 6, 8, 14, 18, 22, 24, 29, 31, 32, 35, 36, 37, 38, 39]);
+const COMPOSITE_STRIPPED: u64 = entries(&[5, 33]);
+const COMPOSITE_NOISE: u64 = entries(&[19]);
+const COMPOSITE_MASKED_LUTS: u64 = entries(&[7, 11, 12, 13, 15, 16, 20, 27, 34]);
+const COMPOSITE_NEAR_BLUR: u64 = entries(&[10]);
+const COMPOSITE_DISTORTION: u64 = entries(&[30]);
+
+const fn entries(list: &[u32]) -> u64 {
+    let (mut bits, mut i) = (0, 0);
+    while i < list.len() {
+        bits |= 1 << list[i];
+        i += 1;
+    }
+    bits
+}
+
+/// The RenoDX file for a translated pixel program if it is one of
+/// PS_Composite's twelve. They are told by the table entries the translation
+/// reads: the hash of only one is known (`7c649c422f6208e4`, the plain one).
+/// Of 108,120 translated pixel programs these sets named those twelve alone.
+fn composite_file(host: &HostShader) -> Option<&'static str> {
+    if host.static_samplers.len() != 3
+        || host.root_srvs.len() != 2
+        || ![SLOT_TABLES, SLOT_SHIFTS].iter().all(|s| host.root_srvs.contains(s))
+        || !host.root_cbvs.is_empty()
+        || !host.root_uavs.is_empty()
+    {
+        return None;
+    }
+    let (mut a, mut b) = (0u64, 0u64);
+    for &(slot, entry) in &host.slot_views {
+        let table = match slot {
+            0 => &mut a,
+            1 => &mut b,
+            _ => return None,
+        };
+        *table |= 1u64.checked_shl(entry)?;
+    }
+    if a != entries(&[21]) || b & COMPOSITE_ENTRIES != COMPOSITE_ENTRIES {
+        return None;
+    }
+    let mut own = b & !COMPOSITE_ENTRIES & !COMPOSITE_STRIPPED;
+    let mut take = |set: u64| {
+        let has = own & set == set;
+        if has {
+            own &= !set;
+        }
+        has
+    };
+    let (distortion, near_blur) = (take(COMPOSITE_DISTORTION), take(COMPOSITE_NEAR_BLUR));
+    let masked_luts = take(COMPOSITE_MASKED_LUTS);
+    let noise = take(COMPOSITE_NOISE);
+    if own != 0 || (masked_luts && !noise) {
+        return None;
+    }
+    Some(match (masked_luts, noise, near_blur, distortion) {
+        (false, false, false, false) => "composite_plain",
+        (false, false, false, true) => "composite_distortion",
+        (false, false, true, false) => "composite_near_blur",
+        (false, false, true, true) => "composite_near_blur_distortion",
+        (false, true, false, false) => "composite_noise",
+        (false, true, false, true) => "composite_noise_distortion",
+        (false, true, true, false) => "composite_noise_near_blur",
+        (false, true, true, true) => "composite_noise_near_blur_distortion",
+        (true, _, false, false) => "composite_masked_luts",
+        (true, _, false, true) => "composite_masked_luts_distortion",
+        (true, _, true, false) => "composite_masked_luts_near_blur",
+        (true, _, true, true) => "composite_masked_luts_near_blur_distortion",
+    })
+}
+
+/// Puts the RenoDX shader for program `hash`, if it has one and RenoDX is in
+/// use, in place of `host`'s code, the live values' view
+/// (`crate::hdr::SLOT_RENODX`) added to the interface. `None` leaves
+/// `host` as it was, for [`apply`] to go on with.
+fn apply_renodx(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    let files = RENODX.get().filter(|f| !f.is_empty() && stage == "pixel")?;
+    let named = [RENODX_OUTPUT, RENODX_INTERFACE].into_iter().find(|name| *name == hash);
+    let name = named.or_else(|| composite_file(host))?;
+    // Asked here and not at the start: the ReShade add-on comes with the device.
+    if !crate::hdr::renodx_in_use() {
+        return None;
+    }
+    let file = files.get(name).and_then(pick_heap_variant)?;
+    let mut with = host.clone();
+    with.root_srvs.push(crate::hdr::SLOT_RENODX);
+    let made = install(hash, stage, file, with, host);
+    if named.is_some() {
+        crate::hdr::renodx_pass_made(hash == RENODX_OUTPUT, made.is_some());
+    }
+    made
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
@@ -748,6 +918,11 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
+    Ok(((hash, stage), load_as(path, stage, kind)?))
+}
+
+/// The container at `path`, a program of `stage`, or why it is refused.
+fn load_as(path: &Path, stage: &str, kind: ShaderKind) -> Result<File, String> {
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
@@ -767,7 +942,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
-    let file = File {
+    Ok(File {
         path: path.to_owned(),
         bytes,
         digest_set,
@@ -777,8 +952,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
-    };
-    Ok(((hash, stage), file))
+    })
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -994,6 +1168,9 @@ fn nvidia_shadow_policy(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if let Some(path) = apply_renodx(hash, stage, host) {
+        return Some(path);
+    }
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
@@ -1083,6 +1260,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    install(hash, stage, file, with, host)
+}
+
+/// Makes `host` the interface `with` with `file`'s code, if `with`
+/// declares all the file binds. The file's path when it did.
+fn install(
+    hash: &str,
+    stage: &str,
+    file: &'static File,
+    with: HostShader,
+    host: &mut HostShader,
+) -> Option<&'static Path> {
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1658,6 +1847,119 @@ mod sidecar_tests {
         // Removed again.
         std::fs::remove_file(&sidecar).unwrap();
         assert!(host(&read(&folder.0).unwrap()).is_none());
+    }
+
+    /// A translation as PS_Composite's plain program gives it, and what `own` adds to table B.
+    fn composite(own: &[u32]) -> HostShader {
+        let b = [0, 1, 4, 5, 6, 8, 14, 18, 22, 24, 29, 31, 32, 33, 35, 36, 37, 38, 39];
+        let sampler = StaticSampler {
+            filter: 0,
+            address: [3; 3],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 0,
+            comparison: 0,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+        };
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![1],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: vec![sampler; 3],
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: [(0, 21)].into_iter().chain(b.iter().chain(own).map(|&e| (1, e))).collect(),
+        }
+    }
+
+    #[test]
+    fn the_composites_are_told_by_the_entries_they_read_and_nothing_else_is_one() {
+        let masked = [7, 11, 12, 13, 15, 16, 19, 20, 27, 34];
+        let mut seen = Vec::new();
+        for masks in [false, true] {
+            for noise in [false, true] {
+                for near_blur in [false, true] {
+                    for distortion in [false, true] {
+                        let mut own = if masks { masked.to_vec() } else { Vec::new() };
+                        own.extend((noise && !masks).then_some(19));
+                        own.extend(near_blur.then_some(10));
+                        own.extend(distortion.then_some(30));
+                        let mut name = match (masks, noise) {
+                            (true, _) => "composite_masked_luts",
+                            (false, true) => "composite_noise",
+                            (false, false) => "composite",
+                        }
+                        .to_owned();
+                        if near_blur {
+                            name += "_near_blur";
+                        }
+                        if distortion {
+                            name += "_distortion";
+                        }
+                        if name == "composite" {
+                            name += "_plain";
+                        }
+                        assert_eq!(composite_file(&composite(&own)), Some(name.as_str()));
+                        assert!(RENODX_FILES.contains(&name.as_str()));
+                        seen.push(name);
+                    }
+                }
+            }
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 12);
+        // Without the vignette and the overlay (`crate::postfx`) it is the same program.
+        let mut stripped = composite(&[]);
+        stripped.slot_views.retain(|&(_, e)| e != 5 && e != 33);
+        assert_eq!(composite_file(&stripped), Some("composite_plain"));
+
+        // An entry no composite reads, part of the masked LUTs, an entry missing, a table read whole.
+        for own in [&[2][..], &[7], &masked[1..], &[larp_shader::emit::EVERY_ENTRY]] {
+            assert_eq!(composite_file(&composite(own)), None, "{own:?}");
+        }
+        let change = |f: fn(&mut HostShader)| {
+            let mut host = composite(&[]);
+            f(&mut host);
+            composite_file(&host)
+        };
+        assert_eq!(change(|h| h.slot_views.retain(|&v| v != (1, 22))), None);
+        assert_eq!(change(|h| h.slot_views.push((0, 3))), None);
+        assert_eq!(change(|h| h.slot_views.push((2, 0))), None);
+        assert_eq!(change(|h| h.static_samplers.truncate(2)), None);
+        assert_eq!(change(|h| h.root_cbvs.push(2)), None);
+        assert_eq!(change(|h| h.root_uavs.push(2)), None);
+        assert_eq!(change(|h| h.root_srvs.push(2)), None);
+    }
+
+    #[test]
+    fn renodx_shaders_are_not_read_unless_asked_for_and_go_together() {
+        // Every file the layer names has its source.
+        let renodx = sources().join("renodx");
+        for name in RENODX_FILES {
+            assert!(renodx.join(format!("{name}.pixel.hlsl")).is_file(), "{name}");
+        }
+        // A folder with some of them gives none.
+        let folder = Folder::new("renodx");
+        std::fs::create_dir_all(folder.0.join("renodx")).unwrap();
+        std::fs::write(folder.0.join("renodx").join("composite_plain.pixel.dxil"), decal_container()).unwrap();
+        assert!(read_renodx(&folder.0).is_empty());
+        // The folder itself never takes them for replacements of its own.
+        assert!(read(&folder.0).unwrap().is_empty());
+        // Nor does a program change without them.
+        if !crate::hdr::renodx_asked() {
+            let mut host = composite(&[]);
+            assert!(apply_renodx("7c649c422f6208e4", "pixel", &mut host).is_none());
+            assert_eq!(host, composite(&[]));
+        }
     }
 
     /// Why a sidecar of `dir` would be refused or do nothing.

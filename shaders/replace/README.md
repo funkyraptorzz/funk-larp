@@ -22,6 +22,12 @@ base file's binding declarations with the wide variant. If any installed replace
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
 
+`renodx/` is the one other subdirectory of sources: the optional RenoDX tone map (`LARP_RENODX=1` with
+`LARP_HDR=1`, off otherwise), compiled to `target/shader-replace/renodx/` and its `heap-2097152/`. The layer
+uses all of its files or none; they read their live values from a root view of the layer's, `t247, space1`
+(`renodx_constants.hlsli`), and a failure to compile them is a warning. `composite.hlsli` there is made from
+`7c649c422f6208e4.pixel.hlsl` here: a fix to one belongs in both.
+
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
