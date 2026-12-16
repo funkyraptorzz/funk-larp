@@ -19,6 +19,7 @@ mod coop_engine;
 #[cfg(test)]
 mod coop_live_test;
 mod copyback;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
