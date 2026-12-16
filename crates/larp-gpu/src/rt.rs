@@ -118,18 +118,28 @@ pub(crate) fn log_switches(frames: f64) {
 }
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+/// default [`POOL_MB_RESERVED`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
+    asked_pool_mb().unwrap_or(POOL_MB_RESERVED) << 20
+}
+
+/// `LARP_RT_POSITIONS_MB`, where set and in range.
+fn asked_pool_mb() -> Option<u64> {
+    std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
-    mb << 20
 }
 
-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
+/// The default where the pool is a reserved buffer ([`Sparse`]): only the chunks a run's triangles
+/// use are backed, so a large range costs no card memory until it is used, and the hidden
+/// structure level (`bvh_quality` ultra+) no longer runs out of [`POOL_MB`] (structures then
+/// dropped without a word in a release build; sov87's larp-rt-ultra guide).
+const POOL_MB_RESERVED: u64 = 2048;
+
+/// The pool's size where it cannot be a reserved buffer and no size was asked for (it is then
+/// made whole, all card memory). Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
 
@@ -298,6 +308,9 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    // Made whole (no reserved buffers here): the default's range would all be card memory, so the
+    // smaller default of old, unless a size was asked for.
+    let size = if sparse.is_none() && asked_pool_mb().is_none() { size.min(POOL_MB << 20) } else { size };
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);
@@ -1421,6 +1434,20 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether an overlapping structure copy goes through a lease (`LARP_RT_COPY_DISJOINT`, on; `=0` off).
+fn copy_disjoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_COPY_DISJOINT").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no")))
+}
+
+/// Structure copies whose source and destination overlapped, made through a lease.
+static C_OVERLAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether two card address ranges overlap (empty ones never do).
+fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a_len != 0 && b_len != 0 && a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+}
+
 /// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it.
 /// The holders are the structure and every top level built while the structure was alive
 /// ([`Holds`]), with the lists that built or bound such a top level until their reset. So a
@@ -2475,6 +2502,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let from_size = from.size;
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         let omm_arrays = from.omm_arrays.clone();
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -2534,13 +2562,36 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
+        // DXR copies need a source and destination that do not overlap (Delusion 2.0.0-experimental.2,
+        // DelusionalWizard, GPL-3.0-or-later): an overlapping one (a compaction into its own range) goes
+        // through a leased structure, then a clone to the destination. `LARP_RT_COPY_DISJOINT=0` copies
+        // straight as before.
+        let staging = if copy_disjoint() && overlaps(from_gpu, from_size, gpu, size) {
+            let Some(lease) = Lease::take(size.max(from_size)) else {
+                gone(m, dest);
+                return;
+            };
+            C_OVERLAPPED.fetch_add(1, Ordering::Relaxed);
+            Some(lease)
+        } else {
+            None
+        };
         l.note_rt_write();
         l.noted_barrier();
-        // SAFETY: an open list; both structures (and the process-lifetime positions pool)
-        // live while the list holds them.
+        // SAFETY: an open list; both structures (the lease, and the process-lifetime positions
+        // pool) live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            if let Some(lease) = &staging {
+                l4.CopyRaytracingAccelerationStructure(lease.gpu, from_gpu, how);
+                l4.ResourceBarrier(&[uav_barrier()]);
+                l4.CopyRaytracingAccelerationStructure(gpu, lease.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+            } else {
+                l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            }
+        }
+        if let Some(lease) = staging {
+            l.hold(Box::new(lease));
         }
         if copy_positions
             && let (Some(f), Some(r)) = (&from_range, &range)

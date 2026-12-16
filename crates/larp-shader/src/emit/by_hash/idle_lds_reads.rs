@@ -59,6 +59,11 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // Reads seen out of the group's memory on a host (an LDS fault in an Aftermath capture),
+    // each from lanes outside EXEC: CS_CullWaterPatchesUsingCalmingInfo, and the plane-shot
+    // program (a read past the group's 131 dwords) (larp-frontier).
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
+    0xbad01f53f53248e5, // plane-shot
     // TemporalResolve1_Alpha and CS_CalcRTClassificationListCounts: a group-memory read from
     // lanes outside EXEC (frontier 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
