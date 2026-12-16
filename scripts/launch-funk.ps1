@@ -106,6 +106,7 @@ $opt = @{
     shader_prep         = 'balanced'
     warm_mode           = 'selective'
     lazy_pipelines      = 'off'
+    weather_fix         = 'off'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini) {
@@ -193,6 +194,7 @@ if ($opt['warm_mode'] -and $opt['warm_mode'] -ne 'default') {
 }
 if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off' }
 if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
+if ($opt['weather_fix'] -eq 'on') { $env:LARP_WEATHER_FIX = '1' } elseif ($opt['weather_fix'] -ne 'off') { throw "${ini}: weather_fix must be on or off" }
 # Set after the clean-up and after lazy_pipelines, so Prepare Shaders really runs a
 # LARP_PRELOAD=1 session. LARP_PRELOAD and LARP_PRELOAD_FLUSH_S are runtime-only for
 # the warm manifest, so the blobs it writes are the ones Play reads.
@@ -341,7 +343,15 @@ if (Test-Path -LiteralPath $settingsIni) {
 $misplaced = @($misplaced | Select-Object -Unique)
 
 Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
-Write-Host "  game:       $title ($(if ($SeriesS) { 'Series S' } else { 'Series X' }))"
+$consoleName = if ($SeriesS) { 'Series S (-SeriesS)' } else {
+    $menuIni = Join-Path $env:LARP_DATA_DIR '7952987A\menu_style.ini'
+    $c = if (Test-Path -LiteralPath $menuIni) {
+        Get-Content -LiteralPath $menuIni -ErrorAction SilentlyContinue |
+            Where-Object { $_ -match '^\s*console\s*=' } | Select-Object -Last 1
+    }
+    if ($c -match '=\s*series-s\s*$') { 'Series S (menu_style.ini)' } else { 'Series X' }
+}
+Write-Host "  game:       $title ($consoleName)"
 Write-Host "  display:    $($opt['resolution']) @ $($opt['frame_rate']) fps ($($opt['display_mode']), vsync=$($opt['vsync']))"
 Write-Host "  cpu/fg:     cores=$($opt['cores']), rec_threads=$($opt['recording_threads']), fg=$(if ($env:LARP_FG_BACKEND) { $env:LARP_FG_BACKEND } else { 'ngx-builtin' }), shader_wait=$($opt['shader_wait'])"
 Write-Host "  cache:      $($env:LARP_CACHE_DIR)"
@@ -383,7 +393,7 @@ Write-Host "exit $($p.ExitCode)"
 if ($preloadRun) {
     switch ($p.ExitCode) {
         0 { Write-Host 'Prepare Shaders: done, every pipeline blob is on disk.' -ForegroundColor Green }
-        2 { Write-Host "Prepare Shaders: FAILED, some blobs or the catalog could not be written (disk space / permissions of $($env:LARP_CACHE_DIR)). See $log" -ForegroundColor Red }
+        2 { Write-Host "Prepare Shaders: FAILED — either a compiler fault (amdxc64.dll) was caught or blobs/catalog could not be written (disk space / permissions of $($env:LARP_CACHE_DIR)). See $log for pipeline=/shaders= hashes." -ForegroundColor Red }
         3 { Write-Host "Prepare Shaders: incomplete, the blob writer did not finish in time (raise LARP_PRELOAD_FLUSH_S). See $log" -ForegroundColor Yellow }
         default { Write-Host "Prepare Shaders: did not finish (exit $($p.ExitCode)). See $log" -ForegroundColor Yellow }
     }

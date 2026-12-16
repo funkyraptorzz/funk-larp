@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Events and window basics only. Files, processes and dialogs go through the launcher's own Rust commands.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
