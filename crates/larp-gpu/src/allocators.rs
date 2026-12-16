@@ -62,6 +62,8 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// Lists recorded on it since its last reset ([`trim_on`]'s spike check).
+    lists_since_reset: u32,
 }
 
 impl Drop for Pooled {
@@ -108,8 +110,33 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
+/// `LARP_ALLOCATOR_TRIM=1` (an A/B, off): an allocator that had more than [`SPIKE_LISTS`] lists since its
+/// reset, or one past [`FREE_CAP`] kept of its kind, is released instead of kept, so the driver gives back the
+/// memory it grew to at a loading spike (kept, it holds its peak for good). From LarpCeption v2 (REA,
+/// GPL-3.0-or-later): its allocator trim with its Wave 5A-1 thresholds (512 and 96, past which the 8 recording
+/// workers stopped making and releasing allocators every frame); measured with it, -1.8 GB of shared memory.
+fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ALLOCATOR_TRIM").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!(spike_lists = SPIKE_LISTS, free_cap = FREE_CAP, "command allocators: spiked and surplus ones released (LARP_ALLOCATOR_TRIM)");
+        }
+        on
+    })
+}
+const SPIKE_LISTS: u32 = 512;
+const FREE_CAP: usize = 96;
+
+/// Whether a reset allocator that took `lists` lists since its last reset, with `kept` of its kind
+/// already free, is released rather than kept ([`trim_on`]).
+fn trimmed(lists: u32, kept: usize) -> bool {
+    lists > SPIKE_LISTS || kept >= FREE_CAP
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// (Nothing else can reach it: no thread takes it, no list is on it.) With [`trim_on`], a spiked one or one
+/// past the cap is released instead.
 fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
@@ -118,7 +145,14 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let lists = std::mem::take(&mut lock(&pooled).lists_since_reset);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if trim_on() && trimmed(lists, free[kind].len()) {
+        drop(free);
+        drop(pooled);
+        return;
+    }
+    free[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -135,7 +169,15 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{FREE_CAP, SPIKE_LISTS, drain_preserving_capacity, trimmed};
+
+    #[test]
+    fn spiked_or_surplus_allocators_are_trimmed() {
+        assert!(!trimmed(SPIKE_LISTS, FREE_CAP - 1));
+        assert!(trimmed(SPIKE_LISTS + 1, 0));
+        assert!(trimmed(1, FREE_CAP));
+        assert!(!trimmed(0, 0));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -227,6 +269,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     state.recording = true;
     state.leases += 1;
+    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
