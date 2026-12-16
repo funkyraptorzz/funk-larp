@@ -83,6 +83,13 @@ pub enum Target {
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::postfx`): 0 off, 1 on.
     HeatHaze,
+    /// One group of the title's screen filters held at its neutral
+    /// timecycle values (`apps/larp` `timecycle`, native nofilter): the
+    /// group's bit ([`NOFILTER_VIGNETTE`] ...); 0 the title's, 1 off.
+    NoFilter(u8),
+    /// Free-roam rain (`apps/larp` `rain`), a live override of `LARP_RAIN_FIX`:
+    /// `None` follows the variable (off when unset), 0 off, 1 on.
+    RainFix,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -134,6 +141,8 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::HeatHaze => Some("on"),
+            Target::NoFilter(_) => Some("off"),
+            Target::RainFix => Some("LARP_RAIN_FIX, else off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
@@ -170,6 +179,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::HeatHaze
+            | Target::NoFilter(_)
+            | Target::RainFix
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -178,6 +189,16 @@ impl Target {
         }
     }
 }
+
+/// Native nofilter's groups, the bits of [`Target::NoFilter`] (after
+/// nofilter.luau's four settings): the vignette and screen gradient, the
+/// colour filter, film grain, lens effects.
+pub const NOFILTER_VIGNETTE: u8 = 1 << 0;
+pub const NOFILTER_COLOR: u8 = 1 << 1;
+pub const NOFILTER_GRAIN: u8 = 1 << 2;
+pub const NOFILTER_LENS: u8 = 1 << 3;
+/// Every group.
+pub const NOFILTER_ALL: u8 = NOFILTER_VIGNETTE | NOFILTER_COLOR | NOFILTER_GRAIN | NOFILTER_LENS;
 
 /// The gameplay views that each have a field of view of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,6 +522,7 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
@@ -978,6 +1000,56 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HEAT_HAZE"),
     },
     Setting {
+        key: "nofilter_vignette",
+        page: Page::Picture,
+        label: "No filter: vignette",
+        about: "On: holds the title's vignette and dark screen edges at neutral (timecycle). Live. Build 1.0.2.1 only. Off by default.",
+        target: Target::NoFilter(NOFILTER_VIGNETTE),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_VIGNETTE"),
+    },
+    Setting {
+        key: "nofilter_color",
+        page: Page::Picture,
+        label: "No filter: colour filter",
+        about: "On: removes the warm yellow/green tint of the title's colour temperature (timecycle). Live. Build 1.0.2.1 only. Off by default.",
+        target: Target::NoFilter(NOFILTER_COLOR),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_COLOR"),
+    },
+    Setting {
+        key: "nofilter_grain",
+        page: Page::Picture,
+        label: "No filter: film grain",
+        about: "On: removes the film grain some of the title's screen effects add (timecycle). Live. Build 1.0.2.1 only. Off by default.",
+        target: Target::NoFilter(NOFILTER_GRAIN),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_GRAIN"),
+    },
+    Setting {
+        key: "nofilter_lens",
+        page: Page::Picture,
+        label: "No filter: lens effects",
+        about: "On: removes chromatic aberration and lens distortion from the title's screen effects (timecycle). Live. Build 1.0.2.1 only.",
+        target: Target::NoFilter(NOFILTER_LENS),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_LENS"),
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain fix",
+        about: "On: free-roam wet weather rains again. Missions and cutscenes keep their own rain. Live. Build 1.0.2.1 only.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "gamma",
         page: Page::Picture,
         label: "Gamma",
@@ -1261,5 +1333,56 @@ mod traced_tests {
         for choice in reach.choices {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
+    }
+
+    #[test]
+    fn rain_fix_is_a_live_switch_that_follows_its_variable_by_default() {
+        use crate::settings::{Page, SETTINGS, Target, When};
+        let def = SETTINGS.iter().find(|s| s.key == "rain_fix").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::RainFix);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.choices[0].text, "off");
+        assert_eq!(def.env, None, "LARP_RAIN_FIX must not lock the F10 switch");
+        assert!(def.target.layer_default().is_some_and(|d| d.contains("LARP_RAIN_FIX") && d.contains("off")));
+        assert!(!def.target.in_block() && def.label.len() < 32);
+    }
+
+    #[test]
+    fn resolution_offers_5k2k_ultrawide() {
+        use crate::settings::{SETTINGS, size, validate_output_size};
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let at = res.choices.iter().position(|c| c.text == "5120x2160").expect("5120x2160 offered");
+        assert_eq!(res.choices[at].value, size(5120, 2160));
+        assert_eq!(validate_output_size(5120, 2160), Ok((5120, 2160)));
+        let mut texts: Vec<_> = res.choices.iter().map(|c| c.text).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len(), res.choices.len(), "no preset twice");
+    }
+
+    #[test]
+    fn nofilter_rows_are_four_live_switches_off_by_default_one_bit_each() {
+        use crate::settings::{NOFILTER_ALL, Page, SETTINGS, Target, When};
+        let rows: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::NoFilter(_))).collect();
+        let keys: Vec<_> = rows.iter().map(|s| s.key).collect();
+        assert_eq!(keys, ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"]);
+        let mut bits = 0u8;
+        for s in rows {
+            let Target::NoFilter(bit) = s.target else { unreachable!() };
+            assert_eq!(bit.count_ones(), 1, "{}", s.key);
+            assert_eq!(bits & bit, 0, "{} shares a bit", s.key);
+            bits |= bit;
+            assert_eq!(s.page, Page::Picture);
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.target.layer_default(), Some("off"), "{}", s.key);
+            assert!(!s.target.in_block());
+            assert_eq!(s.choices[0].text, "off");
+            assert_eq!(s.choices[0].value, 0.0);
+            let env = s.env.expect("a LARP_NOFILTER_ variable");
+            assert!(env.starts_with("LARP_NOFILTER_"), "{env}");
+            assert!(s.label.len() < 32);
+        }
+        assert_eq!(bits, NOFILTER_ALL);
     }
 }

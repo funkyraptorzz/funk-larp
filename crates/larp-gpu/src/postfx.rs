@@ -90,12 +90,27 @@ pub fn ask_heat_haze(kept: bool) {
     }
 }
 
+/// `LARP_NO_VIGNETTE`, unless native nofilter already holds the vignette at
+/// neutral (`LARP_NOFILTER_VIGNETTE`, `apps/larp` `timecycle`): its timecycle
+/// intensity is 0 then, and the shader strip would only cost a PostFX
+/// translation (and its own pipeline blobs) for nothing.
+fn vignette_stripped() -> bool {
+    vignette_strip(env_on("LARP_NO_VIGNETTE"), env_on("LARP_NOFILTER_VIGNETTE"))
+}
+
+fn vignette_strip(no_vignette: bool, nofilter_vignette: bool) -> bool {
+    if no_vignette && nofilter_vignette {
+        tracing::info!("postfx: LARP_NO_VIGNETTE left out, LARP_NOFILTER_VIGNETTE holds the vignette at neutral");
+    }
+    no_vignette && !nofilter_vignette
+}
+
 /// The process-wide screen-effect strips requested via `LARP_NO_*` env vars
 /// and the `heat_haze` setting / `LARP_HEAT_HAZE`.
 pub(crate) fn asked() -> Strips {
     *ASKED.get_or_init(|| {
         let strips = Strips {
-            vignette: env_on("LARP_NO_VIGNETTE"),
+            vignette: vignette_stripped(),
             overlay: env_on("LARP_NO_SCREEN_OVERLAY"),
             gradient: env_on("LARP_NO_SCREEN_GRADIENT"),
             dof: env_on("LARP_NO_DOF"),
@@ -811,6 +826,14 @@ mod tests {
         assert!(patches(&p, VIGNETTE).is_empty());
         apply_patches(&mut p, &found);
         assert_eq!(names(&p, &[found[0], found[3]]), ["v_mov_b32"; 2]);
+    }
+
+    #[test]
+    fn native_nofilter_vignette_takes_the_place_of_the_shader_strip() {
+        assert!(!vignette_strip(false, false));
+        assert!(vignette_strip(true, false), "LARP_NO_VIGNETTE alone strips as before");
+        assert!(!vignette_strip(false, true), "nofilter alone never asks a translation");
+        assert!(!vignette_strip(true, true), "both: the timecycle hold alone, no double apply");
     }
 
     #[test]

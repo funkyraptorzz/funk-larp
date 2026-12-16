@@ -3478,6 +3478,15 @@ fn apply_driving_overrides(
             0.0
         }
     };
+    // A trigger rebound to a mouse button (`rt = Mouse1`, `lt = Mouse4`) is
+    // read from the mouse buttons here too, as on foot (`trigger_for_seat`).
+    let bound = |vk: u8| -> f32 {
+        if vk != 0 && bound_vk_held(keys, mb, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3487,19 +3496,33 @@ fn apply_driving_overrides(
     };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
+    // strobing the LB wheel, unless the player bound LMB to something of
+    // their own; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     if cinematic {
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        *left_trigger = bound(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = bound(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        if !radial_wheel_active && (mb & MB_LEFT) != 0 && !lmb_rebound_at_the_wheel(cfg) {
             *buttons |= RIGHT_SHOULDER;
         }
     }
     *left_y = on(0x10) - on(0x11);
+}
+
+/// Whether the player bound the left mouse button to something that also
+/// acts at the wheel (a trigger, a button, gas / brake, the handbrake): then
+/// it does that alone, not also the hard LMB-fires-RB of keyboard driving.
+fn lmb_rebound_at_the_wheel(cfg: &Bindings) -> bool {
+    const LMB: u8 = 0x01;
+    cfg.left_trigger_vk == LMB
+        || cfg.right_trigger_vk == LMB
+        || cfg.handbrake_vk == LMB
+        || cfg.buttons.iter().any(|&(vk, _)| vk == LMB)
+        || cfg.move_up.contains(&LMB)
+        || cfg.move_down.contains(&LMB)
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -4620,6 +4643,38 @@ mod tests {
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn driving_reads_mouse_rebound_triggers_and_lmb_yields_to_its_own_bind() {
+        // `rt = Mouse1`, `lt = Mouse4`: the triggers follow the mouse at the
+        // wheel too, and LMB no longer also fires RB.
+        let mut cfg = default_bindings();
+        cfg.right_trigger_vk = 0x01;
+        cfg.left_trigger_vk = 0x05;
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(rt, 1.0, "Mouse1-bound RT works while driving");
+        assert_eq!(buttons & RIGHT_SHOULDER, 0, "LMB is the player's RT, not also RB");
+        apply_driving_overrides(&cfg, &[], MB_X1, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt), (1.0, 0.0), "Mouse4-bound LT works while driving; released RT lets go");
+        apply_driving_overrides(&cfg, &[], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt), (0.0, 0.0), "nothing stays held after release");
+
+        // LMB bound to a button of the player's own: that alone.
+        let mut cfg = default_bindings();
+        cfg.buttons.push((0x01, A));
+        let mut buttons = 0u32;
+        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(buttons & RIGHT_SHOULDER, 0);
+
+        // Keyboard triggers still work, and the default keeps LMB -> RB.
+        let cfg = default_bindings();
+        assert!(!lmb_rebound_at_the_wheel(&cfg));
+        let mut buttons = 0u32;
+        apply_driving_overrides(&cfg, &[ks(b'Z')], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(lt, 1.0);
+        assert_ne!(buttons & RIGHT_SHOULDER, 0);
     }
 
     #[test]

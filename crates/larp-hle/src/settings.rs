@@ -183,6 +183,73 @@ static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
+/// Native nofilter's groups held at neutral (`larp_game::settings::NOFILTER_*`
+/// bits): the menu and the `LARP_NOFILTER_*` variables write it, the title's
+/// timecycle update (`apps/larp` `timecycle`) reads it every frame. All off
+/// unless asked.
+static NOFILTER: AtomicU8 = AtomicU8::new(0);
+/// Where native nofilter's timecycle hook stands (`NOFILTER_HOOK_*`).
+static NOFILTER_HOOK: AtomicU8 = AtomicU8::new(NOFILTER_HOOK_NONE);
+/// Not placed: another build, or nothing asked at the start (see `apps/larp` `timecycle`).
+pub const NOFILTER_HOOK_NONE: u8 = 0;
+/// Placed: every change applies from the next frame.
+pub const NOFILTER_HOOK_PLACED: u8 = 1;
+/// Left out: the title's code there is not what it was written for (VISE's
+/// own timecycle hook, or another mod's).
+pub const NOFILTER_HOOK_OTHER_CODE: u8 = 2;
+
+/// The rain fix's F10 choice (`RAIN_FIX_*`). The menu writes only the
+/// choice; the weather thread (`apps/larp` `rain`) owns every title write.
+static RAIN_FIX: AtomicU8 = AtomicU8::new(RAIN_FIX_FOLLOW);
+/// The dynamic weather update is hooked for the rain fix.
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+const RAIN_FIX_FOLLOW: u8 = 0;
+const RAIN_FIX_OFF: u8 = 1;
+const RAIN_FIX_ON: u8 = 2;
+
+/// The rain fix's F10 override: `None` follows `LARP_RAIN_FIX` (off when
+/// unset), so the variable never locks the menu.
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        RAIN_FIX_OFF => Some(false),
+        RAIN_FIX_ON => Some(true),
+        _ => None,
+    }
+}
+
+/// Said once at the start, after the weather update hook is in place.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
+/// The nofilter groups to hold at neutral this frame.
+pub fn nofilter_mask() -> u8 {
+    NOFILTER.load(Ordering::Relaxed) & larp_game::settings::NOFILTER_ALL
+}
+
+fn set_nofilter(bit: u8, off: bool) {
+    if off {
+        NOFILTER.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        NOFILTER.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+/// Said once by `apps/larp` `timecycle` before the title runs.
+pub fn set_nofilter_hook(state: u8) {
+    NOFILTER_HOOK.store(state, Ordering::Relaxed);
+}
+
+fn nofilter_status() -> String {
+    match NOFILTER_HOOK.load(Ordering::Relaxed) {
+        NOFILTER_HOOK_PLACED => String::new(),
+        NOFILTER_HOOK_OTHER_CODE => {
+            "Not placed: timecycle code hooked already (VISE?). Use one or the other.".into()
+        }
+        _ => "Not placed this run: build 1.0.2.1 only, and one row on at the start.".into(),
+    }
+}
+
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
@@ -383,14 +450,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FrameCap | Target::FramePacing => {
             Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value))
         }
-        Target::NvapiCvv | Target::HeatHaze | Target::RayReconstruction => {
+        Target::NvapiCvv | Target::HeatHaze | Target::NoFilter(_) | Target::RayReconstruction => {
             match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
             }
         }
-        Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -447,6 +514,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::HeatHaze => larp_gpu::postfx::ask_heat_haze(value.is_none_or(|v| v >= 0.5)),
+        Target::NoFilter(bit) => set_nofilter(bit, value.is_some_and(|v| v >= 0.5)),
+        Target::RainFix => RAIN_FIX.store(value.map_or(RAIN_FIX_FOLLOW, |v| if v >= 0.5 { RAIN_FIX_ON } else { RAIN_FIX_OFF }), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         // Read at the first present; the variables there win.
@@ -518,6 +587,9 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::NoFilter(_) => nofilter_status(),
+        Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => "Not placed: build 1.0.2.1 weather hook only.".into(),
+        Target::RainFix => String::new(),
         Target::HeatHaze
         | Target::Language
         | Target::FirstPerson
@@ -1115,6 +1187,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::HeatHaze
+            | Target::NoFilter(_)
+            | Target::RainFix
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -1176,6 +1250,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::HeatHaze
+            | Target::NoFilter(_)
+            | Target::RainFix
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -1408,7 +1484,7 @@ mod tests {
     use super::{
         CONFIRM, LEFT, LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, RIGHT, State, TOGGLE,
         applying, asking, env, file, get, input_with_state, legacy_ui_size, lod_hold, lod_say, menu,
-        ours, parse, put, state, test_globals,
+        NOFILTER, RAIN_FIX, nofilter_mask, ours, parse, put, rain_fix, set_nofilter, state, test_globals,
     };
 
     fn lod_setting() -> &'static Setting {
@@ -1835,6 +1911,52 @@ mod tests {
             assert_eq!(read_env(on).map(|(_, v)| v), Some(1.0), "{on}");
         }
         assert_eq!(read_env("maybe"), None);
+    }
+
+    #[test]
+    fn nofilter_rows_set_and_clear_their_own_bit_live() {
+        use larp_game::settings::{NOFILTER_ALL, NOFILTER_COLOR, NOFILTER_GRAIN, NOFILTER_LENS, NOFILTER_VIGNETTE};
+        let _globals = test_globals();
+        let before = NOFILTER.swap(0, Ordering::Relaxed);
+        assert_eq!(nofilter_mask(), 0, "every group the title's by default");
+        for key in ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(parse(s, "on"), Some(Some(1)), "{key}");
+            assert_eq!(parse(s, "off"), Some(Some(0)), "{key}");
+            assert_eq!(parse(s, "default"), Some(None), "{key}");
+        }
+        ours(Target::NoFilter(NOFILTER_VIGNETTE), Some(1.0));
+        ours(Target::NoFilter(NOFILTER_LENS), Some(1.0));
+        assert_eq!(nofilter_mask(), NOFILTER_VIGNETTE | NOFILTER_LENS);
+        ours(Target::NoFilter(NOFILTER_VIGNETTE), Some(0.0));
+        ours(Target::NoFilter(NOFILTER_COLOR), Some(1.0));
+        ours(Target::NoFilter(NOFILTER_GRAIN), Some(1.0));
+        assert_eq!(nofilter_mask(), NOFILTER_COLOR | NOFILTER_GRAIN | NOFILTER_LENS);
+        for bit in [NOFILTER_VIGNETTE, NOFILTER_COLOR, NOFILTER_GRAIN, NOFILTER_LENS] {
+            // `default` is off.
+            ours(Target::NoFilter(bit), None);
+        }
+        assert_eq!(nofilter_mask(), 0);
+        set_nofilter(NOFILTER_ALL, true);
+        assert_eq!(nofilter_mask(), NOFILTER_ALL);
+        NOFILTER.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn rain_fix_follows_the_variable_until_f10_chooses() {
+        let _globals = test_globals();
+        let before = RAIN_FIX.load(Ordering::Relaxed);
+        let s = SETTINGS.iter().find(|s| s.key == "rain_fix").expect("rain_fix");
+        assert_eq!(parse(s, "default"), Some(None));
+        ours(Target::RainFix, None);
+        assert_eq!(rain_fix(), None, "default follows LARP_RAIN_FIX");
+        ours(Target::RainFix, Some(1.0));
+        assert_eq!(rain_fix(), Some(true));
+        ours(Target::RainFix, Some(0.0));
+        assert_eq!(rain_fix(), Some(false));
+        ours(Target::RainFix, None);
+        assert_eq!(rain_fix(), None);
+        RAIN_FIX.store(before, Ordering::Relaxed);
     }
 
     #[test]

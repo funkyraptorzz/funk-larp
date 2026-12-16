@@ -347,7 +347,82 @@ pub fn load_all(host: crate::host_name::Guard) {
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
+    say_xinput();
 }
+
+/// What the `xinput1_4.dll` the process loaded is (`VISE_COMPAT.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Xinput {
+    /// Windows' own, from the system folder.
+    Windows,
+    /// VISE's entry proxy: `vise_core.dll` is loaded too.
+    Vise,
+    /// Another proxy outside the system folder.
+    Proxy,
+}
+
+fn xinput_kind(path: &str, system_dir: &str, vise_core_loaded: bool) -> Xinput {
+    if vise_core_loaded {
+        Xinput::Vise
+    } else if !system_dir.is_empty() && path.to_ascii_lowercase().starts_with(&system_dir.to_ascii_lowercase()) {
+        Xinput::Windows
+    } else {
+        Xinput::Proxy
+    }
+}
+
+/// Says which `xinput1_4.dll` is loaded. `larp.exe` imports it (XInput pads),
+/// so Windows loads it at the process start from the executable's folder
+/// first: VISE's entry proxy there (`bin\xinput1_4.dll`) is running before
+/// `main`. Only looks: loads nothing, and says nothing more without VISE.
+#[cfg(windows)]
+fn say_xinput() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    // SAFETY: a NUL-terminated name; the handle is only looked up, not loaded.
+    let xinput = unsafe { GetModuleHandleW(wide("xinput1_4.dll").as_ptr()) };
+    if xinput.is_null() {
+        tracing::debug!("mods: xinput1_4.dll not loaded");
+        return;
+    }
+    let mut path = [0u16; 520];
+    // SAFETY: our own buffer and its length.
+    let n = unsafe { GetModuleFileNameW(xinput, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let mut system = [0u16; 260];
+    // SAFETY: our own buffer and its length.
+    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
+    let system = String::from_utf16_lossy(&system[..n as usize]);
+    let kind = xinput_kind(&path, &system, vise_loaded());
+    let what = match kind {
+        Xinput::Windows => "Windows' own",
+        Xinput::Vise => "VISE entry proxy, vise_core.dll loaded",
+        Xinput::Proxy => "a proxy beside larp, not VISE's",
+    };
+    tracing::info!(path = %path, kind = what, "xinput1_4.dll");
+    if kind != Xinput::Windows {
+        println!("mods           xinput1_4.dll: {path} ({what})");
+    }
+}
+
+/// Whether VISE's core is loaded in this process (its entry proxy loads it).
+#[cfg(windows)]
+pub fn vise_loaded() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let name: Vec<u16> = "vise_core.dll\0".encode_utf16().collect();
+    // SAFETY: a NUL-terminated name, only looked up.
+    !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+}
+
+#[cfg(not(windows))]
+pub fn vise_loaded() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn say_xinput() {}
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
 /// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
@@ -551,5 +626,20 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(test)]
+mod xinput_tests {
+    use super::{Xinput, xinput_kind};
+
+    #[test]
+    fn the_loaded_xinput_is_told_apart_without_vise_too() {
+        let system = r"C:\WINDOWS\system32";
+        assert_eq!(xinput_kind(r"C:\Windows\System32\XINPUT1_4.dll", system, false), Xinput::Windows);
+        assert_eq!(xinput_kind(r"D:\larp\bin\xinput1_4.dll", system, true), Xinput::Vise);
+        assert_eq!(xinput_kind(r"D:\larp\bin\xinput1_4.dll", system, false), Xinput::Proxy);
+        // No system folder known: never taken for Windows' own.
+        assert_eq!(xinput_kind(r"C:\Windows\System32\xinput1_4.dll", "", false), Xinput::Proxy);
     }
 }
