@@ -43,8 +43,9 @@
     0x1f1fbd86759b3da2, // CS_ProjDecalReduceClassification_Scalarized (without skips, scalars followed; 24 branches left out)
     0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (without early-outs; 2 branches left out)
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
-    0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
-    0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+    // CS_RayPrePass_Alpha (d2b169b82f67ec5b) and CS_RayPrePass_Opaque_SSR (7168dd781ca7efb9)
+    // left this list for `Rule::WaveWide` in `WHOLE` (their stripped forms drew 4x4 blocks in the
+    // reflections on paint and glass on 32-lane hosts).
     // The next six tiled shadow programs, which have no `WHOLE` entry. Unlike the tiled shadow
     // programs `WHOLE` gives lane pairs, they have code that moves values between lanes (DPP
     // rows, `v_permlanex16_b32`, `v_readlane_b32`). Lane pairs (`Rule::LanePairs`) draw dark
