@@ -2579,6 +2579,37 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
+/// The retail build whose places `larp_hle::rtultra` maps (larp-rt-ultra 2.0's guide).
+const RT_ULTRA_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// RT Ultra (`larp_hle::rtultra`, after sov87's larp-rt-ultra; off unless `LARP_RT_ULTRA` or
+/// `LARP_RT_EXPERIMENTAL` asks for it): on the build whose table this is, the ray-tracing table's
+/// NaN guard and the preset's live values, held once a frame by the settings manager's condition
+/// or, where that is not hooked, a thread every 250 ms. Not asked for: nothing at all. Call before
+/// the title runs, after `settings` ([`lod_scale`] does).
+pub fn rt_ultra(blake3_hex: &str, base: usize) {
+    if !larp_hle::rtultra::wanted() {
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(RT_ULTRA_BUILD)
+        || larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()).is_none()
+    {
+        tracing::warn!("RT Ultra: not this build (its places are the retail build's b99f876b); left off");
+        return;
+    }
+    larp_hle::rtultra::install(base);
+    if larp_hle::settings::live() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
+        larp_hle::rtultra::frame();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+    if let Err(error) = started {
+        tracing::warn!("RT Ultra: its thread did not start: {error}");
+    }
+}
+
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`
 /// option asked for, in the image at `base`, if it is a build we have them
 /// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
@@ -2593,6 +2624,9 @@ pub fn settings(blake3_hex: &str, base: usize) {
 /// `settings`.
 pub fn lod_scale(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the title's LOD start-up wins after it runs";
+    // RT Ultra rides on this call (`run.rs` makes it once, before the title runs, after
+    // `settings`); a no-op unless asked for.
+    rt_ultra(blake3_hex, base);
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
         tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
         return;

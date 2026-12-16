@@ -1501,6 +1501,9 @@ pub unsafe fn asking(manager: usize) {
     // After the hand-over, so a change of the option made in F10 moves the
     // hold in this same frame.
     lod_scale_once();
+    // RT Ultra's guards and live values (a no-op unless `LARP_RT_ULTRA` or
+    // `LARP_RT_EXPERIMENTAL` asked for it and it was installed).
+    crate::rtultra::frame();
 }
 
 /// [`asking`]'s hand-over of a waiting change to the manager's set.

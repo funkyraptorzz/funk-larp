@@ -41,6 +41,9 @@ mod registry;
 pub mod rainrange;
 /// `LARP_RECSET_GUARD` (cnf-extras; on by default): the record-set 16-bit overflow guard.
 pub mod recguard;
+/// `LARP_RT_ULTRA` / `LARP_RT_EXPERIMENTAL` (after sov87's larp-rt-ultra 2.0; off by default):
+/// the retail build's ray-tracing globals guarded and tuned.
+pub mod rtultra;
 pub mod runtime;
 pub mod mapmouse;
 pub mod scriptevents;
