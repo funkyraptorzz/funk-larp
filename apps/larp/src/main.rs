@@ -19,11 +19,14 @@ mod coop_engine;
 #[cfg(test)]
 mod coop_live_test;
 mod copyback;
+mod effects;
+mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
 #[cfg(windows)]

@@ -9,7 +9,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
+use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
@@ -327,7 +327,8 @@ extern "system" fn install_async(
 }
 
 /// The game's own store id maps to its installation; nothing else is
-/// installed.
+/// installed, and any other id gets the documented E_INVALIDARG (not
+/// XPackage's "could not resolve" error).
 extern "system" fn package_identifier(
     _: This,
     store_id: *const c_char,
@@ -339,7 +340,7 @@ extern "system" fn package_identifier(
         Some(id) if !title.store_id.is_empty() && id == title.store_id => {
             put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
         }
-        _ => xpackage::NO_PACKAGE,
+        _ => E_INVALIDARG,
     }
 }
 
@@ -358,7 +359,7 @@ extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> b
     true
 }
 
-static VTABLE: Methods<76> = Methods([
+static VTABLE: Methods<77> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -435,4 +436,72 @@ static VTABLE: Methods<76> = Methods([
     missing::<73> as *const (),              // 0x248 associated products page
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
+    status as *const (),                     // 0x260 its result
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    /// The method at byte offset `at` of the table, as `F`.
+    fn method<F: Copy>(at: usize) -> F {
+        assert_eq!(size_of::<F>(), size_of::<*const ()>());
+        let f = VTABLE.0[at / 8];
+        // SAFETY: every slot is a function address; the caller names its type.
+        unsafe { std::mem::transmute_copy(&f) }
+    }
+
+    #[test]
+    fn the_product_page_fails_offline_from_its_result_slot() {
+        assert!(VTABLE.0.len() > 0x260 / 8);
+        type Begin = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type Status = extern "system" fn(This, *mut AsyncBlock) -> HRESULT;
+        let mut b = block();
+        assert_eq!(method::<Begin>(0x258)(&OBJECT, handle(&CONTEXT), c"9DUMMY".as_ptr(), &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NETWORK_ERROR);
+        assert_eq!(method::<Status>(0x260)(&OBJECT, &mut b), NETWORK_ERROR);
+    }
+
+    /// The game is licensed; a durable not named in `LARP_OWNED` (unset in
+    /// tests, and never hardcoded) is not valid.
+    #[test]
+    fn the_game_is_licensed_and_unowned_durables_are_not() {
+        assert_eq!(size_of::<GameLicense>(), 104);
+        type Begin = extern "system" fn(This, Handle, *mut AsyncBlock) -> HRESULT;
+        type Result = extern "system" fn(This, *mut AsyncBlock, *mut GameLicense) -> HRESULT;
+        let mut b = block();
+        assert_eq!(method::<Begin>(0xe0)(&OBJECT, handle(&CONTEXT), &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut license = std::mem::MaybeUninit::<GameLicense>::zeroed();
+        assert_eq!(method::<Result>(0xe8)(&OBJECT, &mut b, license.as_mut_ptr()), S_OK);
+        // SAFETY: written by the call.
+        let license = unsafe { license.assume_init() };
+        assert!(license.is_active && !license.is_trial);
+
+        type Durable = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type License = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        type Valid = extern "system" fn(This, Handle) -> bool;
+        let mut b = block();
+        assert_eq!(method::<Durable>(0x238)(&OBJECT, handle(&CONTEXT), c"9XYZNOTOWNED".as_ptr(), &mut b), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut l = std::ptr::null();
+        assert_eq!(method::<License>(0x240)(&OBJECT, &mut b, &mut l), S_OK);
+        assert!(!method::<Valid>(0xb0)(&OBJECT, l));
+    }
+
+    #[test]
+    fn a_store_id_without_a_package_is_an_invalid_argument() {
+        type Query = extern "system" fn(This, *const c_char, usize, *mut u8) -> HRESULT;
+        let mut id = [0u8; 33];
+        assert_eq!(method::<Query>(0x208)(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()), E_INVALIDARG);
+    }
+}

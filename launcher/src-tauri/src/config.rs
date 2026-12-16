@@ -383,6 +383,8 @@ pub const FIELDS: &[Field] = &[
     opt(4, "wc_keep", "Write-combined keep", "Keep write-combined mappings between frames.", TOGGLE, "on"),
     opt(4, "rt_struct_cache", "RT structure cache", "Opt-in cache of ray-tracing structures. Experimental.", TOGGLE, "off"),
     opt(4, "rt_fast_build", "RT fast build", "Opt-in fast ray-tracing builds. Off keeps the stock flags.", &["off", "tlas", "dynamic", "all"], "off"),
+    hint(opt(4, "rt_ultra", "RT Ultra presets", "Opt-in ray-tracing tuning presets (LARP_RT_ULTRA). Off keeps the game's own values.", &["off", "auto", "crisp", "max", "raw", "gi"], "off"), "Opt-in. Applies at the next start."),
+    opt(4, "texture_bias", "Texture LOD bias", "Texture level-of-detail bias (LARP_TEXTURE_BIAS). Auto keeps the engine's choice.", &["auto", "default", "0", "-0.5", "-1", "-1.5", "-2"], "auto"),
     opt(4, "f16_native", "Native half floats", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
     opt(4, "interp_high_half", "Interpolant high half", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
     opt(4, "trainer", "Trainer controller hold", "Pause pad input while a Z-ROX trainer menu is open.", TOGGLE, "off"),
@@ -439,7 +441,9 @@ pub const LEGACY_FIELDS: &[Field] = &[
     opt(4, "pipeline_drop_ms", "Pipeline drop window", "Time after which a late pipeline is dropped in ms. 0 never drops one. Older launch scripts only; v1.6.2 uses Pipeline wait.", &["0", "default"], "0"),
 ];
 
-/// Keys a launch script ignores with a warning instead of stopping on them.
+/// Keys an older launch script ignores with a warning instead of stopping on
+/// them. (The current `launch-funk.ps1` passes over any unknown key with a
+/// warning; these are the ones every script it replaced accepted too.)
 pub const IGNORED_KEYS: [&str; 2] = ["pipeline_wait_ms", "pipeline_drop_ms"];
 
 /// An `options.ini` key that takes a file or folder inside the install, or
@@ -851,7 +855,8 @@ pub fn default_of(field: &Field, defaults: &BTreeMap<String, String>) -> String 
 }
 
 /// The `options.ini` keys and defaults of a `launch-funk.ps1`, from its
-/// `$opt = @{ … }` table. The script stops on any other key.
+/// `$opt = @{ … }` table. The script passes over any other key with a warning
+/// (older scripts stopped on it).
 pub fn script_defaults(script: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut inside = false;

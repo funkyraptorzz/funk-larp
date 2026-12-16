@@ -251,6 +251,12 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // Hair in the sun's hair tile shadows at the title's own rt_local_shadows (issue #12; LARP_HAIR_TILE_SHADOWS=off
+    // leaves it out): a byte-checked title patch.
+    crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // From Lumice/warp-linux by way of larp-zen3: more parallel-for batch contexts (the int3 at
+    // title+0x8F67E7 under CPU starvation; LARP_JOBPOOL_SCALE, default 4).
+    crate::jobpool::install(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -1293,8 +1299,8 @@ fn env_flag_on(name: &str) -> bool {
     })
 }
 
-/// Applies opt-in binary screen-effect patches (`LARP_NO_AIM_VIGNETTE`,
-/// `LARP_NO_LENS_FLARE`) to the mapped title image before any title thread runs.
+/// Applies binary screen-effect patches (`LARP_NO_AIM_VIGNETTE`, `LARP_NO_LENS_FLARE`: opt-in;
+/// `LARP_NO_LETTERBOX`: auto) to the mapped title image before any title thread runs.
 fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
     use larp_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
     let base = image.base();
@@ -1316,6 +1322,8 @@ fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
             Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch lens flare"),
         }
     }
+    // No cinematic black bars on outputs wider than 16:9 (`LARP_NO_LETTERBOX`, default `auto`).
+    crate::effects::install(base, size);
 }
 
 /// Statically patches Zen 2 `clzero` loops and `monitorx`/`mwaitx` spin-waits
