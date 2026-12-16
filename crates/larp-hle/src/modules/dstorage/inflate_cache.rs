@@ -76,12 +76,16 @@ fn budget_mb(ram: Option<u64>) -> usize {
     }
 }
 
+/// `LARP_INFLATE_CACHE_MB`, ignoring the white space around it (cmd's
+/// `set LARP_X=256 && ...` stores `"256 "`; from DILIH 3cce9485).
+fn asked_mb(value: Option<&str>) -> Option<usize> {
+    value.and_then(|s| s.trim().parse().ok())
+}
+
 fn budget() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
+        let mb = asked_mb(std::env::var("LARP_INFLATE_CACHE_MB").ok().as_deref())
             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
             .min(2048);
         tracing::info!(mb, "dstorage: decoded zlib working set");
@@ -89,8 +93,25 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+/// Gives back disposable decoded blocks under resource pressure
+/// (`ERROR_NO_SYSTEM_RESOURCES` on a read). In-flight copies own their
+/// `Arc`s and keep them. Each shard's map is dropped outside its lock,
+/// before the next shard is taken.
+#[cold]
+pub(super) fn release_decoded() {
+    if let Some(shards) = CACHE.get() {
+        for shard in shards {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::take(&mut *guard);
+            drop(guard);
+            drop(old);
+        }
+    }
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
         Source::File {
@@ -103,7 +124,7 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
 
 fn count(hit: bool, size: usize, memory: bool) {
     static REPORT: OnceLock<bool> = OnceLock::new();
-    if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref() == Ok("1")) {
+    if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref().map(str::trim) == Ok("1")) {
         return;
     }
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -201,6 +222,52 @@ mod tests {
             },
             size: 8,
         }
+    }
+
+    #[test]
+    fn asked_budget_ignores_surrounding_white_space() {
+        assert_eq!(asked_mb(Some("256 ")), Some(256));
+        assert_eq!(asked_mb(Some(" 64\t")), Some(64));
+        assert_eq!(asked_mb(Some("lots")), None);
+        assert_eq!(asked_mb(None), None);
+    }
+
+    #[test]
+    fn pressure_releases_cache_ownership_but_keeps_active_copies() {
+        // Clearing the process-wide cache must not race the other tests:
+        // rerun this one alone in a child process.
+        const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let bucket = shard(&key(0));
+        let mut cache = bucket.lock().unwrap();
+        cache.insert(key(0), Arc::new(vec![7; 8]), 16);
+        cache.insert(key(1), Arc::new(vec![9; 8]), 16);
+        let active = cache.get(&key(0)).unwrap();
+        let idle = Arc::downgrade(&cache.get(&key(1)).unwrap());
+        drop(cache);
+
+        release_decoded();
+        assert!(idle.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[7; 8]);
+        let mut cache = bucket.lock().unwrap();
+        assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
+        cache.insert(key(0), Arc::new(vec![3; 8]), 8);
+        assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
     }
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {

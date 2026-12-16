@@ -696,6 +696,141 @@ pub fn background_thread() {
     }
 }
 
+/// `LARP_AUDIO_CORES`: where the layer's audio workers run. `fast`, the
+/// default, follows the frame threads (bound to the fast cores where the
+/// plan binds, a soft P-core hint on a hybrid host); `primary` takes one
+/// hardware thread of each of those cores, so audio never shares a core
+/// with its own SMT sibling; `all` leaves them unbound. A host whose cores
+/// are all alike to the process (`Plan::Free`, e.g. a 5800X) is never
+/// pinned, whatever is asked. Ported from VODKA db5079b1 (#416).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioCores {
+    Fast,
+    Primary,
+    All,
+}
+
+impl AudioCores {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("primary") => Self::Primary,
+            Some(v) if v.eq_ignore_ascii_case("all") => Self::All,
+            _ => Self::Fast,
+        }
+    }
+
+    fn get() -> Self {
+        static POLICY: OnceLock<AudioCores> = OnceLock::new();
+        *POLICY.get_or_init(|| Self::parse(std::env::var("LARP_AUDIO_CORES").ok().as_deref()))
+    }
+}
+
+/// The lowest processor of each core with a processor in `mask`.
+fn primary_threads(cores: &[(u8, u64)], mask: u64) -> u64 {
+    cores.iter().fold(0, |all, &(_, siblings)| {
+        let available = siblings & mask;
+        all | (available & available.wrapping_neg())
+    })
+}
+
+/// [`primary_threads`] of `mask` on this host; `mask` itself where the host
+/// does not describe its cores.
+fn primary_of(mask: usize) -> usize {
+    let cores = classed_cores().unwrap_or_default();
+    match primary_threads(&cores, mask as u64) {
+        0 => mask,
+        primary => primary as usize,
+    }
+}
+
+/// An audio worker's (hard mask, soft ideal-processor pool) under `plan`.
+fn audio_placement(plan: Plan, policy: AudioCores, primary: impl Fn(usize) -> usize) -> (Option<usize>, Option<usize>) {
+    match (policy, plan) {
+        (AudioCores::All, _) | (_, Plan::Free) => (None, None),
+        (AudioCores::Fast, Plan::BindFast { fast, .. }) => (Some(fast), None),
+        (AudioCores::Primary, Plan::BindFast { fast, .. }) => (Some(primary(fast)), None),
+        (AudioCores::Fast, Plan::Hybrid { p_cores, .. }) => (None, Some(p_cores)),
+        (AudioCores::Primary, Plan::Hybrid { p_cores, .. }) => (None, Some(primary(p_cores))),
+    }
+}
+
+/// `LARP_AUDIO_MMCSS=1` (off by default) registers the layer's audio
+/// workers with MMCSS "Pro Audio". Off by default: on hybrid and 6-core
+/// CPUs, real-time boosting more workers can starve the threads they feed.
+fn audio_mmcss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_AUDIO_MMCSS"))
+}
+
+/// Opts `thread` out of EcoQoS execution-speed throttling.
+fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let keep = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the host borrows the thread handle and the state only for this call.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const keep).cast(), size_of_val(&keep) as u32) != 0
+    }
+}
+
+/// A thread's MMCSS "Pro Audio" registration, reverted on drop. It must be
+/// dropped by the thread that made it: the raw handle keeps it !Send.
+pub(crate) struct ProAudio(*mut c_void);
+
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        // SAFETY: one successful registration of this thread.
+        unsafe { windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
+/// Places the calling layer audio worker ([`AudioCores`]), keeps it out of
+/// EcoQoS, raises it to `priority` and, with `LARP_AUDIO_MMCSS=1`, registers
+/// it for Pro Audio. Keep the returned guard for the worker's whole loop.
+#[must_use]
+pub(crate) fn audio_thread(priority: i32, role: &'static str) -> Option<ProAudio> {
+    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, SetThreadPriority};
+    let thread = current_thread();
+    let (mask, ideal) = audio_placement(plan(), AudioCores::get(), primary_of);
+    if let Some(mask) = mask {
+        let _ = bind_mask(thread, Side::Layer, mask);
+    }
+    if let Some(pool) = ideal {
+        hint_ideal(thread, pool, Side::Layer);
+    }
+    let high_qos = disable_thread_power_throttling(thread);
+    // SAFETY: the pseudo-handle refers to this worker.
+    let raised = unsafe { SetThreadPriority(thread, priority) } != 0;
+    let guard = audio_mmcss()
+        .then(|| {
+            let mut index = 0;
+            // SAFETY: a NUL-terminated task name and a writable task index.
+            let handle = unsafe { AvSetMmThreadCharacteristicsW(windows_sys::w!("Pro Audio"), &mut index) };
+            (!handle.is_null()).then_some(ProAudio(handle))
+        })
+        .flatten();
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    LOGGED.get_or_init(|| {
+        tracing::info!(
+            role,
+            priority,
+            raised,
+            high_qos,
+            cores = ?AudioCores::get(),
+            bound = ?mask.map(|m| listed(m as u64)),
+            mmcss = guard.is_some(),
+            "audio: worker scheduling"
+        );
+    });
+    guard
+}
+
 /// Number of overflow/efficiency-core logical processors reserved for
 /// background workers when active (`None` otherwise).
 pub fn background_core_count() -> Option<usize> {
@@ -1446,5 +1581,47 @@ mod topology_tests {
         assert_eq!(hybrid_focused_slot(0x3FFF), None);
         assert_eq!(hybrid_focused_slot(0), None);
         assert_eq!(hybrid_focused_slot(1 << 15), None);
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    #[test]
+    fn audio_cores_parse_defaults_to_fast() {
+        for value in [None, Some(""), Some("fast"), Some("invalid")] {
+            assert_eq!(AudioCores::parse(value), AudioCores::Fast);
+        }
+        assert_eq!(AudioCores::parse(Some(" Primary ")), AudioCores::Primary);
+        assert_eq!(AudioCores::parse(Some("all\t")), AudioCores::All);
+    }
+
+    #[test]
+    fn primary_threads_keep_one_processor_per_core() {
+        let smt: Vec<_> = (0..8).map(|i| (1, 3u64 << (2 * i))).collect();
+        let plain: Vec<_> = (0..8).map(|i| (0, 1u64 << i)).collect();
+        assert_eq!(primary_threads(&smt, 0xffff), 0x5555);
+        assert_eq!(primary_threads(&smt, 0x00f0), 0x0050);
+        // Only the second sibling allowed: it is that core's primary.
+        assert_eq!(primary_threads(&smt, 0x0002), 0x0002);
+        assert_eq!(primary_threads(&plain, 0xff), 0xff);
+        assert_eq!(primary_threads(&[], 0xff), 0);
+    }
+
+    #[test]
+    fn uniform_hosts_are_never_pinned_and_all_leaves_audio_unbound() {
+        let primary = |m: usize| m & 0x5555;
+        for policy in [AudioCores::Fast, AudioCores::Primary, AudioCores::All] {
+            assert_eq!(audio_placement(Plan::Free, policy, primary), (None, None));
+        }
+        let bind = Plan::BindFast { fast: 0xff, background: None };
+        let hybrid = Plan::Hybrid { p_cores: 0xffff, e_cores: 0xff_0000, allowed: 0xff_ffff };
+        assert_eq!(audio_placement(bind, AudioCores::All, primary), (None, None));
+        assert_eq!(audio_placement(hybrid, AudioCores::All, primary), (None, None));
+        assert_eq!(audio_placement(bind, AudioCores::Fast, primary), (Some(0xff), None));
+        assert_eq!(audio_placement(bind, AudioCores::Primary, primary), (Some(0x55), None));
+        assert_eq!(audio_placement(hybrid, AudioCores::Fast, primary), (None, Some(0xffff)));
+        assert_eq!(audio_placement(hybrid, AudioCores::Primary, primary), (None, Some(0x5555)));
     }
 }
