@@ -3513,6 +3513,20 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
+        // From bandaid (`LARP_D3D12_BACKGROUND=0`; after Darner's `DARNER_D3D12_BACKGROUND`): the runtime's
+        // background work (the driver compiling shaders again on its "D3D Background Thread"s, 30 to 150 ms of
+        // processor a frame in bandaid's traces under deferred lists) switched off for this run.
+        if std::env::var_os("LARP_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LARP_D3D12_BACKGROUND=0)");
+        }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -4212,11 +4226,79 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+/// Views of twins the pass reads, in a heap of ours whose slots are fenced
+/// ([`PlaneSlotRing`]): a slot goes back only once the list that used it has run
+/// (Legend `31a4125`, fixafail, GPL-3.0-or-later; the plain ring could come round
+/// over a view a list still in flight read).
 const PLANE_VIEWS: u32 = 256;
+
+/// [`PlanePass`]'s view slots: free, and let go by a list with the submission
+/// count it waits for ([`FINISHED`]).
+struct PlaneSlotRing {
+    free: std::collections::VecDeque<u32>,
+    pending: std::collections::VecDeque<(u64, u32)>,
+}
+
+impl PlaneSlotRing {
+    fn new(capacity: u32) -> Self {
+        Self { free: (0..capacity).collect(), pending: std::collections::VecDeque::new() }
+    }
+
+    fn reclaim(&mut self, finished: u64) {
+        while let Some(&(fence, slot)) = self.pending.front() {
+            if fence > finished {
+                break;
+            }
+            self.pending.pop_front();
+            self.free.push_back(slot);
+        }
+    }
+
+    fn take(&mut self, finished: u64) -> Option<u32> {
+        self.reclaim(finished);
+        self.free.pop_front()
+    }
+
+    fn release(&mut self, slots: impl IntoIterator<Item = u32>, fence: u64) {
+        self.pending.extend(slots.into_iter().map(|slot| (fence, slot)));
+    }
+}
+
+#[cfg(test)]
+mod plane_slot_ring_tests {
+    use super::PlaneSlotRing;
+
+    #[test]
+    fn a_slot_comes_back_only_once_its_submission_has_finished() {
+        let mut ring = PlaneSlotRing::new(2);
+        assert_eq!(ring.take(0), Some(0));
+        assert_eq!(ring.take(0), Some(1));
+        // Every slot in flight: none is handed out over a view still read.
+        assert_eq!(ring.take(0), None);
+        ring.release([0, 1], 5);
+        assert_eq!(ring.take(4), None);
+        assert_eq!(ring.take(5), Some(0));
+        assert_eq!(ring.take(5), Some(1));
+        assert_eq!(ring.take(9), None);
+    }
+}
+
+/// A [`record_plane_pass`]'s slots, held by its list until it is reset or dropped,
+/// then fenced against the submissions started by then.
+struct PlaneSlotsLease {
+    pass: &'static PlanePass,
+    slots: Vec<u32>,
+}
+
+impl Drop for PlaneSlotsLease {
+    fn drop(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let fence = STARTED.load(Ordering::SeqCst);
+        self.pass.slots.lock().unwrap_or_else(|e| e.into_inner()).release(self.slots.drain(..), fence);
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -4226,7 +4308,7 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    slots: Mutex<PlaneSlotRing>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -4260,7 +4342,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                slots: Mutex::new(PlaneSlotRing::new(PLANE_VIEWS)),
                 made: Mutex::default(),
             })
         }
@@ -4411,13 +4493,14 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
+    let list: &ID3D12GraphicsCommandList = &host_list.list;
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -4449,9 +4532,18 @@ fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
+    let mut lease = PlaneSlotsLease { pass, slots: Vec::new() };
+    'draws: for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let finished = FINISHED.load(Ordering::Acquire);
+            let Some(slot) = pass.slots.lock().unwrap_or_else(|e| e.into_inner()).take(finished) else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(slots = PLANE_VIEWS, "depth planes: every view slot of the pass is still in flight; the draw is left out, not drawn over a view in use (said once)");
+                });
+                break 'draws;
+            };
+            lease.slots.push(slot);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -4512,6 +4604,9 @@ fn record_plane_pass(
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
+    }
+    if !lease.slots.is_empty() {
+        host_list.hold(Box::new(lease));
     }
 }
 
@@ -13715,7 +13810,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
