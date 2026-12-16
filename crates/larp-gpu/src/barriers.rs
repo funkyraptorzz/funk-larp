@@ -4325,8 +4325,8 @@ mod tests {
             list.pix_set_marker("draw");
             log.assert_no_failures();
             let ops = log.ops.lock().unwrap();
-            let dispatch = at(&ops, "dispatch");
-            let read = at(&ops, "draw");
+            let dispatch = at(&ops[..], "dispatch");
+            let read = at(&ops[..], "draw");
             assert!(dispatch < read, "{ops:?}");
             for p in [draw, clear, copy] {
                 assert!(
