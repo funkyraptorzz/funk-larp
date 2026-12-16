@@ -13,6 +13,16 @@ param(
     [string]$RecordingThreads
 )
 $ErrorActionPreference = 'Stop'
+# One start at a time (two Play clicks started the game twice and their logs clashed). Held until this
+# script ends, i.e. through Prepare Shaders or the game; a start that finds it held says so and stops.
+# An abandoned one (a start that was killed) is taken over.
+$script:oneStart = New-Object System.Threading.Mutex($false, 'Local\funk-larp-start')
+$held = $false
+try { $held = $script:oneStart.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+if (-not $held) {
+    Write-Host 'FUNK is already starting or running (another start holds it): this start stopped. Close the game first.' -ForegroundColor Yellow
+    exit 1
+}
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
 
@@ -108,13 +118,17 @@ $opt = @{
     warm_mode           = 'all'
     lazy_pipelines      = 'off'
     weather_fix         = 'off'
+    rt_ultra            = 'off'
+    texture_bias        = 'auto'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
         if (-not $t) { continue }
         $parts = $t -split '=', 2
-        if ($parts.Count -lt 2) { throw "${ini}: unknown option: $line" }
+        # Unknown or retired keys are passed over with a warning, so an options.ini from another
+        # version (or a launcher that knows more keys) never stops the game from starting.
+        if ($parts.Count -lt 2) { Write-Warning "${ini}: not an option, passed over: $line"; continue }
         $k = $parts[0].Trim().ToLowerInvariant()
         $v = $parts[1].Trim().Trim('"').Trim("'").Trim()
         if ($k -notin @('data_dir', 'cache_dir', 'mfg_dll', 'shader_replace_dir')) { $v = $v.ToLowerInvariant() }
@@ -122,7 +136,7 @@ if (Test-Path -LiteralPath $ini) {
             Write-Warning "${ini}: ignoring removed v1.4 option '$k' (use shader_wait = full or skip instead)"
             continue
         }
-        if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: unknown option: $line" }
+        if ($null -eq $v -or -not $opt.ContainsKey($k)) { Write-Warning "${ini}: unknown option, passed over: $line"; continue }
         $opt[$k] = $v
     }
 }
@@ -263,11 +277,44 @@ if ($opt['virtual_hud'] -eq 'on') { $env:LARP_EXPERIMENTAL_VIRTUAL_HUD = '1' }
 if ($opt['f16_native'] -eq 'on') { $env:LARP_F16_NATIVE = '1' }
 if ($opt['interp_high_half'] -eq 'on') { $env:LARP_INTERP_HIGH_HALF = '1' }
 if ($opt['trainer'] -eq 'on') { $env:LARP_TRAINER = '1' }
+# Opt-in RT Ultra tuning presets (off by default). An unknown value warns and stays off.
+$rtUltraValues = @('off', 'auto', 'crisp', 'max', 'raw', 'gi')
+if ($rtUltraValues -notcontains $opt['rt_ultra']) {
+    Write-Warning "${ini}: rt_ultra must be one of: $($rtUltraValues -join ', '); off is used"
+    $opt['rt_ultra'] = 'off'
+}
+if ($opt['rt_ultra'] -ne 'off') { $env:LARP_RT_ULTRA = $opt['rt_ultra'] }
+# Texture LOD bias: auto (the engine's own choice), default, or a bias from 0 to -2. An unknown value warns and stays auto.
+$textureBiasValues = @('auto', 'default', '0', '-0.5', '-1', '-1.5', '-2')
+if ($textureBiasValues -notcontains $opt['texture_bias']) {
+    Write-Warning "${ini}: texture_bias must be one of: $($textureBiasValues -join ', '); auto is used"
+    $opt['texture_bias'] = 'auto'
+}
+if ($opt['texture_bias'] -ne 'auto') { $env:LARP_TEXTURE_BIAS = $opt['texture_bias'] }
+# Depth of field off: its blur is 0, so its two passes are not run at all, added to any LARP_SKIP_PIPELINES
+# already asked for: 456f02b52910aabc the composite (PS_CompositeIndirectDrawBlend, blending the blur back in),
+# 03c01507703d7449 the blur (CS_MainBlur). The hashes are of the game's own programs (crates\larp-gpu\src\dof.rs).
+if ($env:LARP_NO_DOF -eq '1') {
+    $skip = [System.Collections.Generic.List[string]]::new()
+    foreach ($h in @(($env:LARP_SKIP_PIPELINES -split '[,;\s]+') + @('456f02b52910aabc', '03c01507703d7449'))) {
+        if ($h -and -not $skip.Contains($h.ToLowerInvariant())) { $skip.Add($h.ToLowerInvariant()) }
+    }
+    $env:LARP_SKIP_PIPELINES = $skip -join ','
+}
 $env:LARP_STALL_S = '5'
 
 $logs = Join-Path $funkRoot 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs $(if ($preloadRun) { 'preload-funk.log' } else { 'play-funk.log' })
+# The two runs before this one are kept: play-funk-1.log (the last) and play-funk-2.log. Prepare Shaders'
+# log is written anew. A rotation that fails (a log held open) leaves the old one to be overwritten.
+if (-not $preloadRun -and (Test-Path -LiteralPath $log)) {
+    try {
+        $one = Join-Path $logs 'play-funk-1.log'
+        if (Test-Path -LiteralPath $one) { Move-Item -LiteralPath $one (Join-Path $logs 'play-funk-2.log') -Force }
+        Move-Item -LiteralPath $log $one -Force
+    } catch { }
+}
 
 # --- Safe, non-destructive save detection & one-step import -----------------
 # FUNK reads the same 7952987A save folder as upstream larp and other LARP
@@ -379,6 +426,34 @@ if ($nvHeapDefault) {
     Write-Host '  WARNING: NVIDIA shader heap is still at the default 512 MiB!' -ForegroundColor Yellow
     Write-Host '  This commonly causes exit -2005270523 (0x887A0005 GPU Device Removed) after the loading screen.' -ForegroundColor Yellow
     Write-Host '  Run fix-nvidia-crash.cmd once (or change NVIDIA shader heap in F10) to raise it to 2048 MiB.' -ForegroundColor Yellow
+}
+
+# Windows "Remember this is a game" for larp.exe (kept per program path, so each install folder needs it):
+# an entry in HKCU\System\GameConfigStore\Children as Game Bar writes one (Type 1, Flags 17, Parent the
+# program's name sealed for this user). Lets Game Mode treat larp.exe as a game (and dual-CCD X3D core
+# parking pick the V-Cache CCD). Fails quietly: nothing about the start depends on it.
+if (-not $preloadRun) {
+    try {
+        $gbRoot = 'HKCU:\System\GameConfigStore\Children'
+        if (Test-Path -LiteralPath $gbRoot) {
+            $gbKnown = @(Get-ChildItem -LiteralPath $gbRoot -ErrorAction SilentlyContinue | Where-Object {
+                (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).MatchedExeFullPath -eq $exe
+            })
+            if ($gbKnown.Count -eq 0) {
+                Add-Type -AssemblyName System.Security
+                $gbKey = Join-Path $gbRoot ([guid]::NewGuid().ToString())
+                New-Item -Path $gbKey -Force | Out-Null
+                $gbParent = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::Unicode.GetBytes([IO.Path]::GetFileName($exe)), $null, 'CurrentUser')
+                New-ItemProperty -LiteralPath $gbKey -Name Type -PropertyType DWord -Value 1 | Out-Null
+                New-ItemProperty -LiteralPath $gbKey -Name Revision -PropertyType DWord -Value 1 | Out-Null
+                New-ItemProperty -LiteralPath $gbKey -Name Flags -PropertyType DWord -Value 17 | Out-Null
+                New-ItemProperty -LiteralPath $gbKey -Name Parent -PropertyType Binary -Value $gbParent | Out-Null
+                New-ItemProperty -LiteralPath $gbKey -Name ExeParentDirectory -PropertyType String -Value (Split-Path -Parent $exe) | Out-Null
+                New-ItemProperty -LiteralPath $gbKey -Name MatchedExeFullPath -PropertyType String -Value $exe | Out-Null
+                Write-Host "  game mode:  $exe remembered as a game (Game Bar)"
+            }
+        }
+    } catch { }
 }
 
 $p = Start-Process -FilePath $exe -ArgumentList $args_ -NoNewWindow -PassThru `
