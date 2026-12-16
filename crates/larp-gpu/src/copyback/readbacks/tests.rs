@@ -400,6 +400,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -489,7 +490,13 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
             let false_diff_count = false_diff_count.clone();
             std::thread::spawn(move || {
                 let mut local = [0u8; LEN];
-                while !done.load(Ordering::Acquire) {
+                // The pass that starts after `done` runs against a writer at
+                // rest, so it must judge and find the bytes equal. Before it,
+                // `Equal` is only chance: one landing step leaves `seq` even
+                // for about as long as one compare takes, so a whole run can
+                // be judged zero times.
+                loop {
+                    let at_rest = done.load(Ordering::Acquire);
                     let outcome = rb.compare_seqlocked(|| {
                         for (dst, src) in local.iter_mut().zip(storage.iter()) {
                             *dst = src.load(Relaxed);
@@ -506,6 +513,10 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
                         Compared::Different { .. } => {
                             false_diff_count.fetch_add(1, Relaxed);
                         }
+                    }
+                    if at_rest {
+                        assert!(matches!(outcome, Compared::Equal(..)), "at rest: {outcome:?}");
+                        break;
                     }
                 }
             })
@@ -539,7 +550,110 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         equal_count.load(Relaxed),
         not_judged_count.load(Relaxed)
     );
-    assert!(equal_count.load(Relaxed) > 0);
+    assert!(equal_count.load(Relaxed) >= 2);
+}
+
+/// A landing between an upload's read of title memory and the publishing of
+/// its hash: the card copy and the hash must both be the landed bytes, so
+/// the next close finds title memory as the layer left it (no CPU write).
+#[test]
+fn upload_snapshot_with_a_landing_between_read_and_publish() {
+    let title = std::cell::RefCell::new(vec![0x11u8; 4096]);
+    let rb = test_readback(&title.borrow());
+    let hash = |b: &[u8]| *blake3::hash(b).as_bytes();
+    let mut landed = false;
+    let mut card = vec![0u8; 4096];
+    let retried = EVER[UPLOAD_RETRIED].load(Relaxed);
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title.borrow());
+        if !std::mem::replace(&mut landed, true) {
+            rb.begin_land();
+            title.borrow_mut().fill(0x22);
+            rb.finish_land(Some(hash(&title.borrow())));
+        }
+    });
+    assert!(landed);
+    assert!(card == *title.borrow(), "the card copy got the bytes from before the landing");
+    // What `closing` does.
+    let close = rb.compare_seqlocked(|| Some(hash(&title.borrow())));
+    assert!(matches!(close, Compared::Equal(..)), "a close after it: {close:?}");
+    // (Counts are the process's: other tests may add to them.)
+    assert!(EVER[UPLOAD_RETRIED].load(Relaxed) > retried);
+    assert!(!rb.resend.load(Relaxed));
+}
+
+/// A landing at each of the first tries and none after: the try made once
+/// they are spent settles, and nothing is left for the next close.
+#[test]
+fn upload_snapshot_settles_after_its_tries() {
+    let title = std::cell::RefCell::new(vec![0u8; 4096]);
+    let rb = test_readback(&title.borrow());
+    let hash = |b: &[u8]| *blake3::hash(b).as_bytes();
+    let exhausted = EVER[UPLOAD_EXHAUSTED].load(Relaxed);
+    let mut reads = 0;
+    let mut card = vec![0u8; 4096];
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title.borrow());
+        reads += 1;
+        if reads <= Readback::TRIES {
+            rb.begin_land();
+            title.borrow_mut()[0] += 1;
+            rb.finish_land(Some(hash(&title.borrow())));
+        }
+    });
+    assert_eq!(reads, Readback::TRIES + 1);
+    assert!(EVER[UPLOAD_EXHAUSTED].load(Relaxed) > exhausted);
+    assert!(card == *title.borrow());
+    assert!(!rb.resend.load(Relaxed));
+    let close = rb.compare_seqlocked(|| Some(hash(&title.borrow())));
+    assert!(matches!(close, Compared::Equal(..)), "{close:?}");
+}
+
+/// A landing at every try, the one after them too: the last read goes up,
+/// hashed as sent, and the next close is to send the object again.
+#[test]
+fn upload_snapshot_unsettled_publishes_what_went_up() {
+    let title = std::cell::RefCell::new(vec![0u8; 4096]);
+    let rb = test_readback(&title.borrow());
+    let hash = |b: &[u8]| *blake3::hash(b).as_bytes();
+    let unsettled = EVER[UPLOAD_UNSETTLED].load(Relaxed);
+    let mut card = vec![0u8; 4096];
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title.borrow());
+        rb.begin_land();
+        title.borrow_mut()[0] += 1;
+        rb.finish_land(Some(hash(&title.borrow())));
+    });
+    assert!(EVER[UPLOAD_UNSETTLED].load(Relaxed) > unsettled);
+    assert_eq!(*rb.hash.lock().unwrap(), Some(hash(&card)));
+    assert!(rb.seq.load(Relaxed).is_multiple_of(2));
+    assert!(rb.resend.load(Relaxed));
+}
+
+/// A landing that never ends while the upload waits: the upload goes up
+/// unsettled, and the next close sends again though title memory is as the
+/// landing left it; the close after that does not.
+#[test]
+fn upload_snapshot_under_a_landing_is_sent_again_at_the_next_close() {
+    let title = vec![0x11u8; 4096];
+    let rb = test_readback(&title);
+    let mut began = false;
+    let mut card = vec![0u8; 4096];
+    rb.snapshot_upload(&mut card, |out| {
+        out.copy_from_slice(&title);
+        if !std::mem::replace(&mut began, true) {
+            rb.begin_land();
+        }
+    });
+    assert!(rb.resend.load(Relaxed));
+    rb.finish_land(Some(*blake3::hash(&title).as_bytes()));
+    let resent = EVER[UPLOAD_RESENT].load(Relaxed);
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
+    assert!(EVER[UPLOAD_RESENT].load(Relaxed) > resent);
+    // (No card copy of it here: nothing goes up, the flag is what is judged.)
+    closing(&rb);
+    assert!(!rb.resend.load(Relaxed));
 }
 
 #[test]
