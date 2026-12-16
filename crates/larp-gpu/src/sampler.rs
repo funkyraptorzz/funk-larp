@@ -3,6 +3,8 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The fields both forms share.
@@ -71,6 +73,68 @@ impl Fields {
     }
 }
 
+/// None selects automatic softening. Zero keeps the title's bias intact.
+fn texture_bias(value: &str) -> Option<f32> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("off") {
+        return Some(0.0);
+    }
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 2.0))
+}
+
+/// Ease by -log2(render / output) through Performance, then another
+/// quarter level by Ultra Performance. The title encodes log2(scale) - 1
+/// in the secondary field, which saturates at half resolution.
+fn auto_offset(scale: f32, second: f32) -> f32 {
+    let x = if scale > 0.2 && scale <= 1.0 {
+        -scale.log2()
+    } else {
+        (-(second + 1.0)).max(0.0)
+    };
+    let offset = if x <= 1.0 {
+        x
+    } else {
+        1.0 + (x - 1.0) * (0.25 / 0.585)
+    };
+    (offset * 100.0).round() / 100.0
+}
+
+/// Apply changes only when the title creates a sampler. Its shader-visible
+/// descriptors may still be in use when the render scale changes.
+fn upscaler_offset(second: f32) -> f32 {
+    static OFFSET: OnceLock<Option<f32>> = OnceLock::new();
+    let offset = OFFSET.get_or_init(|| {
+        std::env::var("LARP_TEXTURE_BIAS")
+            .ok()
+            .and_then(|v| texture_bias(&v))
+    });
+    offset.unwrap_or_else(|| {
+        // Query the active ratio on a fine grid to avoid 16-pixel rounding.
+        // With the title's own upscaler, infer it from the bias instead.
+        let scale = if crate::dlss::wanted() && crate::dlss::on() {
+            const SIDE: i32 = 1 << 20;
+            crate::dlss::render_size(SIDE, SIDE).0 as f32 / SIDE as f32
+        } else {
+            0.0
+        };
+        auto_offset(scale, second)
+    })
+}
+
+fn level_bias(first: f32, second: f32, offset: impl FnOnce(f32) -> f32) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    // LOD_BIAS_SEC is signed 1.4. Only negative values mark upscaler samplers.
+    let mut second = finite(second).clamp(-2.0, 31.0 / 16.0);
+    if second < 0.0 {
+        second = (second + offset(second)).min(0.0);
+    }
+    (finite(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -85,10 +149,49 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12), upscaler_offset),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_bias_words_reach_the_host_within_hardware_limits() {
+        let mut words = [0; 27];
+        words[11] = 0.5f32.to_bits();
+        words[12] = 3.0f32.to_bits();
+        assert_eq!(console(&words).MipLODBias, 0.5 + 31.0 / 16.0);
+        let raw = |_| 0.0;
+        assert_eq!(level_bias(0.5, -3.0, raw), -1.5);
+        assert_eq!(level_bias(-15.0, -2.0, raw), D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(level_bias(15.0, 1.0, raw), D3D12_MIP_LOD_BIAS_MAX);
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(level_bias(invalid, -1.5, raw), -1.5);
+            assert_eq!(level_bias(0.5, invalid, raw), 0.5);
+        }
+    }
+
+    #[test]
+    fn softening_only_reduces_negative_secondary_bias() {
+        assert_eq!(texture_bias("auto"), None);
+        assert_eq!(texture_bias("NaN"), None);
+        assert_eq!(texture_bias(" OFF "), Some(0.0));
+        assert_eq!(texture_bias("0"), Some(0.0));
+        assert_eq!(texture_bias("0.75"), Some(0.75));
+        assert_eq!(texture_bias("3"), Some(2.0));
+        assert_eq!(level_bias(0.5, -1.5, |_| 0.75), -0.25);
+        assert_eq!(level_bias(0.5, -0.5, |_| 2.0), 0.5);
+        assert_eq!(level_bias(0.5, 0.5, |_| 2.0), 1.0);
+        assert_eq!(auto_offset(1.0, -1.0), 0.0);
+        assert_eq!(auto_offset(2.0 / 3.0, -1.585), 0.58);
+        assert_eq!(auto_offset(0.5, -2.0), 1.0);
+        assert_eq!(auto_offset(1.0 / 3.0, -2.0), 1.25);
+        assert_eq!(auto_offset(0.0, -1.5), 0.5);
+    }
 }
