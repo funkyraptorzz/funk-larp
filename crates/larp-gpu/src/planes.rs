@@ -550,7 +550,8 @@ pub(crate) fn record(
         } else {
             effective_grade()
         };
-        let paper_white = crate::hdr::paper_white();
+        // A blended plane is the title's interface.
+        let paper_white = if blend { crate::hdr::ui_white() } else { crate::hdr::paper_white() };
         let mut flags: u32 = if hdr && blend {
             2
         } else if hdr {

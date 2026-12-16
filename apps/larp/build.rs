@@ -9,7 +9,13 @@
 //! under `shaders/`), or the compiler; and a `.views` or `.interface` file
 //! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
-//! `shaders/replace`, fails the build.
+//! `shaders/replace` other than `renodx`, fails the build.
+//!
+//! `shaders/replace/renodx/` is optional (`LARP_RENODX`, off unless asked
+//! for): its `<name>.pixel.hlsl` go to `target/shader-replace/renodx/`, and
+//! to `heap-2097152/` in it. One that cannot be compiled, for want of dxc or
+//! otherwise, is a warning and has no output; the layer then uses none of
+//! them. Nothing under it makes another replacement stale.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -71,6 +77,9 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// The optional shaders' folder, under the sources and under the output.
+const RENODX: &str = "renodx";
+
 /// Walks `dir` for the shaders' inputs: a rerun line for every file the
 /// compile reads (sources, includes, and the `.views`/`.interface` copies),
 /// and the newest include's modification time, since every `.hlsl` output
@@ -79,7 +88,12 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            shader_inputs(&path, newest);
+            if path.file_name().is_some_and(|n| n == RENODX) {
+                // Watched here, its includes' times left to `renodx`.
+                shader_inputs(&path, &mut None);
+            } else {
+                shader_inputs(&path, newest);
+            }
             continue;
         }
         let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
@@ -185,13 +199,14 @@ fn replacements() {
     // `source_files` lists one directory: a subdirectory under it would be
     // skipped without a word, so refuse it instead of building a smaller set.
     for path in &files {
-        if path.is_dir() {
+        if path.is_dir() && path.file_name().is_none_or(|n| n != RENODX) {
             panic!(
                 "{}: subdirectories under shaders/replace are not compiled; move its files up",
                 path.display()
             );
         }
     }
+    files.retain(|path| !path.is_dir());
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     // Debug, release and cross-target builds share this output, even with
@@ -328,4 +343,74 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    renodx(&compiler, &sources.join(RENODX), &out.join(RENODX), include);
+}
+
+/// Compiles the optional shaders of `sources` into `out`, for both view
+/// heaps. Never fails the build: what cannot be made is warned of once and
+/// its old output taken out, so that no stale file is used. `base` is the
+/// newest of the compiler and the includes every shader shares.
+fn renodx(compiler: &Path, sources: &Path, out: &Path, base: Option<SystemTime>) {
+    let mut newest = base;
+    let mut files = Vec::new();
+    for path in source_files(sources).unwrap_or_default() {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("hlsli") => newest = newest.max(modified(&path)),
+            Some("hlsl") => files.push(path),
+            _ => {}
+        }
+    }
+    files.sort();
+    let wide = out.join("heap-2097152");
+    let mut expected = HashSet::new();
+    let mut jobs = Vec::new();
+    for path in &files {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        for (dir, heap_size) in [(out, 1_000_000), (&*wide, 2_097_152)] {
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_none_or(|made| Some(made) < modified(path) || Some(made) < newest) {
+                jobs.push((path, to.clone(), heap_size));
+            }
+            expected.insert(to);
+        }
+    }
+    for dir in [out, &*wide] {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_file() && !expected.contains(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let failed = Mutex::new(Vec::new());
+    let made = std::fs::create_dir_all(&wide);
+    std::thread::scope(|scope| {
+        for _ in 0..parallel_jobs().min(jobs.len()) {
+            scope.spawn(|| {
+                while let Some((from, to, heap_size)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let done = match &made {
+                        Ok(()) => compile(compiler, from, to, "ps_6_6", Some(*heap_size), "-O3"),
+                        Err(e) => Err(format!("{}: {e}", wide.display())),
+                    };
+                    if let Err(why) = done {
+                        let _ = std::fs::remove_file(to);
+                        failed.lock().unwrap().push(why);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    if let Some(why) = failed.iter().min() {
+        println!(
+            "cargo:warning=RenoDX shaders: {} of {} not compiled, LARP_RENODX will do nothing: {}",
+            failed.len(),
+            jobs.len(),
+            why.lines().take(3).collect::<Vec<_>>().join(" ")
+        );
+    }
 }
