@@ -1953,6 +1953,29 @@ fn batch_shadow_chunks<T>(
     }
 }
 
+/// Entries of `LOOSE` judged per [`let_go_idle`] call: the sweep holds the
+/// lock for a bounded time however large the table grows.
+const LOOSE_SWEEP_PER_CALL: usize = 128;
+
+/// The last key [`let_go_idle`] judged; the next call starts after it.
+static LOOSE_SWEPT_TO: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Up to `n` keys of `map` in order starting after `after` (from the start
+/// with `None`), wrapping around once; no key twice.
+fn loose_sweep_window<V>(map: &BTreeMap<(u64, u64), V>, after: Option<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let n = n.min(map.len());
+    match after {
+        None => map.keys().take(n).copied().collect(),
+        Some(after) => map
+            .range((Excluded(after), Unbounded))
+            .chain(map.range(..=after))
+            .map(|(k, _)| *k)
+            .take(n)
+            .collect(),
+    }
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let loose_non_empty = !LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -1971,18 +1994,24 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             Vec::new()
         } else {
-            let idle: Vec<(u64, u64)> = map
-                .iter()
-                .filter(|(_, s)| {
-                    // A window of memory the GPU owns holds its bytes alone:
-                    // kept.
-                    let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                    !s.owned
-                        && Arc::strong_count(s) == 1
-                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                        && crate::host::references(&s.buffer) == 1
+            // A bounded rotating window of the table, not all of it under
+            // the lock: a large table is swept over several frames.
+            let after = *LOOSE_SWEPT_TO.lock().unwrap_or_else(|e| e.into_inner());
+            let window = loose_sweep_window(&map, after, LOOSE_SWEEP_PER_CALL);
+            *LOOSE_SWEPT_TO.lock().unwrap_or_else(|e| e.into_inner()) = window.last().copied();
+            let idle: Vec<(u64, u64)> = window
+                .into_iter()
+                .filter(|key| {
+                    map.get(key).is_some_and(|s| {
+                        // A window of memory the GPU owns holds its bytes
+                        // alone: kept.
+                        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+                        !s.owned
+                            && Arc::strong_count(s) == 1
+                            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                            && crate::host::references(&s.buffer) == 1
+                    })
                 })
-                .map(|(key, _)| *key)
                 .collect();
             idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
@@ -4703,11 +4732,8 @@ fn write_up(into: &mut [u8], shadow: &Arc<Shadow>, why: Upload) {
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
+                crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
                 into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -6560,6 +6586,37 @@ mod card_dirty_and_idle_tests {
         assert!(advance_whole_stamp(&whole_at, u64::MAX));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
         assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod loose_sweep_tests {
+    use std::collections::BTreeMap;
+
+    use super::loose_sweep_window;
+
+    /// The sweep visits at most `n` keys a call, rotates through the whole
+    /// table across calls, and never judges a key twice in one call.
+    #[test]
+    fn loose_sweep_is_bounded_and_rotates_through_every_entry() {
+        let map: BTreeMap<(u64, u64), ()> = (0..300u64).map(|i| ((i * 4096, 64), ())).collect();
+        let mut after = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let w = loose_sweep_window(&map, after, 128);
+            assert!(w.len() <= 128);
+            let unique: std::collections::BTreeSet<_> = w.iter().copied().collect();
+            assert_eq!(unique.len(), w.len(), "a key judged twice in one call");
+            seen.extend(w.iter().copied());
+            after = w.last().copied();
+        }
+        assert_eq!(seen.len(), 300, "three calls of 128 cover a table of 300");
+        // A small table: every key once, starting after the cursor.
+        let small: BTreeMap<(u64, u64), ()> = (0..5u64).map(|i| ((i, 0), ())).collect();
+        assert_eq!(loose_sweep_window(&small, Some((2, 0)), 128), vec![(3, 0), (4, 0), (0, 0), (1, 0), (2, 0)]);
+        // A cursor whose key was removed still resumes after it.
+        assert_eq!(loose_sweep_window(&small, Some((2, 5)), 2), vec![(3, 0), (4, 0)]);
+        assert!(loose_sweep_window(&BTreeMap::<(u64, u64), ()>::new(), Some((1, 1)), 128).is_empty());
     }
 }
 

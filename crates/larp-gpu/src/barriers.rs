@@ -4290,6 +4290,67 @@ mod tests {
                 }
             }
         }
+
+        /// A draw's render target writes, a clear's depth writes and a
+        /// copy's writes read by a dispatch, whose unordered writes graphics
+        /// shaders then read: under barrier dedup every producer's wait is
+        /// recorded ahead of the dispatch and the compute-to-graphics wait
+        /// behind it and ahead of the draw that reads, each never narrowed
+        /// (a later producer's wait folded into it included).
+        #[test]
+        fn dedup_keeps_draw_clear_copy_then_compute_then_graphics_read_in_order() {
+            let to_compute = |sync: u32, access: u32| Global {
+                sync: [sync, SYNC_COMPUTE_SHADING],
+                access: [access, ACCESS_SHADER_RESOURCE],
+            };
+            let draw = to_compute(SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET);
+            let clear = to_compute(SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE);
+            let copy = to_compute(SYNC_COPY, ACCESS_COPY_DEST);
+            let barrier = |o: &MockListPixOp| match o {
+                MockListPixOp::Global(sync, access) => Some(Global { sync: *sync, access: *access }),
+                _ => None,
+            };
+            let at = |ops: &[MockListPixOp], marker: &str| {
+                ops.iter().position(|o| *o == MockListPixOp::SetMarker(marker.to_owned())).unwrap()
+            };
+
+            let (list, log) = mock_host_list();
+            title_call(&list, draw);
+            title_call(&list, clear);
+            title_call(&list, copy);
+            list.pix_set_marker("dispatch");
+            title_call(&list, READ_AFTER_COMPUTE);
+            // The next pass's copy-to-compute wait, right behind.
+            title_call(&list, copy);
+            list.pix_set_marker("draw");
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            let dispatch = at(&ops[..], "dispatch");
+            let read = at(&ops[..], "draw");
+            assert!(dispatch < read, "{ops:?}");
+            for p in [draw, clear, copy] {
+                assert!(
+                    ops[..dispatch].iter().filter_map(barrier).any(|g| covers(&g, &p)),
+                    "{p:?} not waited for ahead of the dispatch: {ops:?}"
+                );
+            }
+            // The read's wait is not hoisted ahead of the dispatch (it would
+            // not wait for the dispatch's writes there) ...
+            assert!(!ops[..dispatch].iter().filter_map(barrier).any(|g| covers(&g, &READ_AFTER_COMPUTE)), "{ops:?}");
+            // ... and is recorded between the dispatch and the draw, with the
+            // later wait folded in, never narrowed.
+            for g in [READ_AFTER_COMPUTE, copy] {
+                assert!(
+                    ops[dispatch + 1..read].iter().filter_map(barrier).any(|r| covers(&r, &g)),
+                    "{g:?} not waited for between the dispatch and the draw: {ops:?}"
+                );
+            }
+            for r in ops.iter().filter_map(barrier) {
+                assert!(r.global_takes(), "{r:?}");
+            }
+            // Dedup still folds: one call each side of the dispatch.
+            assert_eq!(calls(&log), 2, "{ops:?}");
+        }
     }
 
     #[test]

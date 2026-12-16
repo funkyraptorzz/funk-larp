@@ -584,6 +584,23 @@ static SMALL_COMPUTE_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
+/// The leases of a pool's lists whose submission has finished, taken out
+/// while the pool is locked: the caller drops them (the allocators' reset
+/// and return) after the lock is released (19c68e65).
+fn completed_leases<'a, L: 'a>(entries: impl Iterator<Item = (u64, &'a mut Option<L>)>, finished: u64) -> Vec<L> {
+    entries.filter_map(|(n, lease)| if n <= finished { lease.take() } else { None }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn completed_leases_detach_once_and_leave_in_flight_entries() {
+    let mut pool = [(1u64, Some(11)), (3, Some(33)), (2, Some(22)), (0, None)];
+    assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2), [11, 22]);
+    assert!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
+    assert_eq!(pool[1].1, Some(33));
+    assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 3), [33]);
+}
+
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
 fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
@@ -3739,17 +3756,102 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately` (power of two, indexed by Fibonacci hash).
+/// Sets of a list's `held_lately` (power of two, indexed by Fibonacci hash),
+/// two copies each (128 places): two views whose copies fall on one set,
+/// asked in turn, both stay lock-free (VODKA 3f1f5ef0).
 const HELD_LATELY: usize = 64;
 const _: () = assert!(HELD_LATELY == 64);
+type HeldLately = [HeldSet; HELD_LATELY];
+
+/// One set of `held_lately`: two copies' addresses, 0 for none.
+#[derive(Default)]
+struct HeldSet([std::sync::atomic::AtomicUsize; 2]);
+
+impl HeldSet {
+    #[inline(always)]
+    fn contains(&self, copy: usize) -> bool {
+        self.0[0].load(Ordering::Relaxed) == copy || self.0[1].load(Ordering::Relaxed) == copy
+    }
+
+    /// `copy` first, the newer of the two it held second. Only with the
+    /// list's `deferred` locked and the copy held there.
+    #[inline]
+    fn remember(&self, copy: usize) {
+        let [first, second] = &self.0;
+        let old = first.load(Ordering::Relaxed);
+        if old == copy {
+            return;
+        }
+        if old != 0 {
+            if second.load(Ordering::Relaxed) == 0 {
+                second.store(copy, Ordering::Relaxed);
+                return;
+            }
+            second.store(old, Ordering::Relaxed);
+        }
+        first.store(copy, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn forget(&self) {
+        for held in &self.0 {
+            held.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `held_lately`'s set for the copy at `copy`. (A copy is its own line of
+/// memory at least: mix the bits above 6 with a 64-bit Fibonacci hash.)
+#[inline(always)]
+fn held_lately_set(copy: usize) -> usize {
+    (((copy as u64 >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize) & (HELD_LATELY - 1)
+}
 
 /// Places of a list's `used_lately_copy` (power of two, indexed by Fibonacci hash).
-const USED_LATELY: usize = 16;
-const _: () = assert!(USED_LATELY == 16);
+const USED_LATELY: usize = 32;
+const _: () = assert!(USED_LATELY == 32);
 
 #[inline]
 fn used_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+}
+
+#[cfg(test)]
+mod held_lately_tests {
+    use super::{HELD_LATELY, HeldLately, HeldSet, USED_LATELY, held_lately_set, used_lately_slot};
+
+    #[test]
+    fn held_lately_retains_two_colliding_copies() {
+        let cache: HeldLately = std::array::from_fn(|_| HeldSet::default());
+        let a = 0x1000;
+        let b = (a + 64..).step_by(64).find(|&p| held_lately_set(p) == held_lately_set(a)).unwrap();
+        for copy in [a, b] {
+            let set = &cache[held_lately_set(copy)];
+            assert!(!set.contains(copy));
+            set.remember(copy);
+        }
+        // Alternating colliding copies both stay found (no lock).
+        for copy in [a, b, a, b] {
+            assert!(cache[held_lately_set(copy)].contains(copy));
+            cache[held_lately_set(copy)].remember(copy);
+        }
+        // A third evicts the older of the two, never a copy not remembered.
+        let c = (b + 64..).step_by(64).find(|&p| held_lately_set(p) == held_lately_set(a)).unwrap();
+        cache[held_lately_set(c)].remember(c);
+        let set = &cache[held_lately_set(a)];
+        assert!(set.contains(c) && set.contains(b) && !set.contains(a));
+        set.forget();
+        assert!(![a, b, c].iter().any(|&p| set.contains(p)));
+        assert!(!set.contains(0x2000_0000));
+    }
+
+    #[test]
+    fn held_and_used_lately_indices_stay_in_range() {
+        for p in (0..1usize << 20).step_by(4096 + 64) {
+            assert!(held_lately_set(p) < HELD_LATELY);
+            assert!(used_lately_slot(p) < USED_LATELY);
+        }
+    }
 }
 
 /// A host list's D3D12 command list, with the wait after a copy on the card
@@ -3865,7 +3967,7 @@ pub(crate) struct HostList {
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    held_lately: HeldLately,
     /// Recent read-only [`HostList::uses`] (host copy's address, 0 for none,
     /// and the state asked): the same use again changes nothing, so it
     /// returns without locking `named`. Emptied with `named`
@@ -8588,7 +8690,7 @@ impl Host {
             Ok(HostList {
                 list: Recorder::new(list, list7),
                 deferred: Mutex::default(),
-                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                held_lately: std::array::from_fn(|_| HeldSet::default()),
                 used_lately_copy: [const { std::sync::atomic::AtomicUsize::new(0) }; USED_LATELY],
                 used_lately_wanted: [const { std::sync::atomic::AtomicU32::new(0) }; USED_LATELY],
                 scratch: Mutex::default(),
@@ -8689,16 +8791,21 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (leases, kept) = {
             let mut pool = small_pool(compute).lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            // Those whose submission has finished give their allocators back
+            // (dropped outside the pool's lock: an allocator's reset and the
+            // copies held are no work under it).
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
+            (leases, kept)
         };
+        drop(leases);
         let list = match kept {
-            Some(list) => list,
+            Some((_, _, list, held)) => {
+                drop(held);
+                list
+            }
             None => self.closed_list(kind)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
@@ -9245,17 +9352,12 @@ impl Host {
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let kept = {
+        let (dropped_leases, kept) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, _)| (*n, lease)), finished);
+            (leases, pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2))
         };
         drop(dropped_leases);
         let list = match kept {
@@ -13220,8 +13322,8 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+            for set in &self.held_lately {
+                set.forget();
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -14561,10 +14663,8 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: mix the bits above 6 with a 64-bit Fibonacci hash.)
-        let slot = (((copy as u64 >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize) & (HELD_LATELY - 1);
-        let lately = &self.held_lately[slot];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let lately = &self.held_lately[held_lately_set(copy)];
+        let first = if lately.contains(copy) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -14575,7 +14675,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            lately.remember(copy);
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -21413,7 +21513,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list: Recorder::new(list, list7),
             deferred: Mutex::default(),
-            held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            held_lately: std::array::from_fn(|_| HeldSet::default()),
             used_lately_copy: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             used_lately_wanted: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
             scratch: Mutex::default(),

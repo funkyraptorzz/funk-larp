@@ -48,6 +48,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -1509,6 +1510,7 @@ fn make_feature(
     request: FeatureRequest,
 ) -> Option<Feature> {
     let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
+    let started = Instant::now();
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1604,6 +1606,11 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if packed.is_none() {
+        // Count successful SR creation (including standby) from the start
+        // of the request, so a slow NGX call cannot hide a quick fallback.
+        SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).created(started);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -1654,11 +1661,13 @@ struct FeatureSlot<T = Feature> {
     feature: Option<Arc<T>>,
     /// A refused creation is only retried with a different request.
     refused: Option<FeatureRequest>,
+    /// Ray Reconstruction's run while this (Super Resolution) feature idles.
+    idle: SrIdle,
 }
 
 impl<T> Default for FeatureSlot<T> {
     fn default() -> Self {
-        Self { feature: None, refused: None }
+        Self { feature: None, refused: None, idle: SrIdle::default() }
     }
 }
 
@@ -1672,6 +1681,7 @@ fn ensure_feature(
     request: FeatureRequest,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    slot.idle = SrIdle::default();
     if slot.feature.as_ref().is_some_and(|f| {
         f.output == request.output
             && f.quality == request.quality
@@ -1700,19 +1710,214 @@ fn ensure_feature(
     (feature, true)
 }
 
-fn release_idle(slot: &Mutex<FeatureSlot>) {
-    let feature = slot.lock().unwrap_or_else(|e| e.into_inner()).feature.take();
+/// Lets the slot's feature go where `release` says so, deciding and
+/// detaching under the same lock as [`ensure_feature`]; the share is dropped
+/// outside it (the last share calls NGX; submitted lists hold their own).
+/// Whether one was let go (VODKA 90aeb8ff).
+fn release_idle<T>(slot: &Mutex<FeatureSlot<T>>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.feature.is_none() || !release(&mut slot.idle) {
+        return false;
+    }
+    let feature = slot.feature.take();
+    drop(slot);
     drop(feature);
+    true
 }
 
-/// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
-/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
-/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
-/// freezes on cutscenes and black fades that briefly drop back from RR to SR
-/// (credit: Xmarc / @recompdev).
-fn keep_sr_with_rr() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+fn sr_override(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// The DLSS Super Resolution feature while DLSS Ray Reconstruction is
+/// active (`LARP_DLSS_KEEP_SR`, an existing switch): `1`/`on` keeps it
+/// resident in VRAM, `0`/`off` lets it go at RR's first success; unset or
+/// anything else is auto: kept on cards with a budget of 10 GiB or more and
+/// 1 GiB free, let go on smaller ones after 3 s of consecutive RR
+/// evaluations ([`SrIdle::after_rr`]), and kept for the session once it was
+/// needed again within 15 s of a release ([`SrBackoff`]). Keeping it avoids
+/// synchronous NGX re-creation freezes on fades that briefly drop back from
+/// RR to SR (credit: Xmarc / @recompdev).
+fn keep_sr_with_rr() -> Option<bool> {
+    static KEEP: OnceLock<Option<bool>> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|s| sr_override(&s)))
+}
+
+/// A context can be replaced during a settings change: the backoff holds for
+/// the whole session, apart from each slot's run of RR frames.
+enum SrBackoff {
+    Armed,
+    Released(Instant),
+    Disabled,
+}
+
+static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
+
+impl SrBackoff {
+    fn created(&mut self, started: Instant) {
+        if let Self::Released(released) = *self
+            && let Some(elapsed) = started.checked_duration_since(released)
+        {
+            if elapsed < Duration::from_secs(15) {
+                *self = Self::Disabled;
+                tracing::info!("DLSS: SR needed again soon after release, keeping it resident for this session");
+            } else {
+                *self = Self::Armed;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SrIdle {
+    last_rr: u64,
+    clean: u32,
+    since: Option<Instant>,
+}
+
+impl SrIdle {
+    /// One RR success at `dispatch`: whether the idle SR feature goes now.
+    /// Brief fades can alternate RR and SR (Xmarc / @recompdev): both 3 s
+    /// and 4 consecutive successes are needed before `room` (a DXGI look)
+    /// is asked, at most once per such interval.
+    fn after_rr(
+        &mut self,
+        dispatch: u64,
+        keep: Option<bool>,
+        now: Instant,
+        backoff: &Mutex<SrBackoff>,
+        room: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some(keep) = keep {
+            return !keep;
+        }
+        if self.last_rr.checked_add(1) != Some(dispatch) {
+            *self = Self::default();
+        }
+        self.last_rr = dispatch;
+        self.clean = self.clean.saturating_add(1);
+        let since = *self.since.get_or_insert(now);
+        if self.clean < 4 || now.duration_since(since) < Duration::from_secs(3) {
+            return false;
+        }
+        *self = Self::default();
+        let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*backoff, SrBackoff::Disabled) || room() {
+            return false;
+        }
+        *backoff = SrBackoff::Released(now);
+        true
+    }
+}
+
+/// Room to keep a resident SR feature: less than a speculative creation
+/// needs ([`prewarm_room`]).
+fn keep_sr_room(budget: u64, used: u64) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
+}
+
+#[cfg(test)]
+mod sr_idle_tests {
+    use super::{Arc, Duration, FeatureSlot, Instant, Mutex, SrBackoff, SrIdle, keep_sr_room, prewarm_room, release_idle};
+
+    #[test]
+    fn sr_on_8gb_requires_three_seconds_of_consecutive_rr_before_release() {
+        let in_flight = Arc::new(());
+        let slot = Mutex::new(FeatureSlot { feature: Some(in_flight.clone()), ..Default::default() });
+        let backoff = Mutex::new(SrBackoff::Armed);
+        let start = Instant::now();
+        let rr = |dispatch: u64, ms: u64| {
+            release_idle(&slot, |idle| {
+                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || keep_sr_room(7 << 30, 5 << 30))
+            })
+        };
+        assert!(!rr(1, 0));
+        assert!(!rr(2, 3000)); // A pause alone is not enough.
+        // Missing dispatches stand for SR fallbacks or skipped evaluations.
+        assert!(!rr(4, 4000));
+        assert!(!rr(5, 4022));
+        assert!(!rr(6, 4044));
+        assert!(!rr(7, 4066));
+        assert!(!rr(8, 6999));
+        assert_eq!(Arc::strong_count(&in_flight), 2);
+        assert!(rr(9, 7000));
+        assert_eq!(Arc::strong_count(&in_flight), 1);
+        assert!(!rr(10, 7016));
+    }
+
+    #[test]
+    fn sr_on_12gb_stays_until_headroom_changes() {
+        let gb = 1u64 << 30;
+        let (budget, used) = (101 * gb / 10, 88 * gb / 10);
+        assert!(keep_sr_room(budget, used));
+        assert!(!prewarm_room(budget, used));
+        assert!(keep_sr_room(10 * gb, 9 * gb));
+        assert!(!keep_sr_room(10 * gb - 1, 0));
+        assert!(!keep_sr_room(budget, budget + 1));
+        let mut idle = SrIdle::default();
+        let backoff = Mutex::new(SrBackoff::Armed);
+        let start = Instant::now();
+        let mut queries = 0;
+        for dispatch in 0..=60u64 {
+            let now = start + Duration::from_millis(dispatch * 100);
+            assert!(!idle.after_rr(dispatch + 1, None, now, &backoff, || {
+                queries += 1;
+                keep_sr_room(budget, used)
+            }));
+        }
+        assert_eq!(queries, 1);
+        assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
+            keep_sr_room(budget, budget - gb + 1)
+        }));
+    }
+
+    #[test]
+    fn quick_sr_recreation_disables_auto_release_across_contexts_for_the_session() {
+        let start = Instant::now();
+        for (delay_ms, release_again) in [(14_999u64, false), (15_000, true)] {
+            let mut backoff = Mutex::new(SrBackoff::Armed);
+            let run = |now: Instant, backoff: &Mutex<SrBackoff>| {
+                let mut idle = SrIdle::default();
+                (1..=4u64).any(|n| idle.after_rr(n, None, now + Duration::from_secs(n - 1), backoff, || false))
+            };
+            assert!(run(start, &backoff));
+            let released = start + Duration::from_secs(3);
+            backoff.get_mut().unwrap().created(released + Duration::from_millis(delay_ms));
+            assert_eq!(run(released + Duration::from_secs(30), &backoff), release_again);
+            if !release_again {
+                backoff.get_mut().unwrap().created(released + Duration::from_secs(60));
+                assert!(!run(released + Duration::from_secs(120), &backoff));
+            }
+        }
+    }
+
+    #[test]
+    fn sr_explicit_overrides_bypass_the_budget_and_grace_period() {
+        let backoff = Mutex::new(SrBackoff::Disabled);
+        for (value, keep) in [
+            ("1", true),
+            (" true ", true),
+            ("ON", true),
+            ("Yes", true),
+            ("0", false),
+            ("False", false),
+            ("off", false),
+            (" no ", false),
+        ] {
+            let mut idle = SrIdle::default();
+            let setting = super::sr_override(value);
+            assert_eq!(setting, Some(keep));
+            for dispatch in 1..=5u64 {
+                assert_eq!(idle.after_rr(dispatch, setting, Instant::now(), &backoff, || panic!("unexpected query")), !keep);
+            }
+        }
+        assert_eq!(super::sr_override(""), None);
+        assert_eq!(super::sr_override("auto"), None);
+    }
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -2004,9 +2209,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 if succeeded(result) {
-                    if !keep_sr_with_rr() {
-                        release_idle(&ctx.feature);
-                    } else if made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
+                    let keep = keep_sr_with_rr();
+                    if keep != Some(true)
+                        && release_idle(&ctx.feature, |idle| {
+                            idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, || {
+                                crate::cardmem::fresh_figures().is_some_and(|m| keep_sr_room(m.budget, m.used))
+                            })
+                        })
+                    {
+                        tracing::info!("DLSS: released idle SR while RR is active");
+                    } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(rr_request, slot.feature.is_some(), slot.refused)
                             && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
@@ -2044,7 +2256,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if rr_ready {
             ctx.rr_used.store(true, Relaxed);
         } else if ctx.rr_used.load(Relaxed) && ctx.rr_used.swap(false, Relaxed) {
-            release_idle(&ctx.rr_feature);
+            release_idle(&ctx.rr_feature, |_| true);
             crate::rr::release_guides();
         }
 
@@ -2268,7 +2480,7 @@ mod tests {
             let other = super::FeatureRequest { quality: 0, ..sr };
             let refused = Some(other);
             assert!(super::standby_request(rr, false, refused) == Some(sr));
-            let mut slot = super::FeatureSlot { feature: None, refused };
+            let mut slot = super::FeatureSlot { refused, ..Default::default() };
             slot.install_standby(&None);
             assert!(slot.feature.is_none() && slot.refused == refused);
             slot.install_standby(&Some(std::sync::Arc::new(sr)));
