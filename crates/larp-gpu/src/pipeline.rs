@@ -62,6 +62,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    /// Draws the title's shadows, by its program's name (`crate::cullfirst::shadow_container`).
+    pub(crate) shadow: bool,
     container: ContainerSlot,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -198,6 +200,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                shadow: crate::cullfirst::shadow_container(bytes),
                 container: ContainerSlot::new(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -491,6 +494,7 @@ impl Shader {
             stage,
             hash: hash.to_owned(),
             cull: false,
+            shadow: false,
             container,
             translated: cell,
             quad: OnceLock::new(),
@@ -770,6 +774,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             if fallback { "-fallback" } else { "" }
         ),
         cull: false,
+        shadow: first.shadow,
         container: ContainerSlot::default(),
         translated,
         quad: OnceLock::new(),
@@ -1604,6 +1609,7 @@ mod shed_tests {
             stage: "pixel",
             hash: "0123456789abcdef".to_owned(),
             cull: false,
+            shadow: false,
             container: if container.is_empty() { ContainerSlot::default() } else { ContainerSlot::new(container) },
             translated,
             quad: OnceLock::new(),

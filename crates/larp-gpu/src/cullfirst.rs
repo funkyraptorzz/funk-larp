@@ -54,12 +54,46 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        || shadow(n)
+}
+
+/// The sun's tiled shadow passes and their masks: skipped while they are
+/// built, the lit picture shows blocky 16 x 16 tiles from another frame's
+/// shadow mask until they are (minutes after an update). Waited for like
+/// the culling: one pause the first time instead.
+fn shadow(n: &str) -> bool {
+    n.starts_with("CS_ShadowRenderTiled")
+        || n.starts_with("CS_GenerateShadowMasks")
+        || n.starts_with("CS_DenoiseShadowMask")
+        || n.starts_with("CS_ShadowTileBalance")
+        || n.starts_with("CS_ShadowTile")
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+}
+
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
+/// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it is made
+/// ([`shadow_wait`]).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+/// `LARP_SHADOW_WAIT` (on; `=0` off): a draw of the title's shadows whose pipeline is still being made
+/// waits for it instead of being skipped (`LARP_WAIT_PIPELINES=0`). The far shadow cascades are drawn once
+/// and kept: a caster skipped there stayed missing until the cascade was drawn again, so the shadows
+/// came and went from frame to frame (an RX 7900 XT, whose driver made 6,000 mesh pipelines in play at
+/// 133 ms each; 209 draws dropped, among them `MS_VS_CascadeShadows_draw`).
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_SHADOW_WAIT");
+        tracing::info!(on, "pipelines: shadow draws wait for their pipeline, never skipped while it is made (LARP_SHADOW_WAIT)");
+        on
+    })
 }
 
 /// `LARP_CULL_FIRST` (on by default).
@@ -108,5 +142,15 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+    }
+
+    #[test]
+    fn tiled_shadow_passes_are_in_the_chain_and_shadow_programs_are_known() {
+        for n in ["CS_ShadowRenderTiled", "g:CS_GenerateShadowMasks_0123abcd", "CS_DenoiseShadowMask", "CS_ShadowTileBalance"] {
+            assert!(in_chain(n), "{n}");
+        }
+        assert!(!in_chain("CS_Tonemap"));
+        assert!(shadow_container(b"a:MS_VS_CascadeShadows_draw_0123abcd_Wrapped"));
+        assert!(!shadow_container(b"a:PS_Tonemap_0123abcd_Wrapped"));
     }
 }
