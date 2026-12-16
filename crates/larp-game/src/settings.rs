@@ -87,6 +87,9 @@ pub enum Target {
     /// timecycle values (`apps/larp` `timecycle`, native nofilter): the
     /// group's bit ([`NOFILTER_VIGNETTE`] ...); 0 the title's, 1 off.
     NoFilter(u8),
+    /// Free-roam rain (`apps/larp` `rain`), a live override of `LARP_RAIN_FIX`:
+    /// `None` follows the variable (off when unset), 0 off, 1 on.
+    RainFix,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -139,6 +142,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::HeatHaze => Some("on"),
             Target::NoFilter(_) => Some("off"),
+            Target::RainFix => Some("LARP_RAIN_FIX, else off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
@@ -176,6 +180,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::HeatHaze
             | Target::NoFilter(_)
+            | Target::RainFix
             | Target::FirstPerson
             | Target::Fov(_)
             | Target::FrameCap
@@ -1035,6 +1040,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_NOFILTER_LENS"),
     },
     Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain fix",
+        about: "On: free-roam wet weather rains again. Missions and cutscenes keep their own rain. Live. Build 1.0.2.1 only.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "gamma",
         page: Page::Picture,
         label: "Gamma",
@@ -1318,6 +1333,19 @@ mod traced_tests {
         for choice in reach.choices {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
+    }
+
+    #[test]
+    fn rain_fix_is_a_live_switch_that_follows_its_variable_by_default() {
+        use crate::settings::{Page, SETTINGS, Target, When};
+        let def = SETTINGS.iter().find(|s| s.key == "rain_fix").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::RainFix);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.choices[0].text, "off");
+        assert_eq!(def.env, None, "LARP_RAIN_FIX must not lock the F10 switch");
+        assert!(def.target.layer_default().is_some_and(|d| d.contains("LARP_RAIN_FIX") && d.contains("off")));
+        assert!(!def.target.in_block() && def.label.len() < 32);
     }
 
     #[test]

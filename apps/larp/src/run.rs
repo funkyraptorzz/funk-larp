@@ -315,6 +315,10 @@ pub fn run(
     // placed). Known build only, eleven sites compared first, all or
     // nothing (sov87/larp-weather-fix via gimzzylarpv4).
     crate::weather::install(&hash, image.base());
+    // Free-roam rain (`LARP_RAIN_FIX=1` or F10 `rain_fix`; off by default). The
+    // dynamic weather update is hooked (or the weather fix's hook shared) so
+    // F10 can switch it live; while off its tick returns at once.
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     // Co-op's script tick and natives (`LARP_COOP=1`; unset: nothing placed).
     crate::coop_natives::install(&hash, image.base());
     // Static Arrow Lake / non-AMD Zen 2 ISA patcher (byte-verified against 1.0.2.1; opt-out LARP_PATCH_ZEN2=0).

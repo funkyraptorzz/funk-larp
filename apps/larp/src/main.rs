@@ -29,6 +29,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod rain;
 mod run;
 mod shader;
 mod subrender;
