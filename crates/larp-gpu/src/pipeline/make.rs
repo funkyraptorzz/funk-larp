@@ -342,6 +342,12 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // The catalog can already be queued when the guard trips. Let the
+        // worker finish its queue accounting without entering the driver.
+        if self.defer_after_faults(GUARD_CAUGHT.load(Ordering::Relaxed)) {
+            DEFERRED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if let Some(why) = self.left_out_why() {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
@@ -502,6 +508,20 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    fn defer_after_faults(&self, caught: u64) -> bool {
+        if caught < GUARD_PAUSE_AT {
+            return false;
+        }
+        // Serialize with start(REQUESTED). A racing draw either owns this
+        // compile or queues it again. No blob was made, so leave warmed alone.
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+            return false;
+        }
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -1073,7 +1093,7 @@ static BG_STOPPED: AtomicBool = AtomicBool::new(false);
 /// it finished startup warming (blob verified on disk), is not made yet,
 /// and no draw or foreground worker has queued or claimed it.
 fn claim_bg(p: &Pending) -> bool {
-    if p.made.get().is_some() || !p.warmed.load(Ordering::Relaxed) {
+    if BG_STOPPED.load(Ordering::Relaxed) || p.made.get().is_some() || !p.warmed.load(Ordering::Relaxed) {
         return false;
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1144,7 +1164,7 @@ fn start_bg_prewarm() {
     STARTED.call_once(|| {
         let mode = bg_prewarm_mode();
         let workers = bg_prewarm_threads();
-        if mode == BgPrewarmMode::Off || workers == 0 {
+        if mode == BgPrewarmMode::Off || workers == 0 || BG_STOPPED.load(Ordering::Relaxed) {
             return;
         }
         let Some(queue) = BG_QUEUE.get() else {
@@ -1608,13 +1628,19 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
         let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
+        let mut said = Duration::from_secs(5);
         while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
+            // Recheck publication under the lock, then log outside it so
+            // diagnostics cannot stall other workers publishing completion.
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if p.made.get().is_some() {
+                break;
+            }
+            drop(done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()));
+            if started.elapsed() >= said && p.made.get().is_none() {
                 said *= 2;
                 tracing::warn!(
+                    pipeline = %p.key, frame,
                     s = started.elapsed().as_secs(),
                     being_made = waiting(),
                     shaders = ?p.shaders,
@@ -1916,7 +1942,7 @@ fn queue(p: &Arc<Pending>) -> Admission {
     let world = p.world.load(Ordering::Relaxed);
     let makeable = super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty();
     // Admission is only asked of one that would be queued otherwise.
-    let admitted = || startup_admits(p);
+    let admitted = || GUARD_CAUGHT.load(Ordering::Relaxed) < GUARD_PAUSE_AT && startup_admits(p);
     let admission = admission_of(warmed, world, makeable, admitted);
     match admission {
         Admission::Queued => start(p, QUEUED),
@@ -2130,6 +2156,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && !p.computes()
         && p.made.get().is_none()
         && REVIVE_IN_FLIGHT.load(Ordering::Relaxed) < MAX_REVIVE_IN_FLIGHT
+        && GUARD_CAUGHT.load(Ordering::Relaxed) < GUARD_PAUSE_AT
         && bg_memory_ok().is_ok()
         && p.warmed.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok()
     {
@@ -2153,6 +2180,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         p.world.store(true, Ordering::Relaxed);
     }
     if first_draw()
+        && GUARD_CAUGHT.load(Ordering::Relaxed) < GUARD_PAUSE_AT
         && crate::cpus::WARM_OVER.load(Ordering::Relaxed)
         && p.made.get().is_none()
         && !p.shaders.is_empty()
@@ -3464,6 +3492,7 @@ const WARM_BAD_FILE: &str = "warm-bad.txt";
 const MAX_SLOTS: usize = 64;
 /// Crashes caught in one run before it ends anyway.
 const MAX_GUARD_REPLACEMENTS: u64 = 4;
+const GUARD_PAUSE_AT: u64 = MAX_GUARD_REPLACEMENTS - 1;
 /// How long after a caught crash with pipelines in the making and none
 /// made the run is taken as stuck where the crash left the driver.
 const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
@@ -3662,7 +3691,7 @@ fn watch() {
             } else if making_now() == 0 {
                 since = Some((Instant::now(), then));
             } else if at.elapsed() >= STUCK_AFTER_CRASH {
-                crate::host::fail(format_args!(
+                guard_failed(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
                      the driver is stuck where the crash left it. The pipeline it crashed on is in {WARM_BAD_FILE}, \
                      and is left out from the next run on if it crashes again (LARP_COMPILER_GUARD=0: not caught)",
@@ -3674,6 +3703,14 @@ fn watch() {
     }
 }
 
+fn guard_failed(reason: std::fmt::Arguments<'_>) -> ! {
+    if preload_run() {
+        tracing::error!("{reason}");
+        std::process::exit(PRELOAD_FAILED);
+    }
+    crate::host::fail(reason)
+}
+
 /// Worker `slot` crashed in the driver's compiler: its pipeline is left out
 /// and struck in [`WARM_BAD_FILE`], its waiters woken, and a worker started
 /// in its place (the run ends after [`MAX_GUARD_REPLACEMENTS`]).
@@ -3683,16 +3720,22 @@ fn lost(slot: usize) {
         return;
     };
     let caught = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+    if caught == GUARD_PAUSE_AT {
+        BG_STOPPED.store(true, Ordering::Relaxed);
+        tracing::warn!(caught, "pipelines: background warm-up paused due to amdxc64.dll guard faults");
+    }
+    let hashes = p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join(",");
     tracing::error!(
         pipeline = %p.key,
-        shaders = ?p.shaders,
+        shaders = %hashes,
+        caught,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         rip_in_amdxc64 = format_args!(
             "+{:#x}",
             FAULT_RIP[slot].load(Ordering::Relaxed).wrapping_sub(AMDXC_BASE.load(Ordering::Relaxed))
         ),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler (amdxc64.dll) crashed making a pipeline: it is left out and the worker replaced (LARP_COMPILER_GUARD=0: not caught)"
+        "pipelines: amdxc64.dll guard caught a compiler crash, skipping pipeline"
     );
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
     if !known && let Some(dir) = super::blobs::dir() {
@@ -3719,7 +3762,7 @@ fn lost(slot: usize) {
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished();
     if caught > MAX_GUARD_REPLACEMENTS {
-        crate::host::fail(format_args!(
+        guard_failed(format_args!(
             "pipelines: the driver's compiler (amdxc64.dll) crashed {caught} times in this run; each pipeline it \
              crashed on is noted in {WARM_BAD_FILE} and is left out from the next run on if it crashes again \
              (LARP_COMPILER_GUARD=0: not caught)"
@@ -4228,7 +4271,8 @@ fn preload_done(made: u64) {
     let began = Instant::now();
     let checkpoint = super::blobs::checkpoint_acknowledged(limit);
     let deferred = DEFERRED.load(Ordering::Relaxed);
-    let outcome = preload_outcome(&checkpoint, deferred);
+    let guard_faults = GUARD_CAUGHT.load(Ordering::Relaxed);
+    let outcome = preload_outcome(&checkpoint, deferred, guard_faults);
     let waited_ms = began.elapsed().as_millis() as u64;
     match outcome {
         PreloadOutcome::Complete => tracing::info!(
@@ -4245,11 +4289,11 @@ fn preload_done(made: u64) {
             blobs_written = checkpoint.written,
             blobs_not_written = checkpoint.queued,
             blob_writes_failed = checkpoint.write_failed,
+            guard_faults,
             deferred,
             waited_ms,
             limit_s = limit.as_secs(),
-            "pipelines: preload NOT complete, the next start compiles what is missing (raise LARP_PRELOAD_FLUSH_S \
-             for a slow disk, or check free space and the cache folder's permissions)"
+            "pipelines: preload NOT complete, check compiler faults and blob writer status"
         ),
     }
     std::process::exit(preload_exit_code(outcome));
@@ -4263,7 +4307,7 @@ enum PreloadOutcome {
     /// Nothing failed, but the writer did not answer in time, blobs are
     /// still with it, or pipelines were deferred rather than made.
     Partial,
-    /// A blob, the list or the warm manifest could not be written.
+    /// The compiler crashed or a blob, list or warm manifest write failed.
     Failed,
 }
 
@@ -4271,8 +4315,8 @@ enum PreloadOutcome {
 const PRELOAD_PARTIAL: i32 = 3;
 const PRELOAD_FAILED: i32 = 2;
 
-fn preload_outcome(checkpoint: &super::blobs::Checkpointed, deferred: u64) -> PreloadOutcome {
-    if checkpoint.write_failed > 0 || (checkpoint.acknowledged && !checkpoint.saved) {
+fn preload_outcome(checkpoint: &super::blobs::Checkpointed, deferred: u64, guard_faults: u64) -> PreloadOutcome {
+    if guard_faults > 0 || checkpoint.write_failed > 0 || (checkpoint.acknowledged && !checkpoint.saved) {
         PreloadOutcome::Failed
     } else if !checkpoint.acknowledged || checkpoint.queued > 0 || deferred > 0 {
         PreloadOutcome::Partial
@@ -5033,24 +5077,42 @@ mod tests {
     }
 
     #[test]
+    fn third_guard_fault_defers_queued_work_but_a_draw_can_request_it_again() {
+        let p = pending("pixel", "guard pause");
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        let job = queue.pop(0).unwrap();
+        assert!(!job.defer_after_faults(2));
+        assert!(job.defer_after_faults(3));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        assert!(p.made.get().is_none());
+        p.asked.store(42, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(!queue.pop_requested(0).unwrap().defer_after_faults(4));
+    }
+
+    #[test]
     fn a_preload_run_leaves_with_zero_only_when_every_blob_is_acknowledged() {
         use super::super::blobs::Checkpointed;
         let done = Checkpointed { acknowledged: true, saved: true, queued: 0, written: 74_632, write_failed: 0 };
-        assert_eq!(preload_outcome(&done, 0), PreloadOutcome::Complete);
+        assert_eq!(preload_outcome(&done, 0, 0), PreloadOutcome::Complete);
         assert_eq!(preload_exit_code(PreloadOutcome::Complete), 0);
+        for faults in [1, GUARD_PAUSE_AT, MAX_GUARD_REPLACEMENTS + 1] {
+            assert_eq!(preload_exit_code(preload_outcome(&done, 0, faults)), 2);
+        }
 
         // The writer did not answer in time, or blobs are still queued.
         let timed_out = Checkpointed { acknowledged: false, saved: false, queued: 5_722, ..done };
-        assert_eq!(preload_outcome(&timed_out, 0), PreloadOutcome::Partial);
-        assert_eq!(preload_outcome(&Checkpointed { queued: 1, ..done }, 0), PreloadOutcome::Partial);
+        assert_eq!(preload_outcome(&timed_out, 0, 0), PreloadOutcome::Partial);
+        assert_eq!(preload_outcome(&Checkpointed { queued: 1, ..done }, 0, 0), PreloadOutcome::Partial);
         // Pipelines deferred rather than made.
-        assert_eq!(preload_outcome(&done, 3), PreloadOutcome::Partial);
+        assert_eq!(preload_outcome(&done, 3, 0), PreloadOutcome::Partial);
         assert_ne!(preload_exit_code(PreloadOutcome::Partial), 0);
 
         // A failed blob write, or a list/manifest that was not saved.
-        assert_eq!(preload_outcome(&Checkpointed { write_failed: 1, ..done }, 0), PreloadOutcome::Failed);
-        assert_eq!(preload_outcome(&Checkpointed { write_failed: 1, ..timed_out }, 0), PreloadOutcome::Failed);
-        assert_eq!(preload_outcome(&Checkpointed { saved: false, ..done }, 0), PreloadOutcome::Failed);
+        assert_eq!(preload_outcome(&Checkpointed { write_failed: 1, ..done }, 0, 0), PreloadOutcome::Failed);
+        assert_eq!(preload_outcome(&Checkpointed { write_failed: 1, ..timed_out }, 0, 0), PreloadOutcome::Failed);
+        assert_eq!(preload_outcome(&Checkpointed { saved: false, ..done }, 0, 0), PreloadOutcome::Failed);
         assert_ne!(preload_exit_code(PreloadOutcome::Failed), 0);
         assert_ne!(preload_exit_code(PreloadOutcome::Failed), preload_exit_code(PreloadOutcome::Partial));
     }
