@@ -2506,6 +2506,14 @@ macro_rules! once {
     }};
 }
 
+/// Whether a list can be built from the list before it: the layout names the same entries in the
+/// same order (each its index and class), and the list before holds a record for each
+/// (LarpCity #3844).
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len() && records == entries.len() && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
 /// The scratch (or vertex-range) size `rects * factor * stride`, refusing
 /// overflow instead of wrapping: a wrapped size would hand the GPU a tiny
 /// buffer for a huge draw.
@@ -6131,11 +6139,11 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+            // From LarpCity #3844: a list before short of a record for some entry is built whole
+            // (a build from it indexed `built.records[i]` past its end: a panic that ended the run).
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -8661,6 +8669,18 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_before_short_of_a_record_is_built_whole() {
+        let entries = [1u32, 2, 3];
+        assert!(names_the_same(&entries, &entries, 3));
+        // #3844: fewer records than entries must not be built from (indexing `records[i]` panicked).
+        assert!(!names_the_same(&entries, &entries, 2));
+        assert!(!names_the_same(&entries, &entries, 0));
+        assert!(!names_the_same(&entries, &entries[..2], 3));
+        let other = [1u32, 2, 3 ^ crate::tablefill::INDEX];
+        assert!(!names_the_same(&entries, &other, 3));
+    }
 
     #[test]
     fn a_vertex_or_index_view_is_cut_to_the_bytes_its_host_copy_has() {
