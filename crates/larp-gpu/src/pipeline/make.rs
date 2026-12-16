@@ -2015,22 +2015,22 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
 }
 
 /// `LARP_WARM`: whether startup queues only the pipelines a draw is known to
-/// need (`selective`, the default) or the whole catalog (`all`).
+/// need (`selective`) or the whole catalog (`all`, the default).
 ///
-/// `selective` (the default, as in v1.5.4) queues the compute, culling,
-/// bake, revived, world-load, previously drawn, hot and known quad sets
-/// (~5,500 of ~90,000), so a first launch is held for a minute or two rather
-/// than for the full catalog; the rest are made at their first draw. A
-/// `LARP_PRELOAD=1` (Prepare Shaders) run still admits the full catalog.
-///
-/// `all` is v1.4's behaviour: every listed pipeline is queued at startup. A
-/// cold or incomplete catalog compiles each one without a blob to its blob
+/// `all` (the default, matching v1.4) queues every listed pipeline at startup.
+/// A cold or incomplete catalog compiles each one without a blob to its blob
 /// while the title is held, instead of at its first draw in play (1.3 s
 /// freezes driving through the city when ~83,000 of ~88,500 were deferred).
 /// A warm start loses nothing by it: the warm manifest passes over each one
 /// whose validated blob is on disk without describing it ([`Pending::make`],
 /// `super::manifest::warm_decision`), and the drawn, hot, world-load and
 /// quad sets are made and kept under the same memory guards as before.
+///
+/// `selective` queues the compute, culling, bake, revived, world-load,
+/// previously drawn, hot and known quad sets (~5,500 of ~90,000), so a first
+/// launch is held for a minute or two rather than for the full catalog; the
+/// rest are made at their first draw. A `LARP_PRELOAD=1` (Prepare Shaders) run
+/// still admits the full catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WarmMode {
     Selective,
@@ -2039,14 +2039,14 @@ enum WarmMode {
 
 fn parse_warm_mode(value: Option<&str>) -> WarmMode {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("selective" | "used" | "drawn" | "default" | "") | None => WarmMode::Selective,
-        Some("all" | "everything" | "full") => WarmMode::All,
+        Some("all" | "everything" | "full" | "default" | "") | None => WarmMode::All,
+        Some("selective" | "used" | "drawn") => WarmMode::Selective,
         Some(other) => {
             tracing::warn!(
                 value = other,
-                "LARP_WARM: unrecognized value (expected selective or all); using selective"
+                "LARP_WARM: unrecognized value (expected all or selective); using all"
             );
-            WarmMode::Selective
+            WarmMode::All
         }
     }
 }
@@ -2079,9 +2079,9 @@ fn startup_admits(p: &Pending) -> bool {
     )
 }
 
-/// [`startup_admits`] for a warm mode and run. `LARP_WARM=all`, a preload
-/// run, resident mode, and every creation once the world is in play admit
-/// all. `selective` (the default) admits compute,
+/// [`startup_admits`] for a warm mode and run. `LARP_WARM=all` (the default),
+/// a preload run, resident mode, and every creation once the world is in play
+/// admit all. `selective` admits compute,
 /// culling-critical, lasting bake, revived, world-load, previously drawn,
 /// hot and known quad mask pipelines, and defers an unseen ordinary
 /// graphics or mesh pipeline.
@@ -4406,13 +4406,13 @@ mod tests {
     }
 
     #[test]
-    fn startup_admission_is_selective_by_default_and_queues_the_whole_catalog_under_all() {
-        // `selective` is the default (unset, empty, `default`, or an
-        // unrecognized value); `all` opts into queueing the whole catalog.
-        assert_eq!(parse_warm_mode(None), WarmMode::Selective);
-        assert_eq!(parse_warm_mode(Some("")), WarmMode::Selective);
-        assert_eq!(parse_warm_mode(Some(" default ")), WarmMode::Selective);
-        assert_eq!(parse_warm_mode(Some("bogus")), WarmMode::Selective);
+    fn startup_admission_is_all_by_default_and_defers_unseen_under_selective() {
+        // `all` is the default (unset, empty, `default`, or an unrecognized
+        // value); `selective` opts into deferring unseen ordinary pipelines.
+        assert_eq!(parse_warm_mode(None), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some("")), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some(" default ")), WarmMode::All);
+        assert_eq!(parse_warm_mode(Some("bogus")), WarmMode::All);
         assert_eq!(parse_warm_mode(Some("all")), WarmMode::All);
         assert_eq!(parse_warm_mode(Some(" ALL ")), WarmMode::All);
         assert_eq!(parse_warm_mode(Some(" full ")), WarmMode::All);

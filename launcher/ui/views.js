@@ -120,11 +120,11 @@ const modes=[
   ['full','Strict','Strict (recommended): never skips a draw, waits for a late pipeline','Waits for every pipeline before drawing with it, so nothing is skipped or pops in. Run Prepare Shaders once first, so Strict rarely has to wait. shader_wait = full'],
   ['skip','Relaxed','Relaxed: skips draws whose pipeline is not compiled yet (objects can be missing for a moment)','Never blocks a frame on a late pipeline: a draw whose pipeline is still compiling is skipped until it is ready. shader_wait = skip']]},
  {key:'warm_mode',label:'Shader warm-up',opts:[
-  ['selective','Fast (Essential)','Fast warm-up (recommended): the pipelines startup draws are known to need','Compiles at startup only the pipelines recorded draws are known to need. Shortest start; Prepare Shaders covers the rest once. warm_mode = selective'],
-  ['all','Full (All Catalog)','Full warm-up: every pipeline in the recorded catalog before play','Compiles the whole recorded pipeline catalog up front, so driving has the fewest late compiles. Much longer first start. warm_mode = all']]}
+  ['all','Full (All Catalog)','Full warm-up (recommended): every pipeline in the recorded catalog before play','Compiles the whole recorded pipeline catalog up front, so driving has the fewest late compiles. Much longer first start. warm_mode = all'],
+  ['selective','Fast (Essential)','Fast warm-up: the pipelines startup draws are known to need','Compiles at startup only the pipelines recorded draws are known to need. Shortest start; more late compiles unless you run Prepare Shaders first. warm_mode = selective']]}
 ];
-// Strict + Fast is the recommended pair once Prepare Shaders has run.
-const recommendedModes=()=>S.snap.settings.values.shader_wait!=='skip'&&S.snap.settings.values.warm_mode!=='all';
+// Strict + Full is the recommended default to avoid in-game compile stutters.
+const recommendedModes=()=>S.snap.settings.values.shader_wait!=='skip'&&S.snap.settings.values.warm_mode!=='selective';
 const modeValue=m=>{const f=fieldOf(m.key);return S.snap.settings.values[m.key]??f?.default??m.opts[0][0]};
 function modeSwitch(m){
  if(!fieldOf(m.key))return'';

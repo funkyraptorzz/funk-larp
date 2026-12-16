@@ -362,7 +362,7 @@ pub const FIELDS: &[Field] = &[
     hint(opt(4, "kept_mips_mb", "Texture retention", "Keep texture mip levels in memory. Default is 512 MiB.", &["default", "512", "1024", "2048"], "default"), "In MiB. Default is 512."),
     hint(opt(4, "alias_share", "Shared render targets", "Default shares memory on GPUs with less than 10 GB.", &["default", "off", "on"], "default"), "Default enables sharing below 10 GB of VRAM."),
     hint(opt(4, "shader_wait", "Pipeline wait", "Full (Strict) waits for a late pipeline and never skips a draw. Skip (Relaxed) skips a draw whose pipeline is not compiled yet.", &["full", "skip"], "full"), "Strict is recommended after one Prepare Shaders run."),
-    hint(opt(4, "warm_mode", "Startup shader warm-up", "Selective (Fast) compiles the pipelines recorded draws are known to need at startup. All (Full) compiles the whole recorded catalog up front.", &["selective", "all"], "selective"), "Full makes the first launch much longer."),
+    hint(opt(4, "warm_mode", "Startup shader warm-up", "All (Full, default) compiles the whole recorded catalog up front for the fewest in-game compile stutters. Selective (Fast) compiles only the pipelines recorded draws are known to need at startup.", &["all", "selective"], "all"), "Full makes the first launch much longer."),
     opt(4, "hot_pipelines", "Startup pipelines", "Limit the number of frequently used pipelines loaded at startup.", &["default", "0", "2000", "4000", "8000"], "default"),
     opt(4, "bg_prewarm", "Background prewarm", "Prepare additional pipelines in the background.", TOGGLE, "off"),
     opt(4, "bg_prewarm_threads", "Prewarm workers", "Limit CPU workers used during background preparation.", &["1", "2", "3", "4"], "2"),
@@ -1144,7 +1144,7 @@ mod tests {
         let defaults = script_defaults(script);
         for (key, values) in [
             ("shader_wait", ["full", "skip"]),
-            ("warm_mode", ["selective", "all"]),
+            ("warm_mode", ["all", "selective"]),
         ] {
             let f = field(key).unwrap();
             assert_eq!(f.file, FileKind::Options, "{key}");

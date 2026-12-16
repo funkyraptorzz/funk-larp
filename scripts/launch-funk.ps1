@@ -105,7 +105,7 @@ $opt = @{
     dlss_int8           = 'off'
     dlss_sharpener      = 'default'
     shader_prep         = 'balanced'
-    warm_mode           = 'selective'
+    warm_mode           = 'all'
     lazy_pipelines      = 'off'
     weather_fix         = 'off'
 }
