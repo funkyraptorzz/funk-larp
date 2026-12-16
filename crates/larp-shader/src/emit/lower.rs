@@ -3522,6 +3522,17 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Widening a divergent descriptor join can crash amdxc64.dll or hang RDNA
+/// devices (VODKA #2848). Use the per-lane fallback directly on Windows AMD.
+fn widen_joins_on_host() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return !amd;
+    }
+    !host_is_amd()
 }
 
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
@@ -11407,6 +11418,7 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && widen_joins_on_host()
             && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
@@ -18526,6 +18538,49 @@ mod int_image_load_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn an_amd_host_keeps_joined_descriptors_per_lane() {
+        use crate::emit::{WIDENED, emit, shader::HEAP_HANDLES};
+        use crate::with_translation_setting;
+
+        let check_phi = |amd, wave64, host32, retry: bool| {
+            // Lane zero reloads s[16:23] from the next image table entry.
+            // All lanes use the joined descriptor after EXEC is restored.
+            let (save, or) = if wave64 { (0x24, 0x11) } else { (0x3c, 0x10) };
+            let [load, offset] = s_load_dwordx8(16, 6);
+            let mut body = vec![
+                0x7c00_0000 | 0xc2 << 17 | 128,
+                0xbe80_0000 | 24 << 16 | save << 8 | 106,
+                0xbf88_0002,
+                load,
+                offset | 32,
+                0x8000_0000 | or << 23 | 126 << 16 | 24 << 8 | 126,
+            ];
+            body.extend(image_load_2d(0, 1, 16, 1));
+            let mut native = image_program(&body);
+            native.wave64 = wave64;
+            let StageIo::Cs(cs) = &mut native.io else { unreachable!() };
+            cs.threads = [if wave64 { 64 } else { 32 }, 1, 1];
+            let p = ir::build(&native.code, wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: vec![], raw: &[] };
+            with_translation_setting(&super::TEST_HOST_AMD, Some(amd), || {
+                with_translation_setting(&super::TEST_HOST_WAVE32, Some(host32), || {
+                    WIDENED.set(0);
+                    emit(&c, &native, &p, &st, &io, &res).unwrap();
+                    assert_eq!(WIDENED.get(), usize::from(retry));
+                    assert_eq!(HEAP_HANDLES.take(), vec![(false, !retry), (false, false)]);
+                });
+            });
+        };
+        check_phi(true, false, true, false);
+        check_phi(true, true, false, false);
+        check_phi(true, true, true, false);
+        check_phi(false, false, true, true);
     }
 
     pub(super) fn emit_program(native: &NativeProgram, p: &ir::Program) -> Vec<u8> {
