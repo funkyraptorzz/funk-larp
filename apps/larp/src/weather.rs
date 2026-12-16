@@ -1,5 +1,5 @@
 // Taken from github.com/sov87/larp-weather-fix (commit 4a675df, GPL-3.0-or-later) by way of
-// gimzzylarpv4 (Gimzzy): off when LARP_WEATHER_FIX is unset, and nothing is placed unless all
+// gimzzylarpv4 (Gimzzy): enabled by default, and nothing is placed unless all
 // eleven sites match.
 //! Dynamic weather progression and seasonal schedule fixes, installed before
 //! the title runs (`larp_game::hooks::Weather`).
@@ -8,7 +8,7 @@
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! `LARP_WEATHER_FIX=1` turns it on; unset or `0`/`off` leaves it out.
+//! `LARP_WEATHER_FIX=0` or `off` disables the fix.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1091,7 +1091,7 @@ extern "system" fn hook_update_dynamic() {
 
 fn env_disabled() -> bool {
     std::env::var("LARP_WEATHER_FIX")
-        .map_or(true, |s| matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
+        .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
 }
 
 /// Installs the dynamic weather and season fixes in the mapped image at `base`

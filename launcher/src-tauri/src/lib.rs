@@ -250,7 +250,7 @@ const ENGINE_ONLY: &[&str] = &[
     "draw_scale",
     "crowd_density",
     "traffic_density",
-    // Opt-in extras (`config::OPT_IN_FIELDS`).
+    // Build-dependent extras (`config::EXTRA_FIELDS`).
     "rain_fix",
     "nofilter_vignette",
     "nofilter_color",

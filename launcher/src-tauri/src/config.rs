@@ -413,15 +413,15 @@ const HDR_LEVELS: &[&str] = &[
     "95", "100",
 ];
 
-/// Opt-in extras, each off (or the game's own value) unless turned on.
+/// Build-dependent extras.
 /// `settings.ini` keys stay locked on a `larp.exe` that does not name them
 /// (`ENGINE_ONLY` in lib.rs); `options.ini` keys stay off until the launch
 /// script lists them (`Settings::unsupported`), so they are kept apart from
 /// `FIELDS`, whose keys the repository's script must all accept.
 #[rustfmt::skip]
-pub const OPT_IN_FIELDS: &[Field] = &[
-    hint(opt(2, "weather_fix", "Weather fix", "Opt-in dynamic weather progression and seasonal schedule fixes (sov87's community fix, LARP_WEATHER_FIX=1). Off keeps the game's own weather.", TOGGLE, "off"), "Opt-in. Applies at the next start."),
-    hint(default_is(set(2, "rain_fix", "Rain fix", "Opt-in: restores missing free-roam rain on build 1.0.2.1. Missions and cutscenes keep their own rain.", TOGGLE, "picture"), "off"), "Opt-in. Live in F10."),
+pub const EXTRA_FIELDS: &[Field] = &[
+    hint(opt(2, "weather_fix", "Weather fix", "Dynamic weather progression and seasonal schedule fixes (sov87's community fix, LARP_WEATHER_FIX=1). Off keeps the game's own weather.", TOGGLE, "on"), "Applies at the next start."),
+    hint(default_is(set(2, "rain_fix", "Rain fix", "Restores missing free-roam rain on build 1.0.2.1. Missions and cutscenes keep their own rain.", TOGGLE, "picture"), "on"), "Live in F10."),
     default_is(set(2, "nofilter_vignette", "No filter: vignette", "Holds the title's vignette and dark screen edges at neutral (timecycle). Build 1.0.2.1 only.", TOGGLE, "picture"), "off"),
     default_is(set(2, "nofilter_color", "No filter: colour filter", "Removes the warm yellow/green tint of the title's colour temperature (timecycle). Build 1.0.2.1 only.", TOGGLE, "picture"), "off"),
     default_is(set(2, "nofilter_grain", "No filter: film grain", "Removes the film grain some of the title's screen effects add (timecycle). Build 1.0.2.1 only.", TOGGLE, "picture"), "off"),
@@ -481,13 +481,13 @@ pub fn all_fields() -> &'static [Field] {
         let taken: Vec<&str> = FIELDS
             .iter()
             .chain(VODKA_FIELDS)
-            .chain(OPT_IN_FIELDS)
+            .chain(EXTRA_FIELDS)
             .chain(LEGACY_FIELDS)
             .map(|f| f.key)
             .collect();
         let mut all = FIELDS.to_vec();
         all.extend_from_slice(VODKA_FIELDS);
-        all.extend_from_slice(OPT_IN_FIELDS);
+        all.extend_from_slice(EXTRA_FIELDS);
         all.extend_from_slice(LEGACY_FIELDS);
         all.extend(crate::advanced::engine_fields(&taken));
         all
@@ -686,6 +686,17 @@ pub struct Files {
     pub settings: PathBuf,
 }
 
+// The rain setting follows the launch option until a Picture override is saved.
+fn file_default(field: &Field, defaults: &BTreeMap<String, String>, options: &Ini) -> String {
+    if field.key == "rain_fix"
+        && let Some(value) = options.get(field.key).or_else(|| defaults.get(field.key).map(String::as_str))
+        && let Some(choice) = TOGGLE.iter().find(|choice| choice.eq_ignore_ascii_case(value))
+    {
+        return (*choice).to_owned();
+    }
+    default_of(field, defaults)
+}
+
 impl Files {
     pub fn path(&self, kind: FileKind) -> &Path {
         match kind {
@@ -716,7 +727,7 @@ impl Files {
                 let value = ini
                     .get(f.key)
                     .map(|v| read_value(f, v))
-                    .unwrap_or_else(|| default_of(f, defaults));
+                    .unwrap_or_else(|| file_default(f, defaults, &options));
                 (f.key.to_owned(), value)
             })
             .collect())
@@ -739,7 +750,8 @@ impl Files {
         }
         // An old `options.ini` lock moves into `settings.ini` (below, its
         // `options.ini` line goes back to `default`), unless it is changed now.
-        for lock in env_locks(&Ini::load(&self.options)?) {
+        let options = Ini::load(&self.options)?;
+        for lock in env_locks(&options) {
             if !changes.iter().any(|(k, _)| *k == lock.0) {
                 changes.insert(0, lock);
             }
@@ -786,7 +798,7 @@ impl Files {
                 match ini.get(f.key) {
                     Some(old) if read_value(f, old) == *value => {}
                     // A missing key already means its default.
-                    None if default_of(f, defaults) == *value => {}
+                    None if file_default(f, defaults, &options) == *value => {}
                     _ => ini.set(f.key, value, f.section),
                 }
             }
@@ -1182,16 +1194,20 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_extras_are_off_until_turned_on() {
+    fn extras_use_their_defaults_and_allow_overrides() {
         let dir = TempDir::new("opt-in");
         let files = Files {
             options: dir.path().join("options.ini"),
             settings: dir.path().join("settings.ini"),
         };
         let values = files.values(&BTreeMap::new()).unwrap();
-        for f in OPT_IN_FIELDS {
+        for f in EXTRA_FIELDS {
             assert!(field(f.key).is_some(), "{}", f.key);
-            let want = if f.values == TOGGLE { "off" } else { "default" };
+            let want = match f.key {
+                "weather_fix" | "rain_fix" => "on",
+                _ if f.values == TOGGLE => "off",
+                _ => "default",
+            };
             assert_eq!(f.default, want, "{}", f.key);
             assert_eq!(values[f.key], want, "{} with no files", f.key);
             assert!(!FIELDS.iter().any(|g| g.key == f.key), "{} is listed twice", f.key);
@@ -1215,6 +1231,21 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(&files.settings).unwrap(), "[picture]\r\nnofilter_grain = on\r\n");
         assert!(!files.options.exists());
+
+        let defaults = script_defaults(include_str!("../../../scripts/launch-funk.ps1"));
+        let shipped = Ini::parse(include_str!("../../../scripts/options.funk.ini"));
+        for key in ["weather_fix", "rain_fix"] {
+            assert_eq!(defaults[key], "on");
+            assert_eq!(shipped.get(key), Some("on"));
+        }
+        fs::write(&files.options, "weather_fix = off\nrain_fix = off\n").unwrap();
+        let values = files.values(&defaults).unwrap();
+        assert_eq!(values["weather_fix"], "off");
+        assert_eq!(values["rain_fix"], "off");
+        files
+            .apply(&[("rain_fix".into(), "on".into())], &defaults, |_| dir.path().join("b"))
+            .unwrap();
+        assert_eq!(files.values(&defaults).unwrap()["rain_fix"], "on");
     }
 
     #[test]

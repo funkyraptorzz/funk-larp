@@ -225,7 +225,7 @@ const RAIN_FIX_FOLLOW: u8 = 0;
 const RAIN_FIX_OFF: u8 = 1;
 const RAIN_FIX_ON: u8 = 2;
 
-/// The rain fix's F10 override: `None` follows `LARP_RAIN_FIX` (off when
+/// The rain fix's F10 override: `None` follows `LARP_RAIN_FIX` (on when
 /// unset), so the variable never locks the menu.
 pub fn rain_fix() -> Option<bool> {
     match RAIN_FIX.load(Ordering::Relaxed) {

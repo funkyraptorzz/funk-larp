@@ -317,11 +317,11 @@ pub fn run(
             .collect();
         crate::timecycle::install(&hash, image.base(), image.info().size_of_image as usize, &code);
     }
-    // The stuck weather and seasons (`LARP_WEATHER_FIX=1`; unset: nothing
-    // placed). Known build only, eleven sites compared first, all or
+    // The stuck weather and seasons (`LARP_WEATHER_FIX=0` disables it).
+    // Known build only, eleven sites compared first, all or
     // nothing (sov87/larp-weather-fix via gimzzylarpv4).
     crate::weather::install(&hash, image.base());
-    // Free-roam rain (`LARP_RAIN_FIX=1` or F10 `rain_fix`; off by default). The
+    // Free-roam rain (defaults on, adjustable with `LARP_RAIN_FIX` or F10). The
     // dynamic weather update is hooked (or the weather fix's hook shared) so
     // F10 can switch it live; while off its tick returns at once.
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());

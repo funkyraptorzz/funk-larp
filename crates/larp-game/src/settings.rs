@@ -158,7 +158,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::HeatHaze => Some("on"),
             Target::NoFilter(_) => Some("off"),
-            Target::RainFix => Some("LARP_RAIN_FIX, else off"),
+            Target::RainFix => Some("LARP_RAIN_FIX, else on"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
@@ -1503,7 +1503,7 @@ mod traced_tests {
         assert_eq!(def.when, When::Now);
         assert_eq!(def.choices[0].text, "off");
         assert_eq!(def.env, None, "LARP_RAIN_FIX must not lock the F10 switch");
-        assert!(def.target.layer_default().is_some_and(|d| d.contains("LARP_RAIN_FIX") && d.contains("off")));
+        assert!(def.target.layer_default().is_some_and(|d| d.contains("LARP_RAIN_FIX") && d.contains("on")));
         assert!(!def.target.in_block() && def.label.len() < 32);
     }
 

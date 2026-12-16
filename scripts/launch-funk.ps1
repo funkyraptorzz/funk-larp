@@ -117,7 +117,8 @@ $opt = @{
     shader_prep         = 'balanced'
     warm_mode           = 'all'
     lazy_pipelines      = 'off'
-    weather_fix         = 'off'
+    weather_fix         = 'on'
+    rain_fix            = 'on'
     rt_ultra            = 'off'
     texture_bias        = 'auto'
 }
@@ -209,7 +210,11 @@ if ($opt['warm_mode'] -and $opt['warm_mode'] -ne 'default') {
 }
 if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off' }
 if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
-if ($opt['weather_fix'] -eq 'on') { $env:LARP_WEATHER_FIX = '1' } elseif ($opt['weather_fix'] -ne 'off') { throw "${ini}: weather_fix must be on or off" }
+foreach ($key in @('weather_fix', 'rain_fix')) {
+    if ($opt[$key] -notin @('on', 'off')) { throw "${ini}: $key must be on or off" }
+}
+$env:LARP_WEATHER_FIX = $opt['weather_fix']
+$env:LARP_RAIN_FIX = $opt['rain_fix']
 # Set after the clean-up and after lazy_pipelines, so Prepare Shaders really runs a
 # LARP_PRELOAD=1 session. LARP_PRELOAD and LARP_PRELOAD_FLUSH_S are runtime-only for
 # the warm manifest, so the blobs it writes are the ones Play reads.
