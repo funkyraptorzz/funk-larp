@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -285,6 +287,52 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+// The title's opens take their flags from `opens::flags_for`
+// (`LARP_FILES_BUFFERED`); the `buffered` argument of the inner functions is
+// that switch, kept apart so the tests can open both ways in one process.
+
+/// The title's `CreateFileW` import (exported under that name in
+/// [`module`]): its flags from [`opens::flags_for`], then [`CreateFileW`].
+#[allow(non_snake_case)]
+extern "system" fn TitleCreateFileW(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    create_file_w(
+        path,
+        access,
+        share,
+        security,
+        disposition,
+        flags,
+        template,
+        opens::buffered(),
+    )
+}
+
+fn create_file_w(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+    buffered: bool,
+) -> Handle {
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    CreateFileW(path, access, share, security, disposition, given, template)
+}
+
+/// `CreateFileW` on our drives with the flags as given, never rewritten: for
+/// our own opens (DirectStorage's `open_file`), which are not the title's to
+/// buffer. The title's import goes through [`TitleCreateFileW`].
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -315,6 +363,31 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    create_file_a(
+        path,
+        access,
+        share,
+        security,
+        disposition,
+        flags,
+        template,
+        opens::buffered(),
+    )
+}
+
+fn create_file_a(
+    path: *const c_char,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+    buffered: bool,
+) -> Handle {
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -349,6 +422,44 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    create_file2(path, access, share, disposition, params, opens::buffered())
+}
+
+/// The flags are the params' `dwFileFlags` (none without params). Other
+/// flags go in a copy of the params; the title's are left as they were.
+fn create_file2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    params: *const c_void,
+    buffered: bool,
+) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
+    // SAFETY: the title's params begin with their size. Only params of the
+    // size we know are copied (a copy of others would lose or invent bytes).
+    let whole =
+        !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == SIZE;
+    let mut own = None;
+    if whole {
+        // SAFETY: the title's params, a struct of this layout and size.
+        let mut copy = unsafe {
+            params
+                .cast::<CREATEFILE2_EXTENDED_PARAMETERS>()
+                .read_unaligned()
+        };
+        let flags = copy.dwFileFlags;
+        let given = opens::flags_for(access, flags, buffered);
+        opens::note(access, flags, given);
+        if given != flags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own
+        .as_ref()
+        .map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
@@ -811,7 +922,12 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(ReadFile),
             hle_export!(fread),
-            hle_export!(CreateFileW),
+            // The title's opens get `LARP_FILES_BUFFERED`'s flags; our own
+            // `CreateFileW` (DirectStorage's) keeps them as given.
+            HleExport {
+                name: "CreateFileW",
+                address: TitleCreateFileW as *const () as usize,
+            },
             hle_export!(CreateFileA),
             hle_export!(CreateFile2),
             hle_export!(DeleteFileA),
