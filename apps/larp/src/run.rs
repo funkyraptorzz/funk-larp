@@ -1299,8 +1299,8 @@ fn env_flag_on(name: &str) -> bool {
     })
 }
 
-/// Applies opt-in binary screen-effect patches (`LARP_NO_AIM_VIGNETTE`,
-/// `LARP_NO_LENS_FLARE`) to the mapped title image before any title thread runs.
+/// Applies binary screen-effect patches (`LARP_NO_AIM_VIGNETTE`, `LARP_NO_LENS_FLARE`: opt-in;
+/// `LARP_NO_LETTERBOX`: auto) to the mapped title image before any title thread runs.
 fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
     use larp_loader::vi_patch::{Patched, apply_aim_vignette, apply_lens_flare};
     let base = image.base();
@@ -1322,6 +1322,8 @@ fn apply_screen_effect_patches(image: &larp_loader::LoadedImage) {
             Patched::Failed(why) => tracing::warn!(why, "vi_patch: failed to patch lens flare"),
         }
     }
+    // No cinematic black bars on outputs wider than 16:9 (`LARP_NO_LETTERBOX`, default `auto`).
+    crate::effects::install(base, size);
 }
 
 /// Statically patches Zen 2 `clzero` loops and `monitorx`/`mwaitx` spin-waits
