@@ -33,10 +33,8 @@ pub fn run(
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    let title = title_from_dir(title_dir);
+    let settings = settings_path(&cfg, title.id);
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
     larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
@@ -44,7 +42,7 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, Some(&settings))?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -391,19 +389,28 @@ mod output_route_tests {
     }
 }
 
+pub(crate) fn title_from_dir(dir: &Path) -> larp_hle::runtime::Title {
+    let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).unwrap_or_default();
+    larp_hle::runtime::Title::from_manifest(&manifest)
+}
+
+pub(crate) fn settings_path(cfg: &larp_core::Config, title_id: u32) -> std::path::PathBuf {
+    cfg.data_dir.join(format!("{title_id:08X}")).join("settings.ini")
+}
+
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: Option<&Path>) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
-    let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
+    let setting = settings.and_then(|path| larp_hle::settings::layer_value(path, "pipeline_cache_dir"));
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
     if let Some((dir, from)) = pipelines_override(env.as_deref(), setting.as_deref()) {
         let by = match from {
             PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
-            PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.display()),
+            PipelinesFrom::Settings => format!("pipeline_cache_dir in {}", settings.expect("settings override has a path").display()),
         };
         match cache_dir_at(&dir) {
             Ok(dir) => {

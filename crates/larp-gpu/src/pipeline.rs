@@ -1405,6 +1405,7 @@ mod created;
 mod drivercomp;
 pub(crate) mod host;
 mod make;
+pub mod precompile;
 mod manifest;
 pub(crate) mod samplers;
 

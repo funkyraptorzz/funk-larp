@@ -32,6 +32,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod precompile;
 mod rain;
 mod run;
 mod shader;
@@ -132,6 +133,21 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Warm the shader and pipeline caches without starting the title.
+    #[command(visible_alias = "preload")]
+    Precompile {
+        /// Files or directories to scan for shaders. Omit to use only the recorded pipeline catalog.
+        paths: Vec<PathBuf>,
+        /// Build compute pipelines and graphics pipelines drawn in earlier runs.
+        #[arg(long)]
+        used_only: bool,
+        /// Skip pipelines whose blobs are already in the current warm manifest.
+        #[arg(long)]
+        if_needed: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
@@ -290,6 +306,9 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::Precompile { paths, used_only, if_needed, jobs } => {
+            precompile::run(paths, used_only, if_needed, jobs)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -382,8 +401,25 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli, Command};
     use clap::Parser;
+
+    #[test]
+    fn precompile_and_preload_accept_the_same_arguments() {
+        for name in ["precompile", "preload"] {
+            let cli = Cli::try_parse_from([
+                "larp", name, "--used-only", "--if-needed", "--jobs", "2", "shaders.rpf",
+            ])
+            .unwrap();
+            let Command::Precompile { paths, used_only, if_needed, jobs } = cli.command else {
+                panic!("{name} did not select precompile");
+            };
+            assert_eq!(paths, [std::path::PathBuf::from("shaders.rpf")]);
+            assert!(used_only && if_needed);
+            assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(2));
+            assert!(Cli::try_parse_from(["larp", name, "--jobs", "0"]).is_err());
+        }
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
