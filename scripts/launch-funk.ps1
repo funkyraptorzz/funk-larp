@@ -220,6 +220,8 @@ $env:LARP_RAIN_FIX = $opt['rain_fix']
 # the warm manifest, so the blobs it writes are the ones Play reads.
 if ($preloadRun) {
     $env:LARP_PRELOAD = '1'
+    $env:LARP_WARM = 'all'
+    Remove-Item Env:LARP_PRELOAD_COLD -ErrorAction SilentlyContinue
     if ($inheritedFlushS) { $env:LARP_PRELOAD_FLUSH_S = $inheritedFlushS.Trim() }
 }
 
