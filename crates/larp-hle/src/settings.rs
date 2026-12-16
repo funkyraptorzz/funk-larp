@@ -395,6 +395,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         Target::ColorTemperature => text.trim().parse::<f64>().ok().filter(|v| (-1.0..=1.0).contains(v)),
         Target::ColorTint => text.trim().parse::<f64>().ok().filter(|v| (-0.5..=0.5).contains(v)),
+        Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::HdrToneMap | Target::HdrSceneWhite | Target::HdrUiWhite | Target::HdrBlackFloor => None,
         Target::ColorContrast => text.trim().parse::<f64>().ok().filter(|v| (0.5..=1.5).contains(v)),
         Target::ColorSaturation => text.trim().parse::<f64>().ok().filter(|v| (0.0..=2.0).contains(v)),
         // One of the option's own values, by its text.
@@ -506,6 +508,15 @@ fn ours(target: Target, value: Option<f64>) {
         Target::ColorPreset => larp_gpu::planes::ask_color_preset(value.unwrap_or(0.0) as u32),
         Target::ColorTemperature => larp_gpu::planes::ask_color_temperature(value.unwrap_or(0.0)),
         Target::ColorTint => larp_gpu::planes::ask_color_tint(value.unwrap_or(0.0)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrToneMap => larp_gpu::hdr::ask_tone_map(value.and_then(|v| {
+            larp_gpu::hdr::ToneMap::ALL.iter().map(|&(t, _)| t).find(|&t| f64::from(t as u8) == v)
+        })),
+        Target::HdrSceneWhite => larp_gpu::hdr::ask_renodx(larp_gpu::hdr::RenoDx::GameNits, value.map(|v| v as f32)),
+        Target::HdrUiWhite => {
+            larp_gpu::hdr::ask_renodx(larp_gpu::hdr::RenoDx::UiNits, value.filter(|&v| v > 0.0).map(|v| v as f32))
+        }
+        Target::HdrBlackFloor => larp_gpu::hdr::ask_renodx(larp_gpu::hdr::RenoDx::Flare, value.map(|v| v as f32)),
         Target::ColorContrast => larp_gpu::planes::ask_color_contrast(value.unwrap_or(1.0)),
         Target::ColorSaturation => larp_gpu::planes::ask_color_saturation(value.unwrap_or(1.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -567,8 +578,25 @@ fn display_choice(target: Target, text: &str) -> String {
 
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
-fn ours_status(target: Target) -> String {
-    match target {
+fn ours_status(def: &Setting) -> String {
+    if matches!(
+        def.key,
+        "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
+    ) {
+        if !larp_gpu::hdr::hdr_active() {
+            return "No effect while HDR10 is inactive.".into();
+        }
+        if def.key == "hdr_peak_brightness"
+            && let Some([_, peak, _]) = larp_gpu::hdr::display_info()
+        {
+            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+        }
+    }
+    match def.target {
+        Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::HdrToneMap | Target::HdrSceneWhite | Target::HdrUiWhite | Target::HdrBlackFloor => {
+            larp_gpu::hdr::renodx_status()
+        }
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::AntiLag2 => String::new(),
@@ -1180,6 +1208,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ColorPreset
             | Target::ColorTemperature
             | Target::ColorTint
+            | Target::HdrPaperWhite
+            | Target::HdrToneMap
+            | Target::HdrSceneWhite
+            | Target::HdrUiWhite
+            | Target::HdrBlackFloor
             | Target::ColorContrast
             | Target::ColorSaturation
             | Target::FrameGeneration
@@ -1243,6 +1276,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ColorPreset
             | Target::ColorTemperature
             | Target::ColorTint
+            | Target::HdrPaperWhite
+            | Target::HdrToneMap
+            | Target::HdrSceneWhite
+            | Target::HdrUiWhite
+            | Target::HdrBlackFloor
             | Target::ColorContrast
             | Target::ColorSaturation
             | Target::FrameGeneration
@@ -1282,6 +1320,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        let was = if o.def.key == "hdr_black_level" {
+            f64::from(larp_gpu::hdr::refresh::title_level(was as u32))
+        } else {
+            was
+        };
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -1304,6 +1347,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    // SAFETY: the caller's block, writable; a field of the table.
+    unsafe {
+        let level = read(block, HDR_BLACK_LEVEL_AT, Kind::U32) as u32;
+        if let Some(to) = larp_gpu::hdr::refresh::applying(level) {
+            write(block, HDR_BLACK_LEVEL_AT, Kind::U32, f64::from(to));
         }
     }
     // Sync the title's effective frame-rate limit (`0x660`: 30, 40, or 60) into
@@ -1362,7 +1412,69 @@ pub unsafe fn updating(manager: usize) {
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
+/// Gives the manager a settings block; its set copies the block and returns
+/// the change bit.
+///
+/// # Safety
+/// As [`asking`]; `m` describes this manager, and `block` is an aligned,
+/// readable copy of its current block with our changes.
+unsafe fn give(manager: usize, m: &SettingsManager, block: *const u8) -> bool {
+    // SAFETY: the manager and its vtable slot, of the caller's build.
+    unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize) & 1 != 0
+    }
+}
+
+/// Where the title's settings block holds its HDR black level.
+const HDR_BLACK_LEVEL_AT: usize = 0x488;
+
+/// The startup HDR refresh (`larp_gpu::hdr::refresh`).
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hdr_step(manager: usize) {
+    use larp_gpu::hdr::refresh;
+    if !refresh::look() {
+        return;
+    }
+    // Not held over the set: the title may apply inside it ([`applying`]).
+    let Some(m) = state().as_ref().and_then(|s| s.manager) else { return };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes, as in `hand_over`.
+    unsafe { std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE) };
+    // SAFETY: our copy.
+    let level = unsafe { read(block, HDR_BLACK_LEVEL_AT, Kind::U32) } as u32;
+    let Some(to) = refresh::next(level) else { return };
+    // SAFETY: our copy; then the caller's manager.
+    let changed = unsafe {
+        write(block, HDR_BLACK_LEVEL_AT, Kind::U32, f64::from(to));
+        give(manager, &m, block)
+    };
+    if !changed {
+        refresh::no_change();
+    }
+    println!(
+        "settings       startup HDR refresh: black level {level} -> {to}{}",
+        if changed { "" } else { " (no change)" }
+    );
+    drop(copy);
+}
+
 pub unsafe fn asking(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { hdr_step(manager) };
     // SAFETY: the caller's.
     unsafe { hand_over(manager) };
     // After the hand-over, so a change of the option made in F10 moves the
@@ -1432,15 +1544,10 @@ unsafe fn hand_over(manager: usize) {
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
     // not keep it.
-    let changed = unsafe {
-        let vtable = *(manager as *const usize);
-        let set: extern "system" fn(usize, usize) -> u8 =
-            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
-    };
+    let changed = unsafe { give(manager, &m, block) };
     #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
-    if changed & 1 != 0 {
+    count::given(changed);
+    if changed {
         let effective_fps = unsafe { read(block, 0x660, Kind::U32) as u32 };
         if matches!(effective_fps, 30 | 40 | 60) {
             larp_gpu::frame::set_rate_floor(effective_fps);
@@ -1450,7 +1557,7 @@ unsafe fn hand_over(manager: usize) {
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
-        if changed & 1 != 0 {
+        if changed {
             ""
         } else {
             "; it took no change"

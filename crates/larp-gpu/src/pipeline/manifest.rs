@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 70] = [
+const RUNTIME_ONLY: [&str; 78] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -181,13 +181,24 @@ const RUNTIME_ONLY: [&str; 70] = [
     // The streamed mips' GPU detile kill-switch (`crate::detile_gpu`): an
     // internal compute helper, never a title pipeline.
     "LARP_GPU_DETILE",
+    // Opt-in weather/rain fixes, audio thread placement, async logger toggle,
+    // and HDR display/HUD parameters (none reaches a pipeline description;
+    // LARP_RENODX intentionally stays out because it selects shader replacements).
+    "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
+    "LARP_AUDIO_CORES",
+    "LARP_AUDIO_MMCSS",
+    "LARP_SYNC_LOG",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_REFRESH",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
 /// the overlay panels' look (`crate::overlay`), Ray Reconstruction
 /// tuning (`crate::rr`) and Reflex 2 Frame Warp's tuning (`crate::framewarp`),
 /// none of which reaches a pipeline's description.
-const RUNTIME_ONLY_PREFIXES: [&str; 6] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_", "LARP_RR_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 7] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DS_", "LARP_PANEL_", "LARP_RR_", "LARP_FRAME_WARP", "LARP_NOFILTER_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

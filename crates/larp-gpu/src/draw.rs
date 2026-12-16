@@ -3908,6 +3908,19 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == crate::hdr::SLOT_RENODX {
+                        // Ours, not the title's: the RenoDX shaders' live values.
+                        match crate::hdr::renodx_constants() {
+                            // SAFETY: an open list; the buffer lives as long as the process.
+                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            None => {
+                                if !root_view_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
+                                    return false;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");

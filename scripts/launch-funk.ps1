@@ -94,6 +94,7 @@ $opt = @{
     upscaler_mode       = 'default'
     hdr                 = 'off'
     hdr_paper_white     = 'default'
+    renodx_hdr          = 'off'
     alias_share         = 'default'
     data_dir            = 'default'
     cache_dir           = 'default'
@@ -223,6 +224,9 @@ if ($opt['upscaler_mode'] -and $opt['upscaler_mode'] -ne 'default') {
 if ($opt['hdr'] -eq 'on' -or $opt['hdr'] -eq 'auto') { $env:LARP_HDR = '1' }
 elseif ($opt['hdr'] -ne 'off') { throw "${ini}: hdr must be auto, on or off" }
 if ($opt['hdr_paper_white'] -and $opt['hdr_paper_white'] -ne 'default') { $env:LARP_HDR_PAPER_WHITE = $opt['hdr_paper_white'] }
+if ($opt['renodx_hdr'] -and $opt['renodx_hdr'] -ne 'off') {
+    $env:LARP_RENODX = if ($opt['renodx_hdr'] -eq 'on') { '1' } else { $opt['renodx_hdr'] }
+}
 if ($opt['alias_share'] -eq 'off') { $env:LARP_ALIAS_SHARE = '0' } elseif ($opt['alias_share'] -eq 'on') { $env:LARP_ALIAS_SHARE = '1' } elseif ($opt['alias_share'] -ne 'default') { throw "${ini}: alias_share must be default, on or off" }
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($Profile) { $env:LARP_CARD_TIMES = '1' }
@@ -336,7 +340,7 @@ $settingsIni = Join-Path $env:LARP_DATA_DIR '7952987A\settings.ini'
 if (Test-Path -LiteralPath $settingsIni) {
     try {
         foreach ($line in Get-Content -LiteralPath $settingsIni -ErrorAction Stop) {
-            if ($line -match '^\s*(hdr|hdr_paper_white|vsync)\s*=') { $misplaced += $Matches[1].ToLowerInvariant() }
+            if ($line -match '^\s*(hdr|vsync)\s*=') { $misplaced += $Matches[1].ToLowerInvariant() }
         }
     } catch {}
 }

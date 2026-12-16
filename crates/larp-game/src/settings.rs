@@ -63,6 +63,17 @@ pub enum Target {
     ColorTemperature,
     /// Live additive color tint (`larp_gpu::planes`): -0.5 magenta to +0.5 green.
     ColorTint,
+    /// Nits the title's interface planes and the layer's overlays are
+    /// shown at on an HDR10 output (`larp_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
+    /// Native RenoDX HDR10 tone-mapping curve (`larp_gpu::hdr::ask_tone_map`).
+    HdrToneMap,
+    /// Native RenoDX diffuse/game paper white in nits (`RenoDx::GameNits`).
+    HdrSceneWhite,
+    /// Native RenoDX UI paper white in nits (`RenoDx::UiNits`, 0 = auto).
+    HdrUiWhite,
+    /// Native RenoDX black-floor / flare fix (`RenoDx::Flare`).
+    HdrBlackFloor,
     /// Live contrast multiplier (`larp_gpu::planes`): 0.8 to 1.3.
     ColorContrast,
     /// Live saturation multiplier (`larp_gpu::planes`): 0.5 to 1.4.
@@ -128,6 +139,11 @@ impl Target {
             Target::ColorPreset => Some("off"),
             Target::ColorTemperature => Some("0.0"),
             Target::ColorTint => Some("0.0"),
+            Target::HdrPaperWhite => Some("150"),
+            Target::HdrToneMap => Some("renodrt"),
+            Target::HdrSceneWhite => Some("203"),
+            Target::HdrUiWhite => Some("0"),
+            Target::HdrBlackFloor => Some("0"),
             Target::ColorContrast => Some("1.0"),
             Target::ColorSaturation => Some("1.0"),
             Target::HudPlacement => Some("centered"),
@@ -172,6 +188,11 @@ impl Target {
             | Target::ColorPreset
             | Target::ColorTemperature
             | Target::ColorTint
+            | Target::HdrPaperWhite
+            | Target::HdrToneMap
+            | Target::HdrSceneWhite
+            | Target::HdrUiWhite
+            | Target::HdrBlackFloor
             | Target::ColorContrast
             | Target::ColorSaturation
             | Target::FrameGeneration
@@ -483,8 +504,47 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering).
+// Keeps the INI text and the numeric step identical.
+macro_rules! numbers {
+    ($($n:literal),+ $(,)?) => { &[$(c(stringify!($n), $n as f64)),+] };
+}
+/// Nits for the title's HDR peak brightness.
+const HDR_PEAKS: &[Choice] = numbers![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = numbers![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
+/// Nits for RenoDX UI paper white (0 = automatic, follows HDR HUD brightness).
+const HDR_UI_WHITES: &[Choice] = &[
+    c("auto", 0.0),
+    c("80", 80.0),
+    c("100", 100.0),
+    c("120", 120.0),
+    c("150", 150.0),
+    c("180", 180.0),
+    c("203", 203.0),
+    c("250", 250.0),
+    c("300", 300.0),
+    c("400", 400.0),
+    c("500", 500.0),
+];
+/// Native RenoDX black-floor / flare fix values.
+const HDR_BLACK_FLOORS: &[Choice] = &[
+    c("0", 0.0),
+    c("0.05", 0.05),
+    c("0.1", 0.1),
+    c("0.15", 0.15),
+    c("0.2", 0.2),
+    c("0.3", 0.3),
+    c("0.4", 0.4),
+    c("0.5", 0.5),
+];
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -538,6 +598,91 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.",
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.",
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.",
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR HUD brightness",
+        about: "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_tone_map",
+        page: Page::Picture,
+        label: "RenoDX tone mapper",
+        about: "Live tone-mapping curve when native RenoDX HDR is enabled (renodx_hdr = on in options.ini).",
+        target: Target::HdrToneMap,
+        choices: &[
+            c("renodrt", 1.0),
+            c("neutwo", 5.0),
+            c("exprolloff", 6.0),
+            c("vanilla+", 0.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_scene_white",
+        page: Page::Picture,
+        label: "RenoDX game brightness",
+        about: "Diffuse/scene paper white in nits when native RenoDX HDR is enabled (default 203).",
+        target: Target::HdrSceneWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_ui_white",
+        page: Page::Picture,
+        label: "RenoDX UI brightness",
+        about: "UI brightness in nits when native RenoDX HDR is enabled (auto follows HDR HUD brightness).",
+        target: Target::HdrUiWhite,
+        choices: HDR_UI_WHITES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_floor",
+        page: Page::Picture,
+        label: "RenoDX black floor",
+        about: "Smooth OLED black-floor / flare fix when native RenoDX HDR is enabled (0 = off).",
+        target: Target::HdrBlackFloor,
+        choices: HDR_BLACK_FLOORS,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "frame_rate",
@@ -1314,7 +1459,7 @@ mod traced_tests {
 
     #[test]
     fn frame_warp_stays_off_and_its_reach_is_a_live_picture_option() {
-        use crate::settings::{Page, SETTINGS, Target, When};
+        use super::{Page, SETTINGS, Target, When};
         let warp = SETTINGS.iter().find(|s| s.key == "frame_warp").unwrap();
         assert_eq!(warp.page, Page::Picture);
         assert_eq!(warp.target.layer_default(), Some("off"));
@@ -1337,7 +1482,7 @@ mod traced_tests {
 
     #[test]
     fn rain_fix_is_a_live_switch_that_follows_its_variable_by_default() {
-        use crate::settings::{Page, SETTINGS, Target, When};
+        use super::{Page, SETTINGS, Target, When};
         let def = SETTINGS.iter().find(|s| s.key == "rain_fix").unwrap();
         assert_eq!(def.page, Page::Picture);
         assert_eq!(def.target, Target::RainFix);
@@ -1350,7 +1495,7 @@ mod traced_tests {
 
     #[test]
     fn resolution_offers_5k2k_ultrawide() {
-        use crate::settings::{SETTINGS, size, validate_output_size};
+        use super::{SETTINGS, size, validate_output_size};
         let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         let at = res.choices.iter().position(|c| c.text == "5120x2160").expect("5120x2160 offered");
         assert_eq!(res.choices[at].value, size(5120, 2160));
@@ -1363,7 +1508,7 @@ mod traced_tests {
 
     #[test]
     fn nofilter_rows_are_four_live_switches_off_by_default_one_bit_each() {
-        use crate::settings::{NOFILTER_ALL, Page, SETTINGS, Target, When};
+        use super::{NOFILTER_ALL, Page, SETTINGS, Target, When};
         let rows: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::NoFilter(_))).collect();
         let keys: Vec<_> = rows.iter().map(|s| s.key).collect();
         assert_eq!(keys, ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"]);

@@ -83,6 +83,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &[
                     "gamma",
                     "exposure",
+                    "hdr_peak_brightness",
+                    "hdr_black_level",
+                    "hdr_brightness",
+                    "hdr_paper_white",
+                    "hdr_tone_map",
+                    "hdr_scene_white",
+                    "hdr_ui_white",
+                    "hdr_black_floor",
                     "color_preset",
                     "color_temperature",
                     "color_tint",
@@ -863,7 +871,7 @@ fn view(s: &State) -> View {
                     let running = if opt.wanted != opt.running && !soon {
                         larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
                     } else {
-                        super::ours_status(opt.def.target)
+                        super::ours_status(opt.def)
                     };
                     // A line after a tab: plain help under the pink note, in white.
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));

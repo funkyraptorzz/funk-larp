@@ -1225,7 +1225,9 @@ extern "system" fn present(
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
         }
     }
-    crate::capture::frame_drew(frame, crate::draw::drawn());
+    let total_draws = crate::draw::drawn();
+    crate::hdr::presented(total_draws);
+    crate::capture::frame_drew(frame, total_draws);
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
