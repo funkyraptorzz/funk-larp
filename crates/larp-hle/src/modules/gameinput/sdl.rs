@@ -21,12 +21,20 @@
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
+//!
+//! SDL names face buttons by position (south is Xbox A). A pad SDL knows has
+//! the Switch's printed letters (its south button labelled B: Switch Pro,
+//! Joy-Cons, 8BitDo pads in Switch mode) is read by those letters instead
+//! ([`SWITCH_BUTTONS`]): east is A, south B, north X, west Y, so the button
+//! printed A is the title's A. `LARP_PROMPTS=switch` reads every pad but a
+//! PlayStation one that way, for Switch-lettered pads SDL does not know;
+//! `LARP_PROMPTS=xbox` reads every pad by position, as SDL names them.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -78,6 +86,83 @@ const BUTTONS: [(c_int, u32); 15] = [
     (14, RIGHT),
     (20, VIEW), // touchpad click
 ];
+
+/// [`BUTTONS`] with the Switch face layout: the east button is A, south B,
+/// north X and west Y.
+const SWITCH_BUTTONS: [(c_int, u32); 15] = {
+    let mut buttons = BUTTONS;
+    buttons[0].1 = B; // south
+    buttons[1].1 = A; // east
+    buttons[2].1 = Y; // west
+    buttons[3].1 = X; // north
+    buttons
+};
+
+/// The face layout `LARP_PROMPTS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutAsked {
+    /// Unset and every other value: each pad's own ([`switch_labels`]).
+    ByPad,
+    /// `switch`: [`SWITCH_BUTTONS`] for every pad but PlayStation ones.
+    Switch,
+    /// `xbox`: [`BUTTONS`], by position, for every pad.
+    Positional,
+}
+
+/// A `LARP_PROMPTS` value's [`LayoutAsked`] (case and surrounding
+/// whitespace ignored, as `larp_core::switch` reads words).
+fn layout_asked(value: Option<&OsStr>) -> LayoutAsked {
+    let Some(value) = value else { return LayoutAsked::ByPad };
+    let value = value.to_string_lossy();
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("switch") {
+        LayoutAsked::Switch
+    } else if value.eq_ignore_ascii_case("xbox") {
+        LayoutAsked::Positional
+    } else {
+        LayoutAsked::ByPad
+    }
+}
+
+/// [`layout_asked`] of the environment's `LARP_PROMPTS` (read once).
+fn env_layout() -> LayoutAsked {
+    static ASKED: LazyLock<LayoutAsked> = LazyLock::new(|| {
+        let asked = layout_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        match asked {
+            LayoutAsked::Switch => tracing::info!(
+                "host pads: Switch face layout for every pad but PlayStation ones (LARP_PROMPTS=switch)"
+            ),
+            LayoutAsked::Positional => {
+                tracing::info!("host pads: face buttons by position for every pad (LARP_PROMPTS=xbox)")
+            }
+            LayoutAsked::ByPad => {}
+        }
+        asked
+    });
+    *ASKED
+}
+
+/// `SDL_GamepadButtonLabel` B.
+const LABEL_B: c_int = 2;
+
+/// Whether SDL knows the pad's face buttons carry the Switch's letters: its
+/// south button is labelled B, or its type (`SDL_GamepadType`) is the Switch
+/// Pro Controller or a Joy-Con (`7..=10`).
+fn switch_labels(mapped_type: c_int, south_label: c_int) -> bool {
+    south_label == LABEL_B || matches!(mapped_type, 7..=10)
+}
+
+/// Whether a pad is read with [`SWITCH_BUTTONS`]: as `LARP_PROMPTS` asks,
+/// else when it has the Switch's letters; never a PlayStation one, whose
+/// symbols have no letters to follow.
+fn switch_layout(kind: PadKind, labels: bool, asked: LayoutAsked) -> bool {
+    kind != PadKind::PlayStation
+        && match asked {
+            LayoutAsked::ByPad => labels,
+            LayoutAsked::Switch => true,
+            LayoutAsked::Positional => false,
+        }
+}
 
 const SONY_VID: u16 = 0x054C;
 const GENERIC_PS_VID_PIDS: &[(u16, u16)] = &[
@@ -142,7 +227,9 @@ fn classify_pad_fields(
     }
 }
 
-fn classify_sdl_pad(api: &Api, gamepad: Gamepad, name: &str) -> PadKind {
+/// The pad's kind, and whether SDL knows it has the Switch's letters
+/// ([`switch_labels`]).
+fn classify_sdl_pad(api: &Api, gamepad: Gamepad, name: &str) -> (PadKind, bool) {
     // SAFETY: `gamepad` is an open SDL3 gamepad handle on the SDL thread.
     let (mapped, real, south_label, touchpads, vendor, product, joy_name, mapping) = unsafe {
         let joy = api
@@ -175,7 +262,7 @@ fn classify_sdl_pad(api: &Api, gamepad: Gamepad, name: &str) -> PadKind {
             mapping,
         )
     };
-    classify_pad_fields(
+    let kind = classify_pad_fields(
         mapped,
         real,
         south_label,
@@ -185,7 +272,8 @@ fn classify_sdl_pad(api: &Api, gamepad: Gamepad, name: &str) -> PadKind {
         name,
         &joy_name,
         &mapping,
-    )
+    );
+    (kind, switch_labels(mapped, south_label))
 }
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -465,6 +553,8 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     kind: PadKind,
+    /// [`BUTTONS`] or [`SWITCH_BUTTONS`], chosen when it connected.
+    buttons: &'static [(c_int, u32)],
     is_dualsense: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
@@ -509,19 +599,19 @@ struct Raw {
     axes: [i16; AXES],
 }
 
-fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
-    BUTTONS
+fn buttons_from(table: &[(c_int, u32)], mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    table
         .iter()
         .filter(|&&(button, _)| pressed(button))
         .fold(0, |all, (_, bit)| all | bit)
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    fn read(api: &Api, gamepad: Gamepad, table: &[(c_int, u32)]) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
+                buttons: buttons_from(table, |button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -662,21 +752,25 @@ impl Thread<'_> {
             };
             let is_dualsense = super::playstation::Sony::of(vendor, product)
                 == Some(super::playstation::Sony::DualSense);
-            let kind = classify_sdl_pad(&self.api, gamepad, &name);
+            let (kind, labels) = classify_sdl_pad(&self.api, gamepad, &name);
+            let switch = switch_layout(kind, labels, env_layout());
+            let buttons: &'static [(c_int, u32)] = if switch { &SWITCH_BUTTONS } else { &BUTTONS };
             tracing::info!(
                 slot,
                 ?kind,
+                layout = if switch { "switch" } else { "positional" },
                 vendor = format_args!("{vendor:#06x}"),
                 product = format_args!("{product:#06x}"),
                 dualsense_triggers = is_dualsense && super::playstation::enabled(),
                 "host pads: connected: {name}"
             );
-            let raw = Raw::read(&self.api, gamepad);
+            let raw = Raw::read(&self.api, gamepad, buttons);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 kind,
+                buttons,
                 is_dualsense,
                 raw,
                 rumble: None,
@@ -699,7 +793,7 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.buttons);
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -854,15 +948,15 @@ mod tests {
         const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
         const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
 
-        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
-        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
+        assert_eq!(buttons_from(&BUTTONS, |b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(&BUTTONS, |b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
         assert_eq!(
-            buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
+            buttons_from(&BUTTONS, |b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
             VIEW
         );
 
         let raw = Raw {
-            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
+            buttons: buttons_from(&BUTTONS, |b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
             axes: [0; AXES],
         };
         assert_eq!(raw.state().buttons, VIEW);
@@ -873,8 +967,69 @@ mod tests {
     #[test]
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
-        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+        for table in [&BUTTONS, &SWITCH_BUTTONS] {
+            assert_eq!(buttons_from(table, |b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
+        }
+        assert_eq!(buttons_from(&BUTTONS, |b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn switch_layout_swaps_only_the_face_buttons() {
+        assert_eq!(SWITCH_BUTTONS[..4], [(0, B), (1, A), (2, Y), (3, X)]);
+        assert_eq!(SWITCH_BUTTONS[4..], BUTTONS[4..]);
+        // The button printed A (east) is the title's A; printed B (south) its B.
+        assert_eq!(buttons_from(&SWITCH_BUTTONS, |b| b == 1), A);
+        assert_eq!(buttons_from(&SWITCH_BUTTONS, |b| b == 0), B);
+        assert_eq!(buttons_from(&SWITCH_BUTTONS, |b| b == 3), X);
+        assert_eq!(buttons_from(&SWITCH_BUTTONS, |b| b == 2), Y);
+    }
+
+    #[test]
+    fn prompts_values_ask_for_their_layout() {
+        let asked = |v: &str| layout_asked(Some(OsStr::new(v)));
+        assert_eq!(layout_asked(None), LayoutAsked::ByPad);
+        for v in ["switch", "Switch", " SWITCH\r"] {
+            assert_eq!(asked(v), LayoutAsked::Switch, "{v:?}");
+        }
+        for v in ["xbox", "XBOX", " Xbox "] {
+            assert_eq!(asked(v), LayoutAsked::Positional, "{v:?}");
+        }
+        for v in ["", "auto", "playstation", "keys", "switch2", "nintendo"] {
+            assert_eq!(asked(v), LayoutAsked::ByPad, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn switch_lettered_pads_are_found_without_being_asked() {
+        // South labelled B, whatever the type (an 8BitDo pad in Switch mode,
+        // a mapping with a Switch face).
+        assert!(switch_labels(1, LABEL_B));
+        // Switch Pro, left, right and paired Joy-Cons, label not read.
+        for ty in 7..=10 {
+            assert!(switch_labels(ty, 0), "type {ty}");
+        }
+        // Xbox (A), PlayStation (Cross) and unknown labels; Xbox and PS types.
+        for (ty, label) in [(1, 1), (3, 1), (5, 5), (1, 0), (0, 0)] {
+            assert!(!switch_labels(ty, label), "type {ty}, label {label}");
+        }
+    }
+
+    #[test]
+    fn switch_layout_follows_the_pad_unless_asked_and_never_on_playstation() {
+        use LayoutAsked::{ByPad, Positional, Switch};
+        use PadKind::{PlayStation as Ps, Xbox as Xb};
+        // (kind, Switch letters, LARP_PROMPTS) -> read by printed letter
+        let cases = [
+            (Xb, true, ByPad, true),        // Switch pad, auto: found by its letters
+            (Xb, false, ByPad, false),      // Xbox pad, auto: positional
+            (Xb, false, Switch, true),      // pad SDL does not know, forced
+            (Xb, true, Positional, false),  // Switch pad, xbox: by position, as before
+            (Ps, false, Switch, false),     // PlayStation pad, forced: never
+            (Ps, true, Switch, false),      // PlayStation, whatever SDL says
+        ];
+        for (kind, labels, asked, want) in cases {
+            assert_eq!(switch_layout(kind, labels, asked), want, "{kind:?} {labels} {asked:?}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Windows Launcher Templates (KB+M, Xbox, PlayStation)
+# Windows Launcher Templates (KB+M, Xbox, PlayStation, Switch)
 
 Ready-to-use, pure-ASCII `.bat` launchers for the root of a LarpCity `Larp\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
 
@@ -18,6 +18,7 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 | `3-Play-SeriesS-KBM.bat` / `3-Play-SeriesX-KBM.bat` | Series S / X | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | Direct 1:1 mouse (`LARP_MOUSE_CAMERA=direct`), `LARP_KEYBOARD_DRIVING=1`, `LARP_VEHICLE_AUTO_CENTER=0`, uses `controls.ini` |
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
+| `6-Play-SeriesS-Gamepad-Switch.bat` / `6-Play-SeriesX-Gamepad-Switch.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox letters, A/B and X/Y swapped on every non-PlayStation pad (`LARP_PROMPTS=switch`) | Switch-lettered pads SDL does not recognise (e.g. 8BitDo in X-input/D-input mode; Switch Pro, Joy-Cons and 8BitDo in Switch mode are read by printed letter with any launcher but the `4-Play-*-Gamepad-Xbox` ones, which read every pad by position); needs `bin\SDL3.dll` ([controls guide](../controls-and-input.md#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads)) |
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 
