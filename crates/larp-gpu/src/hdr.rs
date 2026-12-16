@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
+    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::core::{Interface, w};
@@ -341,13 +342,43 @@ pub mod refresh {
     }
 }
 
+/// Prefer the first HDR10 output across all adapters, including integrated graphics.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    let mut all = Vec::new();
+    // SAFETY: DXGI calls on interfaces we own.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        for a in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+            for o in 0.. {
+                let Ok(output) = adapter.EnumOutputs(o) else { break };
+                all.extend(output.cast::<IDXGIOutput6>().ok().and_then(|o6| o6.GetDesc1().ok()));
+            }
+        }
+    }
+    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    Some(all[picked])
+}
+
+fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
+    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+}
+
+/// BT.2020 primaries, D65 white and the display's own luminance limits.
+fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    // Chromaticities in units of 0.00002.
+    let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
+    let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: xy(0.708, 0.292),
+        GreenPrimary: xy(0.170, 0.797),
+        BluePrimary: xy(0.131, 0.046),
+        WhitePoint: xy(0.3127, 0.3290),
+        MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
+        // In units of 0.0001 nits.
+        MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
+        MaxContentLightLevel: nits(max),
+        MaxFrameAverageLightLevel: nits(max_full),
     }
 }
 
@@ -418,6 +449,21 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
+            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+                let m = metadata(info);
+                // SAFETY: the C layout contains only contiguous u16 and u32 fields.
+                // The metadata stays alive through the call.
+                let set = unsafe {
+                    let bytes = std::slice::from_raw_parts(
+                        std::ptr::from_ref(&m).cast::<u8>(),
+                        std::mem::size_of_val(&m),
+                    );
+                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+                };
+                if let Err(e) = set {
+                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
+                }
+            }
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
@@ -734,6 +780,22 @@ pub(crate) fn renodx_constants() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_hdr_display_is_picked_before_the_first() {
+        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
+        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
+        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    }
+
+    #[test]
+    fn metadata_is_bt2020_d65_at_the_display_peak() {
+        let m = metadata([0.005, 1000.0, 600.0]);
+        assert_eq!(m.RedPrimary, [35400, 14600]);
+        assert_eq!(m.WhitePoint, [15635, 16450]);
+        assert_eq!((m.MaxMasteringLuminance, m.MinMasteringLuminance), (1000, 50));
+        assert_eq!((m.MaxContentLightLevel, m.MaxFrameAverageLightLevel), (1000, 600));
+    }
 
     #[test]
     fn renodx_is_off_unless_asked_for() {
