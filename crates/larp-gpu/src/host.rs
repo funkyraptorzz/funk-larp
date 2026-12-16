@@ -3029,6 +3029,7 @@ fn require_shader_caps(device: &ID3D12Device) {
             if cfg!(test) {
                 panic!("host device missing required shader capabilities");
             }
+            larp_core::logging::flush();
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
@@ -3245,6 +3246,7 @@ fn require_ray_queries(device: &ID3D12Device) {
             if cfg!(test) {
                 panic!("host device below DXR tier 1.0");
             }
+            larp_core::logging::flush();
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }

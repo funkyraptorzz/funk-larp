@@ -3706,6 +3706,7 @@ fn watch() {
 fn guard_failed(reason: std::fmt::Arguments<'_>) -> ! {
     if preload_run() {
         tracing::error!("{reason}");
+        larp_core::logging::flush();
         std::process::exit(PRELOAD_FAILED);
     }
     crate::host::fail(reason)
@@ -4296,6 +4297,7 @@ fn preload_done(made: u64) {
             "pipelines: preload NOT complete, check compiler faults and blob writer status"
         ),
     }
+    larp_core::logging::flush();
     std::process::exit(preload_exit_code(outcome));
 }
 
