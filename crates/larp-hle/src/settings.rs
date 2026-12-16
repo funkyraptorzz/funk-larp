@@ -77,6 +77,9 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        if self.def.key == "rt_local_shadows" && rt_local_booted_off() {
+            return When::Start("started off: their pool is made once, at boot");
+        }
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
@@ -180,6 +183,21 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// `rt_local_shadows` as the title's first apply left it ([`rt_local_boot`]; `0`: not applied
+/// yet). The title makes the shadows' pool once, at boot: one slot when they start off, 33 when
+/// on. Turned on later in the run, its job reads past that one slot and the process dies
+/// (sov87's larp-rt-ultra guide), so a change from off waits for the next start.
+static RT_LOCAL_BOOT: AtomicU32 = AtomicU32::new(0);
+
+/// [`RT_LOCAL_BOOT`] for the value the title's first apply makes current: `1` off, `2` on.
+fn rt_local_boot(value: f64) -> u32 {
+    if value <= 0.0 { 1 } else { 2 }
+}
+
+/// `rt_local_shadows` started off in this run: turning it on waits for the next start.
+fn rt_local_booted_off() -> bool {
+    RT_LOCAL_BOOT.load(Ordering::Relaxed) == 1
+}
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -1325,6 +1343,9 @@ pub unsafe fn applying(block: *mut u8) {
         } else {
             was
         };
+        if first && o.def.key == "rt_local_shadows" {
+            RT_LOCAL_BOOT.store(rt_local_boot(o.written().unwrap_or(was)), Ordering::Relaxed);
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -1531,6 +1552,10 @@ unsafe fn hand_over(manager: usize) {
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
+            if o.def.key == "rt_local_shadows" && v > 0.0 && rt_local_booted_off() {
+                println!("settings       rt_local_shadows: on at the next start (it started off; its pool is made once, at boot)");
+                continue;
+            }
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -1668,6 +1693,17 @@ mod tests {
             SETTINGS.iter().all(|s| s.key != "lod_scale"),
             "the old key is back as an option"
         );
+    }
+
+    #[test]
+    fn rt_local_shadows_boot_state_is_off_only_at_low() {
+        // `1`: started off, a later change to on waits for the next start (its one-slot pool).
+        assert_eq!(super::rt_local_boot(0.0), 1);
+        assert_eq!(super::rt_local_boot(-1.0), 1);
+        // `2`: started on (the title's medium, high and ultra all make the 33-slot pool).
+        for on in [1.0, 2.0, 3.0] {
+            assert_eq!(super::rt_local_boot(on), 2, "{on}");
+        }
     }
 
     #[test]

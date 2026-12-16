@@ -371,6 +371,9 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// The ray-tracing structures' levels and the title's hidden fifth (`ultra+`: full-detail meshes and
+/// 16/16 slices; its case in the title is bounds-safe: sov87's larp-rt-ultra guide).
+const QUALITY_BVH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
 
 // Ray-traced and see-through shadows: the title does not tell all four of its
 // levels apart (a static trace of build 1.0.2.1's settings code, from
@@ -1243,7 +1246,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "No effect found (the title has no reader of it): Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "No effect found (the title has no reader of it): Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures. Ultra+: the title's hidden PC level (full-detail meshes; more card memory).", 0x4f8, Kind::I32, QUALITY_BVH, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_texture_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1277,7 +1280,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "No effect found (the title has no reader of it): Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun. Full: the title's medium, high and ultra, which do the same.", 0x588, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Full: the title's medium, high and ultra, which do the same.", 0x58c, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Full: the title's medium, high and ultra, which do the same. Started at low, turning them on takes effect at the next start: their pool is made once, at boot.", 0x58c, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of the shadows of see-through surfaces, as a part of the full one.", 0x59c, Kind::I32, SEE_THROUGH_SIZES, When::Now),
@@ -1358,7 +1361,8 @@ mod renamed_tests {
 #[cfg(test)]
 mod traced_tests {
     use super::{
-        FORMER_LEVELS, Kind, QUALITY, SETTINGS, Setting, Target, UNREAD_KEYS, When, former_levels, is_unread,
+        FORMER_LEVELS, Kind, QUALITY, QUALITY_BVH, SETTINGS, Setting, Target, UNREAD_KEYS, When, former_levels,
+        is_unread,
     };
 
     fn option(key: &str) -> &'static Setting {
@@ -1400,6 +1404,16 @@ mod traced_tests {
         assert_eq!(of("rt_local_shadows", 3.0), Some("full"));
         assert_eq!(of("rt_local_shadows", 7.0), None);
         assert_eq!(of("tree_quality", 4.0), None);
+    }
+
+    #[test]
+    fn the_structure_quality_offers_the_titles_hidden_ultra_plus() {
+        assert_eq!(option("bvh_quality").choices, QUALITY_BVH);
+        assert_eq!(&QUALITY_BVH[..QUALITY.len()], QUALITY);
+        assert_eq!(offered("bvh_quality").last(), Some(&("ultra+", 4.0)));
+        let named = option("bvh_quality").choice_named("Ultra+").map(|i| option("bvh_quality").choices[i].value);
+        assert_eq!(named, Some(4.0));
+        assert_eq!(option("bvh_quality").choice_of(4.0).map(|i| option("bvh_quality").choices[i].text), Some("ultra+"));
     }
 
     #[test]
