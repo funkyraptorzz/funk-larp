@@ -2004,11 +2004,19 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    resolved_input(list, resource, crate::resource::alias_of(resource))
+}
+
+fn resolved_input<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+    source: Option<This>,
+) -> Option<&'a ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = source.is_some_and(|source| crate::texture::alias(list, resource, source));
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
@@ -2036,6 +2044,56 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     }
     crate::list::uses(list, resource, UNORDERED_ACCESS);
     crate::resource::host_resource(resource)
+}
+
+// Adapted from ZerefDragnee1l's LarpCity #1558 (via VODKA 0585b408). The title
+// can leave the reactive mask in its producer's UAV layout. input() tracks
+// use, while transitions on title textures must be recorded as enhanced barriers.
+const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+const MASK_OFFSET: usize = 0xD8;
+const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(MASK_STATE == 0x100);
+
+/// RR and its SR fallback borrow the same title texture. Restore the
+/// producer's layout once, including on a failed fallback's early return.
+struct RestoreMask<F: Fn(u32, u32)> {
+    transition: F,
+    before: u32,
+}
+
+impl<F: Fn(u32, u32)> Drop for RestoreMask<F> {
+    fn drop(&mut self) {
+        (self.transition)(MASK_READ, self.before);
+    }
+}
+
+fn reactive_input<T, F: Fn(u32, u32)>(
+    state: Option<u32>,
+    placed_alias: bool,
+    transition: F,
+    input: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<RestoreMask<F>>) {
+    let Some(state) = state else { return (None, None) };
+    let Some(before) = crate::ffx::texture_legacy_state(state) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+            );
+        }
+        return (None, None);
+    };
+    // For a format alias the input path copies into an untracked placed
+    // texture in COMMON. The producer layout does not describe that copy.
+    let restore = (!placed_alias && before & MASK_READ == 0).then(|| {
+        transition(before, MASK_READ);
+        RestoreMask { transition, before }
+    });
+    match input() {
+        Some(resource) => (Some(resource), restore),
+        None => (None, None), // drop any restore guard before returning
+    }
 }
 
 /// What the card's time in the feature's making and evaluation goes under
@@ -2066,7 +2124,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let reactive = resource(0xD8);
+    let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -2162,7 +2220,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
-        let reactive = input(list, reactive);
+        let mask_state = (!title_mask.is_null() && crate::resource::host_side(title_mask).is_some())
+            .then(|| read::<u32>(desc, MASK_STATE));
+        let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+        let (reactive, restore_mask) = reactive_input(
+            mask_state,
+            mask_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+        );
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2315,6 +2381,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        drop(restore_mask);
         if code == FFX_OK {
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
@@ -2567,5 +2634,94 @@ mod nan_guard_tests {
         assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
         assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
         assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+    }
+}
+
+#[cfg(test)]
+mod reactive_mask_tests {
+    #[test]
+    fn reactive_mask_missing_or_invalid_does_not_bind_or_transition() {
+        // None covers a null resource or absent host copy. The unsupported
+        // state must not accidentally turn into COMMON.
+        for state in [None, Some(0), Some(1 << 7), Some(1 << 6), Some(0x8000_0004), Some(2 | 4)] {
+            let (input, restore) = super::reactive_input::<u32, _>(
+                state,
+                false,
+                |_, _| panic!("unexpected barrier"),
+                || panic!("unexpected input"),
+            );
+            assert_eq!(input, None);
+            assert!(restore.is_none());
+        }
+    }
+
+    #[test]
+    fn reactive_mask_alias_keeps_the_copy_destination_in_common() {
+        let (input, restore) = super::reactive_input(
+            Some(crate::ffx::STATE_UNORDERED_ACCESS),
+            true,
+            |_, _| panic!("producer state does not apply to the alias"),
+            || Some(7),
+        );
+        assert_eq!(input, Some(7));
+        assert!(restore.is_none());
+    }
+
+    #[test]
+    fn reactive_mask_compute_read_needs_no_transition() {
+        for state in [4, 4 | 8, 4 | 16] {
+            let (input, restore) = super::reactive_input(
+                Some(state),
+                false,
+                |_, _| panic!("unexpected barrier"),
+                || Some(7),
+            );
+            assert_eq!(input, Some(7));
+            assert!(restore.is_none());
+        }
+    }
+
+    #[test]
+    fn reactive_mask_scopes_both_evaluations_and_restores_on_early_exit() {
+        use std::cell::RefCell;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Step { Barrier(u32, u32), Lookup, Rr, Sr }
+        use Step::*;
+        for (state, before) in [(1, 0), (2, 8), (8, 0x80), (16, 0x800), (32, 0x400), (256, 4), (512, 0x10)] {
+            for (found, rr_ok, sr_ready) in [(false, false, false), (true, true, false), (true, false, false), (true, false, true)] {
+                let trace = RefCell::new(Vec::new());
+                let execute = || {
+                    let (input, restore) = super::reactive_input(
+                        Some(state),
+                        false,
+                        |from, to| trace.borrow_mut().push(Barrier(from, to)),
+                        || {
+                            trace.borrow_mut().push(Lookup);
+                            found.then_some(7)
+                        },
+                    );
+                    if !found {
+                        assert_eq!(input, None);
+                        assert!(restore.is_none());
+                        return;
+                    }
+                    assert_eq!(input, Some(7));
+                    trace.borrow_mut().push(Rr);
+                    if !rr_ok {
+                        if !sr_ready {
+                            return; // failure to create the fallback feature
+                        }
+                        trace.borrow_mut().push(Sr);
+                    }
+                    drop(restore);
+                };
+                execute();
+                let mut expected = vec![Barrier(before, 0x40), Lookup];
+                if found { expected.push(Rr); }
+                if sr_ready { expected.push(Sr); }
+                expected.push(Barrier(0x40, before));
+                assert_eq!(trace.into_inner(), expected);
+            }
+        }
     }
 }
