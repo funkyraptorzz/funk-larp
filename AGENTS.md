@@ -1,6 +1,16 @@
-# AGENTS.md — Contributor & AI Agent Rules for `larpcity/larp`
+# AGENTS.md — Contributor & AI Agent Rules for FUNK 2 (`funk-larp` / `larpcity/larp`)
 
-Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
+## 0. FUNK 2 Fork Rules (READ FIRST)
+- **Git remotes:** ALWAYS push ONLY to `funk` (`https://github.com/funkyraptorzz/funk-larp.git`, branch `feat/v1.6-dev` -> `funk/main`). **NEVER** push to `origin` (`gamingwithhomie/larp.git`).
+- **GitHub releases:** NEVER create or publish a GitHub release without Finn's explicit approval.
+- **Release build flags (mandatory):** Build `larp.exe` with `RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+crt-static --remap-path-prefix=C:\Users\finn=."` and verify 0 `VCRUNTIME`/`MSVCP`/`UCRTBASE` PE imports before shipping.
+- **Protected paths (NEVER touch):** `crates/larp-hle/src/modules/dstorage/store.rs` and `C:\Users\finn\Desktop\GTA6\GIMMZXY\Gimzzy-Larp\cache\`.
+- **Launcher repo:** Tauri v2 Funk 2 Launcher lives in `C:\Users\finn\.gemini\antigravity\scratch\funk-launcher-worktree` (branch `feat/funk-launcher`, remote `funk`).
+- **`launch-funk.ps1` note:** Line 137 clears inherited `env:LARP_*` variables at launch, so permanent behavior changes must live in Rust defaults or `options.ini`, not wrapper `.cmd` env vars.
+- **Shell:** Windows PowerShell 5.1 (no `&&`/`||`, use `;` and check `$LASTEXITCODE`; do not set `$ErrorActionPreference = 'Stop'` around `cargo` since cargo writes progress to stderr).
+- **Token hygiene:** Keep agent responses concise and file:line specific — no essays.
+
+Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, OpenCode, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
 ## 1. Hard Invariants (Never Violate)
 - **PR #376 PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
