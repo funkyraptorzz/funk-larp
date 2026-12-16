@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -1106,6 +1106,10 @@ impl Hub {
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
+            PADS_SEEN.store(
+                pads_seen(pads.iter().zip(&kinds).filter(|(p, _)| p.is_some()).map(|(_, &k)| k)),
+                Ordering::Relaxed,
+            );
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1281,12 +1285,62 @@ impl State {
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(sdl) => {
+            BACKEND.store(BACKEND_SDL, Ordering::Relaxed);
+            sdl
+        }
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            BACKEND.store(BACKEND_XINPUT, Ordering::Relaxed);
+            *lock(&BACKEND_WHY) = why;
             Box::new(host::Host::default())
         }
     }
+}
+
+/// Which host backend reads the pads (F10 -> Controls -> Input backend).
+static BACKEND: AtomicU8 = AtomicU8::new(BACKEND_NONE);
+/// Why SDL did not start, when XInput reads the pads.
+static BACKEND_WHY: Mutex<String> = Mutex::new(String::new());
+const BACKEND_NONE: u8 = 0;
+const BACKEND_SDL: u8 = 1;
+const BACKEND_XINPUT: u8 = 2;
+/// The pads the last poll saw: Xbox-style ones in the low byte, PlayStation
+/// ones in the next (one store a poll).
+static PADS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn pads_seen(present: impl Iterator<Item = PadKind>) -> u32 {
+    present.fold(0, |seen, kind| match kind {
+        PadKind::Xbox => seen + 1,
+        PadKind::PlayStation => seen + (1 << 8),
+    })
+}
+
+fn backend_text(backend: u8, why: &str, seen: u32) -> String {
+    let (xbox, playstation) = (seen & 0xFF, (seen >> 8) & 0xFF);
+    let pads = match (xbox, playstation) {
+        (0, 0) => "no pad".to_owned(),
+        (x, 0) => format!("{x} Xbox-style pad{}", if x == 1 { "" } else { "s" }),
+        (0, p) => format!("{p} PlayStation pad{}", if p == 1 { "" } else { "s" }),
+        (x, p) => format!("{x} Xbox-style + {p} PlayStation"),
+    };
+    match backend {
+        BACKEND_SDL => format!("SDL3, {pads}"),
+        BACKEND_XINPUT if why.is_empty() => format!("XInput, {pads}"),
+        BACKEND_XINPUT => format!("XInput (no SDL3), {pads}"),
+        _ => "not started yet".to_owned(),
+    }
+}
+
+/// What reads the host's pads and what it sees: for the settings menu and
+/// bug reports (`SDL3, 1 PlayStation pad`; `XInput (no SDL3), no pad`).
+pub fn backend_status() -> String {
+    backend_text(BACKEND.load(Ordering::Relaxed), &lock(&BACKEND_WHY), PADS_SEEN.load(Ordering::Relaxed))
+}
+
+/// Why SDL3 did not start, when XInput reads the pads (empty otherwise).
+pub fn backend_fallback_reason() -> String {
+    lock(&BACKEND_WHY).clone()
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
@@ -2383,5 +2437,22 @@ mod prompt_tracker_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::{BACKEND_NONE, BACKEND_SDL, BACKEND_XINPUT, PadKind, backend_text, pads_seen};
+
+    #[test]
+    fn the_backend_line_says_what_reads_the_pads_and_what_it_sees() {
+        let none = pads_seen(std::iter::empty());
+        let ds = pads_seen([PadKind::PlayStation].into_iter());
+        let mixed = pads_seen([PadKind::Xbox, PadKind::PlayStation, PadKind::Xbox].into_iter());
+        assert_eq!(backend_text(BACKEND_NONE, "", none), "not started yet");
+        assert_eq!(backend_text(BACKEND_SDL, "", ds), "SDL3, 1 PlayStation pad");
+        assert_eq!(backend_text(BACKEND_SDL, "", mixed), "SDL3, 2 Xbox-style + 1 PlayStation");
+        assert_eq!(backend_text(BACKEND_XINPUT, "no SDL3.dll", none), "XInput (no SDL3), no pad");
+        assert_eq!(backend_text(BACKEND_XINPUT, "", pads_seen([PadKind::Xbox].into_iter())), "XInput, 1 Xbox-style pad");
     }
 }

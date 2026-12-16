@@ -517,6 +517,7 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
@@ -1317,6 +1318,19 @@ mod traced_tests {
         for choice in reach.choices {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
+    }
+
+    #[test]
+    fn resolution_offers_5k2k_ultrawide() {
+        use crate::settings::{SETTINGS, size, validate_output_size};
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let at = res.choices.iter().position(|c| c.text == "5120x2160").expect("5120x2160 offered");
+        assert_eq!(res.choices[at].value, size(5120, 2160));
+        assert_eq!(validate_output_size(5120, 2160), Ok((5120, 2160)));
+        let mut texts: Vec<_> = res.choices.iter().map(|c| c.text).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len(), res.choices.len(), "no preset twice");
     }
 
     #[test]

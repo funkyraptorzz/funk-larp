@@ -191,6 +191,11 @@ const SENS_STEPS: &[f32] = &[
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
     Profile,
+    /// Controller mode (`controls` start option, `LARP_CONTROLS`): auto, mouse &
+    /// keyboard, or pad. Apart from the prompt style.
+    InputMode,
+    /// What reads the pads and what it sees (read-only).
+    Backend,
     Enabled,
     Sensitivity,
     InvertY,
@@ -204,6 +209,8 @@ enum ControlRow {
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::Profile,
+        ControlRow::InputMode,
+        ControlRow::Backend,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
         ControlRow::InvertY,
@@ -746,13 +753,17 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::KeyboardDriving
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
+        ControlRow::InputMode => input_mode_start().map_or(0, |i| super::extra::STARTS[i].values.len()),
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
+        ControlRow::Backend => 0,
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
     match row {
+        ControlRow::InputMode => input_mode_start().map_or(0, |i| super::extra::current(s, i)),
+        ControlRow::Backend => 0,
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
             .position(|&p| p == mouse::profile())
@@ -772,8 +783,27 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
+/// The `controls` start option (`super::extra::STARTS`).
+fn input_mode_start() -> Option<usize> {
+    super::extra::start("controls")
+}
+
+/// The controller mode this run reads (`mouse::controls_mode`, fixed at the
+/// start), as the `controls` option keeps it.
+fn running_input_mode() -> &'static str {
+    match mouse::controls_mode() {
+        mouse::ControlsMode::Auto => "auto",
+        mouse::ControlsMode::Mnk => "mnk",
+        mouse::ControlsMode::Pad => "pad",
+    }
+}
+
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::InputMode => input_mode_start()
+            .and_then(|i| super::extra::STARTS[i].values.get(idx))
+            .map_or_else(String::new, |&(_, name)| super::extra::name(name).to_owned()),
+        ControlRow::Backend => String::new(),
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -808,6 +838,20 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::InputMode => {
+            let Some(i) = input_mode_start() else { return };
+            if idx == super::extra::current(s, i) {
+                return;
+            }
+            super::extra::set(s, i, idx);
+            let value = super::extra::STARTS[i].values[idx.min(super::extra::STARTS[i].values.len() - 1)];
+            s.menu.note = Some(format!(
+                "Controller mode -> {} at the next start (prompt style is its own row).",
+                super::extra::name(value.1)
+            ));
+            return;
+        }
+        ControlRow::Backend => return,
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
             if p == mouse::profile() {
@@ -951,6 +995,17 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match cur {
+            ControlRow::Backend => {
+                let why = crate::modules::gameinput::backend_fallback_reason();
+                s.menu.note = Some(if why.is_empty() {
+                    crate::modules::gameinput::backend_status()
+                } else {
+                    format!("SDL3 not used: {why}")
+                });
+            }
+            ControlRow::InputMode if input_mode_start().is_some_and(super::extra::fixed) => {
+                s.menu.note = Some("Fixed by LARP_CONTROLS in the environment: not changed here.".to_owned());
+            }
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
                     "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
@@ -967,7 +1022,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             _ => {
-                s.menu.edit = Some(control_current_edit_idx(cur));
+                s.menu.edit = Some(control_current_edit_idx(s, cur));
             }
         }
     } else if act & BACK != 0 {
@@ -1134,9 +1189,38 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn control_row_info(s: &State, item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::InputMode => {
+            let (value, tag) = match input_mode_start() {
+                Some(i) => {
+                    let o = &super::extra::STARTS[i];
+                    let (kept, name) = o.values[super::extra::current(s, i).min(o.values.len() - 1)];
+                    let tag = if super::extra::fixed(i) {
+                        "env"
+                    } else if kept != running_input_mode() {
+                        "restart"
+                    } else {
+                        "start"
+                    };
+                    (super::extra::name(name).to_owned(), tag)
+                }
+                None => (running_input_mode().to_owned(), "start"),
+            };
+            (
+                "Controller mode",
+                value,
+                tag,
+                "Preferred input: auto, mouse & keyboard only, or pad only (LARP_CONTROLS). Button prompts are a separate row.",
+            )
+        }
+        ControlRow::Backend => (
+            "Input backend",
+            crate::modules::gameinput::backend_status(),
+            "info",
+            "What reads the pads: SDL3 (Xbox, DualShock 4, DualSense) or XInput (Xbox only). Enter shows why SDL3 is not used.",
+        ),
         ControlRow::Profile => (
             "Controls profile",
             mouse::profile().label().to_owned(),
@@ -1233,7 +1317,7 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tag, _) = control_row_info(item);
+        let (label, value, tag, _) = control_row_info(s, item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
@@ -1268,7 +1352,7 @@ fn show_controls(s: &State) {
     rows.push(rule());
     let selected_about = list
         .get(at)
-        .map(|&item| control_row_info(item).3)
+        .map(|&item| control_row_info(s, item).3)
         .unwrap_or("");
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
@@ -1278,6 +1362,13 @@ fn show_controls(s: &State) {
 
     let effect_text = if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+    } else if let Some(ControlRow::InputMode) = list.get(at).copied() {
+        format!(
+            "Takes effect at the next start (kept beside settings.ini). This run: {}.",
+            running_input_mode()
+        )
+    } else if let Some(ControlRow::Backend) = list.get(at).copied() {
+        "Read-only. Set LARP_SDL_PATH to the folder of SDL3.dll if SDL3 is not found.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
@@ -1676,6 +1767,33 @@ mod dialog_cap_tests {
         for key in ["heat_haze", "antilag2"] {
             let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
+
+    #[test]
+    fn controller_mode_and_backend_rows_sit_apart_from_prompts_and_fit() {
+        let rows = control_rows();
+        assert!(matches!(rows[..3], [ControlRow::Profile, ControlRow::InputMode, ControlRow::Backend]));
+        assert_eq!(control_choice_count(ControlRow::Backend), 0, "the backend row is read-only");
+        let i = input_mode_start().expect("the controls start option");
+        let values: Vec<_> = super::super::extra::STARTS[i].values.iter().map(|v| v.0).collect();
+        assert_eq!(values, ["auto", "mnk", "pad"]);
+        assert_eq!(control_choice_count(ControlRow::InputMode), 3);
+        assert_eq!(super::super::extra::STARTS[i].first, Some("LARP_CONTROLS"));
+        assert!(super::super::extra::start("prompts").is_some_and(|p| p != i), "prompt style stays its own option");
+        let s = super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        for row in [ControlRow::InputMode, ControlRow::Backend] {
+            let (label, _, _, about) = control_row_info(&s, row);
+            assert!(label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{label}");
+            assert!(wrap(about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS, "{label}: {about}");
         }
     }
 
