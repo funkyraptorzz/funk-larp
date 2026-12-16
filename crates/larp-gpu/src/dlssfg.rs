@@ -91,7 +91,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -2159,6 +2161,21 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// NGX and Streamline both take motion in fractions of the vector texture.
+fn normalized_mvec_scale(scale: [f32; 2], size: [u32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let pixels = if scale[i] == 0.0 { 1.0 } else { scale[i] };
+        pixels / size[i].max(1) as f32
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn motion_scale_uses_each_vector_dimension_and_guards_zero() {
+    assert_eq!(normalized_mvec_scale([960.0, -1080.0], [1920, 1080]), [0.5, -1.0]);
+    assert_eq!(normalized_mvec_scale([0.0, 2.0], [4, 0]), [0.25, 2.0]);
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -2169,8 +2186,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let mvec = normalized_mvec_scale(inputs.vectors_scale, inputs.vectors_size);
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -2192,12 +2208,11 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    // Keep jitter in render pixels, including the upscaler's Y sign.
+    map.set_f32(c"DLSSG.JitterOffsetX", inputs.jitter[0]);
+    map.set_f32(c"DLSSG.JitterOffsetY", inputs.jitter[1]);
+    map.set_f32(c"DLSSG.MvecScaleX", mvec[0]);
+    map.set_f32(c"DLSSG.MvecScaleY", mvec[1]);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -2214,7 +2229,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    let format = e.pictures.made_for.2;
+    let hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT.0
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM.0 && crate::hdr::hdr_active());
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(hdr));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", u32::from(slfg_flag(SLFG_CAMERA, 1)));
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -3417,7 +3435,6 @@ impl ForStreamline {
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let camera = StreamlineCameraConstants::of(self.camera.as_ref(), &self.projection);
         let [right, up, forward, at] = camera.axes;
         abi::Constants {
@@ -3428,7 +3445,7 @@ impl ForStreamline {
             clip_to_prev_clip: camera.clip_to_prev_clip,
             prev_clip_to_clip: camera.prev_clip_to_clip,
             jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
+            mvec_scale: normalized_mvec_scale(self.vectors_scale, self.vectors_size),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: at,
             camera_up: up,
