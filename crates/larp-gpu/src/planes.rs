@@ -85,8 +85,39 @@ float3 apply_grade(float3 lin, bool do_grade) {
     }
     return lin;
 }
+// Weight each texel by the area covered by the output pixel so thin UI
+// strokes survive downscaling. Keep the sampler path at native size and up.
+float4 fetch(Texture2D<float4> t, float2 uv) {
+    uint w, h;
+    t.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 step = float2(abs(ddx(uv.x)), abs(ddy(uv.y))) * size;
+    float4 result = 0.0;
+    [branch] if (step.x <= 1.01 && step.y <= 1.01) {
+        result = t.SampleLevel(stretch, uv, 0.0);
+    } else {
+        float2 lo = uv * size - 0.5 * step;
+        float2 hi = lo + step;
+        int2 first = int2(floor(lo));
+        int2 last = min(int2(ceil(hi)) - 1, first + 7);
+        int2 most = int2(w, h) - 1;
+        float4 sum = 0.0;
+        float total = 0.0;
+        [loop] for (int y = first.y; y <= last.y; ++y) {
+            float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
+            [loop] for (int x = first.x; x <= last.x; ++x) {
+                float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
+                float k = wx * wy;
+                sum += k * t.Load(int3(clamp(int2(x, y), int2(0, 0), most), 0));
+                total += k;
+            }
+        }
+        result = sum / max(total, 1e-6);
+    }
+    return result;
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = fetch(plane, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     // (un-premultiply before sRGB->PQ, then re-premultiply: the plane blends ONE / INV_SRC_ALPHA)
     if ((flags & 2u) != 0u) {
@@ -702,6 +733,12 @@ pub(crate) fn grade_hudless(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn area_filter_compiles_for_the_plane_pixel_shader() {
+        use windows::core::s;
+        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("plane pixel shader");
+    }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
