@@ -25,6 +25,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
 #[cfg(windows)]

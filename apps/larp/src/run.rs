@@ -254,6 +254,9 @@ pub fn run(
     // Hair in the sun's hair tile shadows at the title's own rt_local_shadows (issue #12; LARP_HAIR_TILE_SHADOWS=off
     // leaves it out): a byte-checked title patch.
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // From Lumice/warp-linux by way of larp-zen3: more parallel-for batch contexts (the int3 at
+    // title+0x8F67E7 under CPU starvation; LARP_JOBPOOL_SCALE, default 4).
+    crate::jobpool::install(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
