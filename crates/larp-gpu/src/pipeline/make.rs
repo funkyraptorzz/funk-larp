@@ -614,6 +614,7 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1465,7 +1466,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// [`ready`], waiting or not as `waits` says. A pipeline with a culling
-/// shader is waited for either way.
+/// shader is waited for either way, as is one that draws the title's
+/// shadows (`LARP_SHADOW_WAIT`, on; `crate::cullfirst::shadow_wait`).
 fn ready_with(p: &Arc<Pending>, waits: bool) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1485,7 +1487,10 @@ fn ready_with(p: &Arc<Pending>, waits: bool) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if waits || p.shaders.iter().any(|shader| shader.cull) {
+        if waits
+            || p.shaders.iter().any(|shader| shader.cull)
+            || (p.shaders.iter().any(|shader| shader.shadow) && crate::cullfirst::shadow_wait())
+        {
             wait_for(p, frame);
         } else {
             WINDOW_WAITS[10].fetch_add(1, Ordering::Relaxed);
@@ -4731,6 +4736,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cull: false,
+            shadow: false,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4797,6 +4803,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cull: false,
+            shadow: false,
         })
     }
 

@@ -60,7 +60,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -144,6 +144,19 @@ static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+/// The frame limit last given with the mode, microseconds between the
+/// title's frames (0 none, `u32::MAX` before the first). funk gives none
+/// (`crate::framecap` paces the presents itself), so [`limits`] stays false
+/// until a limit is given to the driver.
+static GIVEN_INTERVAL: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether Reflex holds the title's frames to the frame cap
+/// (`crate::framecap`): on, with a limit given. Then the presents are not
+/// paced again (`crate::framecap::pace`).
+pub(crate) fn limits() -> bool {
+    let interval = GIVEN_INTERVAL.load(Relaxed);
+    ACTIVE.load(Relaxed) && wanted_now() != Mode::Off as u8 && interval != 0 && interval != u32::MAX
+}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
@@ -220,6 +233,7 @@ fn give(wanted: u8) {
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
+            GIVEN_INTERVAL.store(if status == 0 { mode.minimum_interval_us } else { u32::MAX }, Relaxed);
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -408,6 +422,8 @@ pub fn tick_begin() {
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
 fn slept(us: u64) {
+    // The frame was held this long: smooth pacing takes it off the frame's time.
+    crate::framecap::held(us);
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
     LONGEST_US.fetch_max(us, Relaxed);

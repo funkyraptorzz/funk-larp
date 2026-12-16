@@ -29,9 +29,20 @@
 //!
 //! funk: `auto` reads the primary display's refresh (funk has no monitor
 //! choice of its own); with the game on another monitor, give a number.
+//!
+//! The frames' times smooth pacing reads are their own: what the frames were
+//! held ([`held`]: the cap's wait here, Reflex's sleep before the game tick)
+//! is taken off each gap. Measured with the hold in it, frames held to the
+//! limit measured the limit, so one slow stretch raised it for good, down to
+//! the 20 frames a second floor (larp-frontier, 8 Dec). `LARP_FRAME_PACING=static`
+//! holds the game's frames to one rate (`LARP_FRAME_PACING_FPS`, or `auto`:
+//! the cap over the pictures shown a frame); with frame generation on a
+//! screen of fixed refresh, smooth pacing holds them to an even share of the
+//! refresh (refresh / k); with variable refresh (tearing presents) any steady
+//! rate shows evenly and the frames' own time is followed.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -134,12 +145,12 @@ fn cap_fps() -> f64 {
     })
 }
 
-/// Whether smooth pacing is asked for (`LARP_FRAME_PACING=smooth`, or the file's).
+/// Whether smooth pacing is asked for (`LARP_FRAME_PACING=smooth` or `static`, or the file's).
 fn smooth_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("LARP_FRAME_PACING") {
-            Ok(v) => v.trim().eq_ignore_ascii_case("smooth"),
+            Ok(v) => v.trim().eq_ignore_ascii_case("smooth") || v.trim().eq_ignore_ascii_case("static"),
             Err(_) => ASKED_SMOOTH.load(Relaxed),
         };
         if on {
@@ -164,8 +175,65 @@ fn shown_each() -> u32 {
     }
 }
 
+/// Static smooth pacing (`LARP_FRAME_PACING=static`): the game's frames held to one rate that does not
+/// change (`LARP_FRAME_PACING_FPS`: a number of the game's own frames a second, or `auto`: the frame cap
+/// (else the refresh) over the pictures shown for each frame), in microseconds; `None` for dynamic smooth
+/// pacing or the cap alone. (larp-frontier, 9 Dec: the dynamic pace moved between 120, 80 and 60 as the
+/// game's time changed, and each move was a judder.)
+fn static_us() -> Option<u32> {
+    static ASKED: OnceLock<Option<f64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        if !std::env::var("LARP_FRAME_PACING").is_ok_and(|v| v.trim().eq_ignore_ascii_case("static")) {
+            return None;
+        }
+        let v = std::env::var("LARP_FRAME_PACING_FPS").unwrap_or_default();
+        let fps = parse_static_fps(&v);
+        tracing::info!(
+            game_fps = if fps > 0.0 { format!("{fps}") } else { "auto (the cap over the pictures a frame)".to_owned() },
+            "frame pacing: static: the game's frames held to one rate that does not change (LARP_FRAME_PACING_FPS)"
+        );
+        Some(fps)
+    });
+    let fps = asked?;
+    let fps = if fps > 0.0 {
+        fps
+    } else {
+        let cap = cap_fps();
+        let top = if cap > 0.0 { cap } else { f64::from(refresh_hz()) };
+        if top <= 0.0 {
+            return None;
+        }
+        top / f64::from(shown_each().max(1))
+    };
+    Some(((1_000_000.0 / fps).round() as u32).clamp(2_000, 100_000))
+}
+
+/// `LARP_FRAME_PACING_FPS`: 10 to 500 of the game's frames a second; 0 for `auto`, empty or out of range.
+fn parse_static_fps(text: &str) -> f64 {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => 0.0,
+        n => n.parse::<f64>().ok().filter(|f| (10.0..=500.0).contains(f)).unwrap_or(0.0),
+    }
+}
+
 /// Smooth pacing's least time between the game's frames, microseconds (0: none yet).
 static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
+
+/// Time the frames were held (Reflex's sleep before the game tick, the cap's own wait), in
+/// microseconds, all told: [`frame_took`] takes it off each gap, so the limit follows the frames'
+/// own time and not the hold it made (larp-frontier: the 20 frames a second latch).
+static HELD_US: AtomicU64 = AtomicU64::new(0);
+
+/// The frames were held this long (`crate::reflex`'s sleep, [`pace`]'s wait).
+pub(crate) fn held(us: u64) {
+    HELD_US.fetch_add(us, Relaxed);
+}
+
+/// A frame's own time: the gap between its presents less what the frames were held meanwhile,
+/// no less than a quarter of the gap (a hold counted twice, on two threads, takes off no more).
+fn own_us(gap_us: u64, held_us: u64) -> u32 {
+    gap_us.saturating_sub(held_us).max(gap_us / 4).min(u64::from(u32::MAX)) as u32
+}
 
 /// The least time between the game's frames, microseconds (0: none).
 fn frame_interval_us() -> u32 {
@@ -193,11 +261,56 @@ fn smooth_next(now: u32, p90: u32, looks: u32) -> u32 {
     next.min(50_000)
 }
 
+/// Looks in a row the frames must fit the next quicker share of the refresh with a tenth to
+/// spare before [`share_next`] steps to it (larp-frontier's six looks of 30 frames; a look here
+/// is 120 frames).
+const FASTER_LOOKS: u32 = 2;
+
+/// Smooth pacing's next limit with frame generation on a screen of fixed refresh `hz`: the game's
+/// own frames held to an even share of the refresh, refresh / k (120 Hz: 120, 60, 40, 30 ...), the
+/// quickest one the frames (`p90`, and 2 %) fit. A step slower at once when they are clearly over
+/// the step (8 %); a step quicker only once they fit the next with a tenth to spare for
+/// [`FASTER_LOOKS`] looks in a row (`faster`, carried between looks). Between those steps the pace
+/// stays put, so the generated pictures come at one rate. Never slower than 20 frames a second.
+fn share_next(now: u32, p90: u32, hz: u32, faster: &mut u32) -> u32 {
+    let level = |k: u32| (1_000_000.0 * f64::from(k) / f64::from(hz)) as u32;
+    let fit = ((f64::from(p90) * 1.02 * f64::from(hz) / 1_000_000.0).ceil() as u32).max(1);
+    let at = if now == 0 { fit } else { ((f64::from(now) * f64::from(hz) / 1_000_000.0).round() as u32).max(1) };
+    let k = if fit > at && f64::from(p90) > f64::from(level(at)) * 1.08 {
+        *faster = 0;
+        fit
+    } else if at > 1 && f64::from(p90) <= f64::from(level(at - 1)) * 0.90 {
+        *faster += 1;
+        if *faster >= FASTER_LOOKS {
+            *faster = 0;
+            at - 1
+        } else {
+            at
+        }
+    } else {
+        *faster = 0;
+        at
+    };
+    level(k).clamp(2_000, 50_000)
+}
+
 /// A game frame took `gap` (between its presents): every 120 frames, the
-/// last 120 (but loads and hitches over 250 ms) move the smooth limit.
+/// last 120 (but loads and hitches over 250 ms) move the smooth limit. The
+/// frames' own times: what they were held since the last ([`HELD_US`]) is
+/// taken off.
 fn frame_took(gap: Duration) {
+    // Static: one rate, set once (again only if the pictures a frame change, under `auto`).
+    if let Some(us) = static_us() {
+        if SMOOTH_US.swap(us, Relaxed) != us {
+            tracing::info!(game_fps = format_args!("{:.1}", 1e6 / f64::from(us)), "frame pacing: static: the game's frames held to this");
+        }
+        return;
+    }
     static RECENT: Mutex<(VecDeque<u32>, u32, u32)> = Mutex::new((VecDeque::new(), 0, 0));
-    let us = gap.as_micros().min(u128::from(u32::MAX)) as u32;
+    static HELD_SEEN: AtomicU64 = AtomicU64::new(0);
+    let held_total = HELD_US.load(Relaxed);
+    let held = held_total.saturating_sub(HELD_SEEN.swap(held_total, Relaxed));
+    let us = own_us(gap.as_micros().min(u128::from(u64::MAX)) as u64, held);
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     if us <= 250_000 {
         if recent.0.len() == 120 {
@@ -217,12 +330,25 @@ fn frame_took(gap: Duration) {
     sorted.sort_unstable();
     let p90 = sorted[sorted.len() * 9 / 10];
     let now = SMOOTH_US.load(Relaxed);
-    let next = smooth_next(now, p90, looks);
+    // Frame generation on a screen of fixed refresh: an even share of the refresh. With variable
+    // refresh any steady rate shows evenly: the game's frames follow their own time, as without
+    // frame generation (a whole share held a game that could just make 72 at 48 on 144 Hz).
+    let hz = if shown_each() > 1 && !crate::host::variable_refresh() { refresh_hz() } else { 0 };
+    let next = if hz > 0 {
+        static FASTER: AtomicU32 = AtomicU32::new(0);
+        let mut faster = FASTER.load(Relaxed);
+        let next = share_next(now, p90, hz, &mut faster);
+        FASTER.store(faster, Relaxed);
+        next
+    } else {
+        smooth_next(now, p90, looks)
+    };
     if next != now {
         SMOOTH_US.store(next, Relaxed);
         tracing::debug!(
             interval_us = next,
             p90_us = p90,
+            refresh_hz = hz,
             "frame pacing: the game's frames held to this"
         );
     }
@@ -248,6 +374,10 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         {
             frame_took(now - last);
         }
+    }
+    // Reflex holds the frames to the limit itself (`crate::reflex::limits`): not paced again.
+    if crate::reflex::limits() {
+        return;
     }
     let frame = frame_interval_us();
     let interval = u64::from(if all_pictures {
@@ -275,6 +405,7 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         while Instant::now() < due {
             std::hint::spin_loop();
         }
+        held((due - now).as_micros() as u64);
     }
     *next = Some(due + step);
 }
@@ -312,5 +443,43 @@ mod tests {
         assert_eq!(smooth_next(20_000, 19_000, 4), 19_400);
         // Never slower than 20 frames a second.
         assert_eq!(smooth_next(0, 80_000, 1), 50_000);
+    }
+
+    #[test]
+    fn the_hold_is_taken_off_a_frames_time() {
+        // Frames held to a 50 ms limit but taking 16 ms of their own read 16 ms, not the limit
+        // (the 20 frames a second latch).
+        assert_eq!(own_us(50_000, 34_000), 16_000);
+        // No hold: the gap.
+        assert_eq!(own_us(16_000, 0), 16_000);
+        // A hold counted on two threads takes off no more than three quarters.
+        assert_eq!(own_us(20_000, 40_000), 5_000);
+        // So a limit latched at 20 fps comes back down.
+        assert!(smooth_next(50_000, own_us(50_000, 34_000), 4) < 50_000);
+    }
+
+    #[test]
+    fn frame_generation_holds_to_an_even_share_of_a_fixed_refresh() {
+        let mut faster = 0;
+        // 120 Hz, frames of 15 ms: 2/120 s (16.66 ms), 60 game frames a second.
+        assert_eq!(share_next(0, 15_000, 120, &mut faster), 16_666);
+        // Clearly over the step (8 %): one step slower at once.
+        assert_eq!(share_next(16_666, 19_000, 120, &mut faster), 25_000);
+        // Fitting the quicker step with room to spare: only after FASTER_LOOKS looks in a row.
+        let mut next = 25_000;
+        for look in 1..=FASTER_LOOKS {
+            next = share_next(next, 14_000, 120, &mut faster);
+            assert_eq!(next, if look < FASTER_LOOKS { 25_000 } else { 16_666 });
+        }
+        // Never slower than 20 frames a second.
+        assert_eq!(share_next(0, 90_000, 120, &mut faster), 50_000);
+    }
+
+    #[test]
+    fn static_fps_texts() {
+        assert_eq!(parse_static_fps(""), 0.0);
+        assert_eq!(parse_static_fps(" Auto "), 0.0);
+        assert_eq!(parse_static_fps("60"), 60.0);
+        assert_eq!(parse_static_fps("5"), 0.0);
     }
 }
