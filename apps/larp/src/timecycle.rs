@@ -25,9 +25,11 @@
 //! first six bytes) for `VISE::_SET_TIMECYCLE_VAR_OVERRIDE`. The function
 //! is found with those six bytes masked and then compared: anything but
 //! the title's own prologue there (VISE's hook, another mod's) is left
-//! alone with one info line, never detoured twice. Placed first (before the
-//! title runs, so before VISE's scan), it leaves VISE without its timecycle
-//! natives for the run: use one or the other (`VISE_COMPAT.md`).
+//! alone with one info line, never detoured twice. VISE (`bin\xinput1_4.dll`,
+//! loaded at the process start) finds the mapped title by polling, so either
+//! may come first: when this hook is placed first, VISE's scan for `update`
+//! fails and its timecycle natives are off for the run. Use one or the other
+//! (`VISE_COMPAT.md`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -265,6 +267,11 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize, code: &[(usize,
                 values = held(mask).count(),
                 "nofilter: timecycle hook placed (the nofilter_* rows apply live)"
             );
+            if crate::mods::vise_loaded() {
+                tracing::info!(
+                    "nofilter: VISE is loaded too; its timecycle natives (nofilter.luau) find the update taken and stay off this run (VISE_COMPAT.md)"
+                );
+            }
         }
         Err(e) => tracing::warn!("nofilter: timecycle update at title+{:#x} not detoured: {e}", update - base),
     }
