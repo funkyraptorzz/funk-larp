@@ -298,6 +298,19 @@ pub fn run(
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     // Screen-effect binary patches (opt-in, byte-verified against 1.0.2.1).
     apply_screen_effect_patches(&image);
+    // Native nofilter (`nofilter_*` rows, `LARP_NOFILTER_*`; all off: nothing
+    // placed). Build 1.0.2.1 only, by VISE's timecycle patterns; left alone
+    // when the update is hooked already (VISE).
+    {
+        let code: Vec<(usize, usize)> = image
+            .info()
+            .sections
+            .iter()
+            .filter(|s| s.characteristics & 0x2000_0000 != 0) // IMAGE_SCN_MEM_EXECUTE
+            .map(|s| (s.rva as usize, s.virtual_size as usize))
+            .collect();
+        crate::timecycle::install(&hash, image.base(), image.info().size_of_image as usize, &code);
+    }
     // The stuck weather and seasons (`LARP_WEATHER_FIX=1`; unset: nothing
     // placed). Known build only, eleven sites compared first, all or
     // nothing (sov87/larp-weather-fix via gimzzylarpv4).

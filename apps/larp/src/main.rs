@@ -34,6 +34,7 @@ mod shader;
 mod subrender;
 #[cfg(windows)]
 mod tdr_cmd;
+mod timecycle;
 mod translate;
 mod weather;
 mod ziplogs;

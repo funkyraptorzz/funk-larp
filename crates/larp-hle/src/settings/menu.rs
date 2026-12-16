@@ -1678,4 +1678,14 @@ mod dialog_cap_tests {
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
     }
+
+    #[test]
+    fn nofilter_rows_fit_the_panel() {
+        for key in ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let about = wrap(def.about, (COLUMNS - 2) as usize);
+            assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
+            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
 }
