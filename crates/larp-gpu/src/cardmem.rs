@@ -269,14 +269,22 @@ fn refresh_look(l: &mut Look) -> Option<(&'static crate::host::Host, u64, u64)> 
         reserve_update = Some((host, f.system, f.target()));
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
+    ROOM.store(pressure_figures(l.figures).map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
     reserve_update
+}
+
+/// The figures where they give a limit: a zero DXGI budget (seen under
+/// Wine/Proton and on some drivers early on) gives none, and is taken as no
+/// figures for pressure, room and growth (target 0 would read as always
+/// over). The raw sample stays for accounting (19c68e65).
+fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
+    card.filter(|f| f.budget != 0)
 }
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
@@ -568,7 +576,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // under its target (`crate::pager`, "The elastic budget").
-    if let Some(f) = figures() {
+    // A zero budget keeps the pool's size (no shrink to a target of 0).
+    if let Some(f) = pressure_figures(figures()) {
         crate::pager::elastic_tick(f.used, f.target());
     }
 }
@@ -632,11 +641,17 @@ pub fn texture_drop_status() -> String {
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// target. With no figures (or a zero budget), they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), bytes)
+}
+
+/// [`may_grow`] given the look (figures, heaps' bytes at it) and the heaps'
+/// bytes now; summed wide so no figure can wrap.
+fn may_grow_after((figures, at_look): (Option<Figures>, u64), heaps: Option<u64>, bytes: u64) -> bool {
+    let Some(f) = pressure_figures(figures) else { return true };
+    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(at_look));
+    u128::from(f.used) + u128::from(grown) + u128::from(bytes) <= u128::from(f.target())
 }
 
 /// Card budget threshold under which [`may_place`] tightens card copy
@@ -751,7 +766,8 @@ pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        // (Not fixed by a zero budget: that says nothing of the card.)
+        None => pressure_figures(figures()).is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
 }
 
@@ -873,6 +889,36 @@ mod tests {
     const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: 0 };
     const OVER_TARGET: Sample = Sample { card_floor: CARD_OVER_MOST, ..CALM };
     const GIB_T: u64 = 1 << 30;
+
+    #[test]
+    fn zero_budget_gives_no_pressure_figures() {
+        let invalid = Figures { budget: 0, system: 0, used: 4 * GIB_T };
+        assert!(pressure_figures(Some(invalid)).is_none());
+        assert!(!invalid.over_budget());
+        assert_eq!(invalid.pressure_floor(), 0);
+        let valid = Figures { budget: 3 * GIB_T, system: 3 * GIB_T, ..invalid };
+        assert!(pressure_figures(Some(valid)).is_some_and(|f| f.used > f.target()));
+        assert!(pressure_figures(None).is_none());
+    }
+
+    #[test]
+    fn heap_growth_allowed_on_zero_budget_and_never_wraps() {
+        let f = Figures { budget: 8 * GIB_T, system: 8 * GIB_T, used: 6 * GIB_T };
+        let room = f.target() - f.used;
+        let grown = 64 << 20;
+        let at_look = GIB_T;
+        let heaps = Some(at_look + grown);
+        assert!(may_grow_after((Some(f), at_look), heaps, room - grown));
+        assert!(!may_grow_after((Some(f), at_look), heaps, room - grown + 1));
+        // A zero budget (target 0) used to refuse every growth.
+        let zero = Figures { budget: 0, system: 0, used: 6 * GIB_T };
+        assert!(may_grow_after((Some(zero), at_look), heaps, GIB_T));
+        // No figures: the system reports none, so growth is allowed.
+        assert!(may_grow_after((None, at_look), heaps, u64::MAX));
+        // Huge figures do not wrap into a pass.
+        let huge = Figures { budget: u64::MAX, system: u64::MAX, used: u64::MAX - 1 };
+        assert!(!may_grow_after((Some(huge), 0), Some(u64::MAX), u64::MAX));
+    }
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
