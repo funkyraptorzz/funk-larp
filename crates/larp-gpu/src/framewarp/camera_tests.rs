@@ -2,6 +2,16 @@ use super::tests::test_view;
 use super::*;
 
 #[test]
+fn warp_capture_defaults_off_and_requires_a_usable_backend() {
+    assert_eq!(Mode::parse("default"), Some(Mode::Off));
+    assert!(!active());
+    assert!(!wants_inputs());
+    assert_eq!(backend_blocker(false, false), Some(WarpState::MissingDll));
+    assert_eq!(backend_blocker(true, true), Some(WarpState::NgxFailed));
+    assert_eq!(backend_blocker(true, false), None, "allow the first lazy initialization");
+}
+
+#[test]
 fn camera_controls_default_to_pure_rotation_and_reject_nonfinite_values() {
     let none = CameraTuning {
         orbit: 0.0,
@@ -54,6 +64,7 @@ fn pose(orbit: Option<&str>, pitch: Option<&str>) -> (PoseTracker, View, Consume
     };
     let prev = ConsumedInput {
         frame_ns: 10_000_000,
+        stick_ts: 9_000_000,
         stick_x: 0,
         stick_y: 0,
         ..c
@@ -65,7 +76,7 @@ fn pose(orbit: Option<&str>, pitch: Option<&str>) -> (PoseTracker, View, Consume
     }
     tracker.consumed.stick_x = stick_x + 1_000;
     tracker.consumed.stick_y = stick_y + 500;
-    tracker.stick_last_ts_ns = NOW - 1_000_000;
+    tracker.consumed.stick_ts = NOW - 1_000_000;
     tracker.stick_rx = 0.5;
     tracker.stick_ry = 0.5;
     tracker.cam_rate = [0.5, -0.25];
@@ -126,8 +137,8 @@ fn pitch_off_keeps_newer_view_pitch_and_mouse_priority() {
     let mouse = |pitch, mixed: bool| {
         let (mut tracker, view, c) = pose(None, pitch);
         if !mixed {
-            tracker.stick_last_ts_ns = 0;
             tracker.consumed = c;
+            tracker.consumed.stick_ts = 0;
         }
         tracker.push_mouse(NOW, 10, -10);
         tracker.predict(&view, c, NOW, 0, false)
@@ -193,11 +204,10 @@ impl Pan {
     /// `live` after the snapshot and the frame warped.
     fn frame_then(&mut self, rx: f32, rate: f64, live: f32) -> Prediction {
         let step = self.frame_ns / POLLS;
-        for k in 1..=POLLS {
+        for _ in 1..=POLLS {
             let [dx, dy] = held(rx, 0.0, step as f64 * 1e-9);
             self.acc[0] += dx;
             self.acc[1] += dy;
-            self.t.stick_last_ts_ns = self.now + k * step;
         }
         self.now += self.frame_ns;
         self.view = build_target_view(&self.view, rate * self.frame_ns as f64 * 1e-9, 0.0);
@@ -213,7 +223,7 @@ impl Pan {
         self.t.stick_rx = live;
         self.t.stick_ry = 0.0;
         if live != rx {
-            self.t.stick_last_ts_ns = self.now + WARP_NS / 2;
+            self.t.consumed.stick_ts = self.now + WARP_NS / 2;
         }
         self.t.predict(&self.view, c, self.now + WARP_NS, 0, false)
     }
@@ -225,6 +235,149 @@ impl Pan {
 
 fn deg(d: f64) -> f64 {
     d.to_radians()
+}
+
+const MS: u64 = 1_000_000;
+
+// Drive the real pad integrator independently of the rendered camera.
+fn pad_frame(t: &mut PoseTracker, frame_ms: u64, rate: f64) -> Prediction {
+    let c = ConsumedInput {
+        first: true,
+        frame_ns: frame_ms * MS,
+        generation: t.stick_generation,
+        ..t.consumed
+    };
+    let view = match t.prev_view.zip(t.prev_consumed) {
+        Some((view, p)) => build_target_view(&view, rate * (c.frame_ns - p.frame_ns) as f64 * 1e-9, 0.0),
+        None => test_view([0.0; 3], 0.0, 0.0),
+    };
+    t.predict(&view, c, c.frame_ns + 2 * MS, 0, false)
+}
+
+#[test]
+fn two_and_three_polls_give_the_same_mean_and_camera_rate() {
+    let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+    let rx = 0.75;
+    let expected = stick_curve(rx, 0.0).0;
+    t.integrate_stick(100 * MS, 0, rx, 0.0);
+    pad_frame(&mut t, 100, 1.0);
+    let mut poll = 100;
+    for n in 1..=10 {
+        for _ in 0..if n % 2 == 1 { 2 } else { 3 } {
+            poll += 8;
+            t.integrate_stick(poll * MS, 0, rx, 0.0);
+        }
+        let pred = pad_frame(&mut t, 100 + 20 * n, 1.0);
+        assert!((t.stick_mean[0] - expected).abs() < 0.0001);
+        assert!((t.frame_s - 0.020).abs() < 1e-10);
+        assert!((t.cam_rate[0] - 1.0).abs() < 1e-5);
+        assert!((pred.raw[0] - t.span).abs() < 0.00001, "frame {n}: {:?}", pred.raw);
+    }
+    // Eight valid polls can span a slow frame longer than the per-poll limit.
+    for _ in 0..8 {
+        poll += 8;
+        t.integrate_stick(poll * MS, 0, rx, 0.0);
+    }
+    pad_frame(&mut t, poll, 1.0);
+    assert!((t.stick_mean[0] - expected).abs() < 0.0001);
+}
+
+#[test]
+fn alternating_one_and_zero_polls_keep_reversals_suppressed() {
+    let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+    t.integrate_stick(100 * MS, 0, 1.0, 0.0);
+    pad_frame(&mut t, 100, 1.0);
+    t.integrate_stick(108 * MS, 0, 1.0, 0.0);
+    assert!(pad_frame(&mut t, 108, 1.0).raw[0] > 0.0);
+    assert_eq!(pad_frame(&mut t, 112, 1.0).raw, [0.0; 2]);
+    assert!((t.stick_mean[0] - 1.0).abs() < 1e-10);
+    // This poll ends the positive interval and starts the negative one.
+    t.integrate_stick(116 * MS, 0, -1.0, 0.0);
+    assert_eq!(pad_frame(&mut t, 116, 1.0).raw, [0.0; 2]);
+    assert_eq!(pad_frame(&mut t, 120, 1.0).raw, [0.0; 2]);
+    for ms in [124, 128, 132, 136] {
+        if ms % 8 == 4 {
+            t.integrate_stick(ms * MS, 0, -1.0, 0.0);
+        }
+        assert_eq!(pad_frame(&mut t, ms, 1.0).raw, [0.0; 2]);
+        assert_eq!(t.suppressed_cam_sign[0], 1.0);
+        assert!((t.stick_mean[0] + 1.0).abs() < 1e-10);
+    }
+    t.integrate_stick(140 * MS, 0, -1.0, 0.0);
+    assert!(pad_frame(&mut t, 140, -1.0).raw[0] < 0.0);
+    assert_eq!(t.suppressed_cam_sign[0], 0.0);
+}
+
+#[test]
+fn first_poll_seeds_at_uptime_and_backwards_reports_cannot_replace_it() {
+    let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+    let start = 3_600_000;
+    pad_frame(&mut t, start, 1.0);
+    t.integrate_stick(0, 0, -1.0, 0.0);
+    t.integrate_stick((start + 8) * MS, 0, 1.0, 0.0);
+    assert_eq!(t.consumed.stick_x, 0);
+    t.integrate_stick((start + 7) * MS, 0, -1.0, 0.0);
+    assert_eq!(t.consumed.stick_ts, (start + 8) * MS);
+    assert_eq!(t.stick_rx, 1.0);
+    t.integrate_stick((start + 16) * MS, 0, 1.0, 0.0);
+    assert_eq!(t.consumed.stick_x, 8_000);
+    assert_eq!(pad_frame(&mut t, start + 16, 1.0).raw, [0.0; 2]);
+    assert_eq!(t.stick_mean, [0.0; 2]);
+    t.integrate_stick((start + 24) * MS, 0, 1.0, 0.0);
+    assert!(pad_frame(&mut t, start + 24, 1.0).raw[0] > 0.0);
+    // A regressed snapshot must not underflow or reuse the last turn.
+    t.consumed.stick_ts -= MS;
+    assert_eq!(pad_frame(&mut t, start + 32, 1.0).raw, [0.0; 2]);
+    assert_eq!(t.stick_mean, [0.0; 2]);
+}
+
+#[test]
+fn only_poll_gaps_over_fifty_ms_break_the_integral() {
+    for gap in [49, 50, 51] {
+        let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+        t.integrate_stick(100 * MS, 0, 1.0, 0.0);
+        pad_frame(&mut t, 100, 1.0);
+        t.integrate_stick((100 + gap) * MS, 0, 1.0, 0.0);
+        let pred = pad_frame(&mut t, 100 + gap, 1.0);
+        if gap <= 50 {
+            assert_eq!(t.consumed.stick_x, gap as i64 * 1_000);
+            assert!((t.stick_mean[0] - 1.0).abs() < 1e-10);
+            assert!(pred.raw[0] > 0.0);
+        } else {
+            assert_eq!(t.consumed.stick_x, 0);
+            assert_eq!(t.stick_mean, [0.0; 2]);
+            assert_eq!(pred.raw, [0.0; 2]);
+        }
+    }
+}
+
+#[test]
+fn pause_and_look_lock_reseed_before_opposite_direction_resume() {
+    let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+    t.integrate_stick(100 * MS, 0, 1.0, 0.0);
+    pad_frame(&mut t, 100, 1.0);
+    t.integrate_stick(108 * MS, 0, 1.0, 0.0);
+    assert!(pad_frame(&mut t, 108, 1.0).raw[0] > 0.0);
+    for ms in [128, 148, 168] {
+        assert_eq!(pad_frame(&mut t, ms, 0.0).raw, [0.0; 2]);
+    }
+    assert_eq!(t.stick_mean, [0.0; 2]);
+    t.integrate_stick(176 * MS, 0, -1.0, 0.0);
+    assert_eq!(t.consumed.stick_x, 8_000);
+    t.integrate_stick(184 * MS, 0, -1.0, 0.0);
+    assert_eq!(pad_frame(&mut t, 184, -1.0).raw, [0.0; 2]);
+    t.integrate_stick(192 * MS, 0, -1.0, 0.0);
+    assert!(pad_frame(&mut t, 192, -1.0).raw[0] < 0.0);
+    // Lock and unlock can both occur inside one normal poll interval.
+    let before = t.consumed;
+    t.integrate_stick(200 * MS, 2, 1.0, 0.0);
+    assert_ne!(t.consumed.stick_epoch, before.stick_epoch);
+    assert_eq!(t.consumed.stick_x, before.stick_x);
+    assert_eq!(pad_frame(&mut t, 200, 1.0).raw, [0.0; 2]);
+    t.integrate_stick(208 * MS, 2, 1.0, 0.0);
+    assert!(pad_frame(&mut t, 208, 1.0).raw[0] > 0.0);
+    assert_eq!(pad_frame(&mut t, 329, 1.0).raw, [0.0; 2]);
+    assert_eq!((t.cam_rate_ns, t.stick_mean), (0, [0.0; 2]));
 }
 
 #[test]
@@ -350,15 +503,15 @@ fn stale_stick_reports_and_stale_camera_rates_predict_nothing() {
         pan.frame(0.8, deg(60.0));
     }
     let t = &mut pan.t;
-    let polled = t.stick_last_ts_ns;
+    let polled = t.consumed.stick_ts;
     assert!(t.stick_rate(polled + 49_000_000)[0] > 0.0);
     assert_eq!(t.stick_rate(polled + 50_000_000), [0.0; 2]);
     // A fresh stick report cannot revive a camera rate 150 ms old.
     let rated = t.cam_rate_ns;
-    t.stick_last_ts_ns = rated + 140_000_000;
+    t.consumed.stick_ts = rated + 140_000_000;
     assert!(t.stick_rate(rated + 149_000_000)[0] > 0.0);
     assert_eq!(t.stick_rate(rated + 150_000_000), [0.0; 2]);
-    t.stick_last_ts_ns = 0;
+    t.consumed.stick_ts = 0;
     assert_eq!(t.stick_rate(rated + 1), [0.0; 2]);
 }
 
