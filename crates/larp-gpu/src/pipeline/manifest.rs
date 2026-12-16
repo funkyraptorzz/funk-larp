@@ -133,7 +133,7 @@ const RUNTIME_ONLY: [&str; 146] = [
     "LARP_TITLE_WATCHDOG",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of these between
-    // them (mnk/pad, keys/xbox/playstation), and all of them are read in
+    // them (mnk/pad, keys/xbox/playstation/switch), and all of them are read in
     // `larp_hle`'s input module (`gameinput`) or in the host's window -
     // none reaches a pipeline's description or a translation's settings.
     // Leaving them in the identity threw the warm manifest away every time

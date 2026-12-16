@@ -116,20 +116,18 @@ Notes:
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 
-### Nintendo Layout: Buttons by Printed Letter Instead of Position
+### Switch Layout: Buttons by Printed Letter Instead of Position
 
-SDL reports face buttons **by position**: the bottom button is Xbox **A**, which on a Nintendo pad is printed **B**. So when the game shows "A", you press the button labelled B (and X/Y are swapped the same way). The shoulders, triggers, `+`/`−` and stick clicks already line up (L/R = LB/RB, ZL/ZR = LT/RT, `+` = Menu, `−` = View).
+SDL reports face buttons **by position**: the bottom button is Xbox **A**, which on a Switch pad is printed **B**. The game reads a pad SDL knows has Switch letters by those letters instead: the **Switch Pro Controller**, **Joy-Cons**, and **8BitDo pads in Switch mode**. On those the button printed A is the game's A (and X/Y follow their letters too), with the game's Xbox letters on screen, in game and in the F10 menu. This needs no setting. The shoulders, triggers, `+`/`−` and stick clicks line up either way (L/R = LB/RB, ZL/ZR = LT/RT, `+` = Menu, `−` = View). `play.log` shows `layout="switch"` on the pad's `host pads: connected` line.
 
-To have the printed letters match the on-screen Xbox letters instead, give SDL a mapping with A↔B and X↔Y swapped. SDL reads `SDL_GAMECONTROLLERCONFIG` from the environment when it starts, and `launch.ps1` only clears `LARP_*` variables, so add this line to `Larp\bin\launch.ps1` next to the other `$env:` lines. It covers the **Nintendo Switch Pro Controller** over Bluetooth (`0500…`) and USB (`0300…`):
+A pad with Switch letters that SDL does not recognise as one (for example an 8BitDo pad in X-input or D-input mode) is still read by position. To read it by printed letter, pick the **Switch** button icons:
 
-```powershell
-$env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switch Pro Controller,a:b1,b:b0,back:b4,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b5,leftshoulder:b9,leftstick:b7,lefttrigger:a4,leftx:a0,lefty:a1,rightshoulder:b10,rightstick:b8,righttrigger:a5,rightx:a2,righty:a3,start:b6,x:b3,y:b2,misc1:b11,`n0300b7e67e0500000920000000006803,Nintendo Switch Pro Controller,a:b1,b:b0,back:b4,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b5,leftshoulder:b9,leftstick:b7,lefttrigger:a4,leftx:a0,lefty:a1,rightshoulder:b10,rightstick:b8,righttrigger:a5,rightx:a2,righty:a3,start:b6,x:b3,y:b2,misc1:b11,"
-```
+- **F10 → Controller → Button icons → Switch** (applies from the next start),
+- `LARP_PROMPTS=switch` in the environment, as the `6-Play-*-Gamepad-Switch.bat` [launcher templates](launchers/README.md) set it.
 
-- The mapping is SDL's own default for this pad with only `a`/`b` and `x`/`y` exchanged; `` `n `` separates the two lines.
-- Other pads have their own GUID (the first field). Take that pad's default SDL mapping and swap the same four entries.
-- Remove the line to go back to positional buttons. It is read only at startup.
-- Updating larp replaces `launch.ps1`, so add the line again after an update.
+**Switch** reads every SDL pad but PlayStation ones with A↔B and X↔Y swapped, so with it an Xbox pad's A acts as B. `play.log` shows `host pads: Switch face layout for every pad` when it is on.
+
+To keep the old by-position layout on a Switch pad (the bottom button is A whatever is printed on it), pick the **Xbox** button icons (F10, or `LARP_PROMPTS=xbox`): every pad is then read by position. `play.log` shows `host pads: face buttons by position for every pad`.
 
 ---
 
