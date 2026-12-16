@@ -16089,6 +16089,13 @@ fn effective_present_args(vsync: bool, streamline: bool, tearing: bool) -> (u32,
     }
 }
 
+/// Whether the swap chain presents with tearing allowed ([`TEARING`]), so that a screen of
+/// variable refresh (G-SYNC, FreeSync) follows each frame: then any steady frame rate shows
+/// evenly (`crate::framecap`'s smooth pacing follows the frames' own time).
+pub(crate) fn variable_refresh() -> bool {
+    TEARING.load(Ordering::Relaxed)
+}
+
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
