@@ -169,10 +169,13 @@ const SPARE_DECODERS: usize = 32;
 /// (`LARP_APU_KEEP=0` disables).
 fn keep_decoders() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var_os("LARP_APU_KEEP")
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-    })
+    *ON.get_or_init(|| !keep_off(std::env::var("LARP_APU_KEEP").ok().as_deref()))
+}
+
+/// `LARP_APU_KEEP` turns reuse off, ignoring the white space around it (cmd's
+/// `set LARP_APU_KEEP=0 && ...` stores `"0 "`; from DILIH 3cce9485).
+fn keep_off(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
 }
 
 struct State {
@@ -992,6 +995,16 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
+
+    #[test]
+    fn apu_keep_off_ignores_surrounding_white_space() {
+        for value in ["0", "0 ", " off", "FALSE\t"] {
+            assert!(super::keep_off(Some(value)), "{value:?}");
+        }
+        for value in [None, Some(""), Some("1"), Some(" on ")] {
+            assert!(!super::keep_off(value), "{value:?}");
+        }
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {

@@ -76,12 +76,16 @@ fn budget_mb(ram: Option<u64>) -> usize {
     }
 }
 
+/// `LARP_INFLATE_CACHE_MB`, ignoring the white space around it (cmd's
+/// `set LARP_X=256 && ...` stores `"256 "`; from DILIH 3cce9485).
+fn asked_mb(value: Option<&str>) -> Option<usize> {
+    value.and_then(|s| s.trim().parse().ok())
+}
+
 fn budget() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
+        let mb = asked_mb(std::env::var("LARP_INFLATE_CACHE_MB").ok().as_deref())
             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
             .min(2048);
         tracing::info!(mb, "dstorage: decoded zlib working set");
@@ -120,7 +124,7 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
 
 fn count(hit: bool, size: usize, memory: bool) {
     static REPORT: OnceLock<bool> = OnceLock::new();
-    if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref() == Ok("1")) {
+    if !*REPORT.get_or_init(|| std::env::var("LARP_INFLATE_STATS").as_deref().map(str::trim) == Ok("1")) {
         return;
     }
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -218,6 +222,14 @@ mod tests {
             },
             size: 8,
         }
+    }
+
+    #[test]
+    fn asked_budget_ignores_surrounding_white_space() {
+        assert_eq!(asked_mb(Some("256 ")), Some(256));
+        assert_eq!(asked_mb(Some(" 64\t")), Some(64));
+        assert_eq!(asked_mb(Some("lots")), None);
+        assert_eq!(asked_mb(None), None);
     }
 
     #[test]
