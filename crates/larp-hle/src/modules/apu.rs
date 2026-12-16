@@ -257,13 +257,11 @@ fn decoders() -> &'static [Sender<Job>] {
             .filter_map(|i| {
                 let (send, receive) = channel::<Job>();
                 let spawned = std::thread::Builder::new().name(format!("larp-apu-{i}")).spawn(move || {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
-                    };
-                    // Above the title's ordinary threads, like the
-                    // hardware beside them.
-                    // SAFETY: this thread's own pseudo handle.
-                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+                    // Above the title's ordinary threads, like the hardware
+                    // beside them; on the fast cores (`LARP_AUDIO_CORES`),
+                    // out of EcoQoS, and opt-in MMCSS (`LARP_AUDIO_MMCSS=1`).
+                    let _audio = crate::modules::placement::audio_thread(THREAD_PRIORITY_HIGHEST, "apu");
                     for job in receive {
                         finish(job);
                     }
