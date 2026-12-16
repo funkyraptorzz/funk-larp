@@ -176,6 +176,47 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
+/// Whether the external MFG Unlocker DLL is refused on `arch`: on an RTX 50 card (11 Dec,
+/// larp-frontier) its multi frame generation is the card's own, and the Unlocker in the process
+/// only adds a hook to the driver's frame generation (a device removed was seen on an RTX 5070
+/// with it). The built-in unlocker stays available there.
+fn external_unlocker_refused(arch: larp_hle::mfg::Arch) -> bool {
+    arch == larp_hle::mfg::Arch::Blackwell
+}
+
+/// MFG Unlocker's overlay settings file, read beside larp.exe.
+const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
+/// Its menu key as Insert (`VK_INSERT`, 45): the Unlocker's default, Backspace, is the
+/// keyboard's Back in the title's bindings.
+const MFG_UI_INI_DEFAULT: &str = "[Overlay]\r\nToggleKey=45\r\n";
+
+/// Makes [`MFG_UI_INI`] in `dir` with [`MFG_UI_INI_DEFAULT`] when it is not there (a player's
+/// own file is left as it is), and says which key opens the Unlocker's menu.
+fn mfg_menu_key_in(dir: &Path) -> &'static str {
+    let ini = dir.join(MFG_UI_INI);
+    if ini.is_file() {
+        return "RTX40MFG-UI.ini's ToggleKey opens its menu";
+    }
+    match std::fs::write(&ini, MFG_UI_INI_DEFAULT) {
+        Ok(()) => {
+            tracing::info!(path = %ini.display(), "MFG Unlocker: menu key set to Insert (ToggleKey=45)");
+            "Insert opens its menu"
+        }
+        Err(e) => {
+            tracing::warn!(path = %ini.display(), error = %e, "MFG Unlocker: RTX40MFG-UI.ini not written");
+            "Backspace opens its menu"
+        }
+    }
+}
+
+/// [`mfg_menu_key_in`] beside larp.exe.
+fn mfg_menu_key() -> &'static str {
+    match std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        Some(dir) => mfg_menu_key_in(&dir),
+        None => "Backspace opens its menu",
+    }
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]).
@@ -194,6 +235,19 @@ pub fn load_mfg() {
             "LARP_MFG_UNLOCKER=1: built-in native MFG unlocker active (no external mfg\\winmm.dll needed on RTX 40/50)"
         );
         return;
+    }
+    if external_unlocker_refused(arch) {
+        if let Some(proxy) = &beside_proxy {
+            tracing::warn!(
+                path = %proxy.display(),
+                "MFG Unlocker: a winmm.dll proxy is already loaded beside larp.exe on an RTX 50 card \
+                 (its multi frame generation is its own); remove it if the device is removed"
+            );
+        } else {
+            tracing::warn!("MFG Unlocker: external DLL not loaded, this is an RTX 50 card (its multi frame generation is its own); built-in unlocker stays");
+            println!("mods           MFG Unlocker not loaded: an RTX 50 card has multi frame generation of its own");
+            return;
+        }
     }
     let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
@@ -221,11 +275,12 @@ pub fn load_mfg() {
                 "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
             );
         }
+        let menu = mfg_menu_key();
         tracing::info!(
             path = %proxy.display(),
-            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
+            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe ({menu})"
         );
-        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        eprintln!("MFG Unlocker active ({}). {menu}.", proxy.display());
         warn_ampere_external_unlocker_dlss();
         return;
     }
@@ -237,6 +292,8 @@ pub fn load_mfg() {
         );
         return;
     }
+    // Before the DLL loads: it reads its overlay settings when it starts.
+    let menu = mfg_menu_key();
     match load_library(&dll) {
         Ok(()) => {
             larp_hle::mfg::set_external_loaded(true);
@@ -249,8 +306,8 @@ pub fn load_mfg() {
                     "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
                 );
             }
-            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            tracing::info!(path = %dll.display(), "MFG Unlocker loaded ({menu})");
+            eprintln!("MFG Unlocker loaded ({}). {menu}.", dll.display());
             warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
@@ -613,6 +670,32 @@ mod fg_choice_tests {
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+    }
+
+    #[test]
+    fn external_unlocker_is_refused_only_on_rtx_50() {
+        use larp_hle::mfg::Arch;
+        assert!(external_unlocker_refused(Arch::Blackwell));
+        assert!(!external_unlocker_refused(Arch::Ada));
+        assert!(!external_unlocker_refused(Arch::AmpereTuring));
+        assert!(!external_unlocker_refused(Arch::Other));
+    }
+
+    #[test]
+    fn mfg_menu_ini_binds_insert() {
+        assert!(MFG_UI_INI_DEFAULT.starts_with("[Overlay]\r\n"));
+        assert!(MFG_UI_INI_DEFAULT.contains("ToggleKey=45\r\n"), "VK_INSERT is 0x2D");
+        let dir = std::env::temp_dir().join(format!("larp-mfg-ini-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join(MFG_UI_INI);
+        let _ = std::fs::remove_file(&ini);
+        assert_eq!(mfg_menu_key_in(&dir), "Insert opens its menu");
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), MFG_UI_INI_DEFAULT);
+        // A player's own file is left as it is.
+        std::fs::write(&ini, "[Overlay]\r\nToggleKey=36\r\n").unwrap();
+        assert_eq!(mfg_menu_key_in(&dir), "RTX40MFG-UI.ini's ToggleKey opens its menu");
+        assert!(std::fs::read_to_string(&ini).unwrap().contains("ToggleKey=36"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
