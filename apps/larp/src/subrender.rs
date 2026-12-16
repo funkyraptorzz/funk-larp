@@ -1,5 +1,5 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! CPU-aware recording-thread counts, with an explicit override through
+//! `LARP_SUBRENDER_WORKERS` (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -696,37 +696,40 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`, unless the host runs the
-/// title's compute queues on a compute queue (`LARP_ASYNC_COMPUTE`, opt-in,
-/// off by default): more threads turn the title's async compute off (the switch
-/// [`recording_threads`] patches), so unasked the title keeps its own when
-/// async compute is enabled.
+/// `LARP_SUBRENDER_WORKERS` asks for, else a CPU-aware default capped at
+/// `most`, unless the host runs the title's compute queues on a compute queue
+/// (`LARP_ASYNC_COMPUTE`, opt-in, off by default): more threads turn the
+/// title's async compute off (the switch [`recording_threads`] patches), so
+/// unasked the title keeps its own when async compute is enabled.
 fn asked(most: usize) -> Option<usize> {
     let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
-    asked_with(text.as_deref(), most, larp_gpu::async_compute_enabled)
+    let budget = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Recording);
+    asked_with(text.as_deref(), most, budget, larp_gpu::async_compute_enabled)
 }
 
-/// [`asked`] for `LARP_SUBRENDER_WORKERS`'s value `text` and whether the
-/// host has async compute (asked only when `text` is unset).
-fn asked_with(text: Option<&str>, most: usize, async_compute: impl FnOnce() -> bool) -> Option<usize> {
-    let Some(text) = text else {
-        if most > BUILT && async_compute() {
-            tracing::info!(
-                "recording threads: {BUILT} (stock, async compute enabled; set LARP_SUBRENDER_WORKERS={most} for {most} \
-                 threads with async compute off)"
-            );
-            return None;
+/// Resolve an explicit count or use the recording pool's budget. All
+/// automatic values honor the host's async compute setting.
+fn asked_with(text: Option<&str>, most: usize, budget: usize, async_compute: impl FnOnce() -> bool) -> Option<usize> {
+    let default = budget.min(most);
+    let text = text.unwrap_or("auto").trim();
+    if text != "0" && !text.eq_ignore_ascii_case("auto") && !text.is_empty() {
+        if let Ok(n) = text.parse::<usize>() {
+            let count = n.max(BUILT).min(most);
+            if count != n {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is outside {BUILT} to {most}; using {count}");
+            }
+            return (count > BUILT).then_some(count);
         }
-        return (most > BUILT).then_some(most);
-    };
-    match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
-            None
-        }
+        tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not Auto or a number; using automatic selection");
     }
+    if default > BUILT && async_compute() {
+        tracing::info!(
+            "recording threads: {BUILT} (stock, async compute enabled; set LARP_SUBRENDER_WORKERS={default} for {default} \
+             threads with async compute off)"
+        );
+        return None;
+    }
+    (default > BUILT).then_some(default)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -896,25 +899,25 @@ mod tests {
 
     #[test]
     fn unasked_threads_keep_the_titles_async_compute_when_the_host_has_it() {
-        // Unset, async compute on: the title's 5, async compute left on.
-        assert_eq!(asked_with(None, 8, || true), None);
-        // Unset, async compute off (`LARP_ASYNC_COMPUTE=0` or one queue): 8 as before.
-        assert_eq!(asked_with(None, 8, || false), Some(8));
-        // A build with no added threads: 5 either way.
-        assert_eq!(asked_with(None, BUILT, || false), None);
+        for value in [None, Some("auto"), Some(" Auto "), Some("0"), Some(""), Some("eight")] {
+            assert_eq!(asked_with(value, 8, 8, || true), None);
+            assert_eq!(asked_with(value, 8, 8, || false), Some(8));
+        }
+        assert_eq!(asked_with(None, 8, 6, || false), Some(6));
+        assert_eq!(asked_with(None, 6, 8, || false), Some(6));
+        assert_eq!(asked_with(None, 8, BUILT, || false), None);
+        assert_eq!(asked_with(None, BUILT, 8, || false), None);
     }
 
     #[test]
     fn asked_threads_are_obeyed_whatever_async_compute_is() {
         let never = || -> bool { panic!("async compute is not asked when the count is set") };
-        assert_eq!(asked_with(Some("5"), 8, never), None);
-        assert_eq!(asked_with(Some("6"), 8, never), Some(6));
-        assert_eq!(asked_with(Some(" 8 \r\n"), 8, never), Some(8));
-        assert_eq!(asked_with(Some("7"), 8, never), Some(7));
-        // Outside 5..=most, or not a number: the title's 5.
-        assert_eq!(asked_with(Some("9"), 8, never), None);
-        assert_eq!(asked_with(Some("4"), 8, never), None);
-        assert_eq!(asked_with(Some("eight"), 8, never), None);
+        assert_eq!(asked_with(Some("5"), 8, 8, never), None);
+        assert_eq!(asked_with(Some("6"), 8, 8, never), Some(6));
+        assert_eq!(asked_with(Some(" 8 \r\n"), 8, 5, never), Some(8));
+        assert_eq!(asked_with(Some("7"), 8, 8, never), Some(7));
+        assert_eq!(asked_with(Some("9"), 8, 6, never), Some(8));
+        assert_eq!(asked_with(Some("4"), 8, 8, never), None);
     }
 
     #[test]
