@@ -587,12 +587,16 @@ fn half(v: f32) -> u16 {
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
+/// made linear for the float one. With `pq_white` the ten-bit format is an
+/// HDR10 output's: the colours are put in PQ, their white at that many nits.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, pq_white: Option<f32>) {
+    // A panel has few colours, most of them in runs.
+    let mut words = std::collections::HashMap::<[u8; 3], u32>::new();
+    let mut last: Option<([u8; 3], u32)> = None;
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -619,7 +623,14 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+                        let v = match (pq_white, last) {
+                            (None, _) => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
+                            (Some(_), Some((colour, word))) if colour == [r, g, b] => word,
+                            (Some(white), _) => {
+                                *words.entry([r, g, b]).or_insert_with(|| crate::hdr::pq_word([r, g, b], white))
+                            }
+                        };
+                        last = Some(([r, g, b], v));
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -1034,6 +1045,9 @@ mod copy {
         buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         pool: Vec<Arc<UploadSlot>>,
         number: u64,
+        /// The paper white the panel's words were made at (`encode`'s
+        /// `pq_white`): none on an SDR output.
+        white: Option<f32>,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
@@ -1125,10 +1139,13 @@ mod copy {
         height: u32,
     ) -> Option<Vec<Held>> {
         let texel = texel(format)?;
+        // One reading for all the places, so that a brightness moved now
+        // changes them in the same frame.
+        let white = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
         let buffers: Vec<Held> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, white))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1144,6 +1161,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        white: Option<f32>,
     ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -1156,9 +1174,18 @@ mod copy {
             buffer: None,
             pool: Vec::new(),
             number: 0,
+            white,
             inset: 0,
             blend: false,
         });
+        // The words hold the paper white (the blend pass reads its own at
+        // each draw): drawn again in this frame, the buffers kept.
+        if d.white != white {
+            d.white = white;
+            if !d.blend {
+                d.number = 0;
+            }
+        }
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
@@ -1216,7 +1243,7 @@ mod copy {
                 },
             };
             // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-            unsafe { encode(&picture, texel, slot.data, pitch as usize) };
+            unsafe { encode(&picture, texel, slot.data, pitch as usize, white) };
             d.buffer = Some((slot, footprint));
             d.number = number;
             d.inset = inset;
@@ -1294,6 +1321,25 @@ mod tests {
 
     fn columns(row: &Row) -> Vec<u16> {
         row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn ten_bit_words_are_display_values_on_sdr_and_pq_on_hdr10() {
+        let pixels = vec![[255, 128, 0], [255, 128, 0], [0, 0, 0], [255, 128, 0]];
+        let picture = super::Picture { width: 4, height: 1, pixels, rgba: None };
+        let words = |white| {
+            let mut to = [0u8; 16];
+            // SAFETY: one row of four four-byte texels.
+            unsafe { super::encode(&picture, super::Texel::Rgb10a2, to.as_mut_ptr(), 16, white) };
+            to.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>()
+        };
+        let sdr = 1023 | (513 << 10) | (3 << 30);
+        assert_eq!(words(None), [sdr, sdr, 3 << 30, sdr]);
+        for white in [80.0, 203.0] {
+            let pq = crate::hdr::pq_word([255, 128, 0], white);
+            assert_eq!(words(Some(white)), [pq, pq, 3 << 30, pq]);
+        }
+        assert_ne!(words(Some(80.0)), words(Some(203.0)));
     }
 
     #[test]
