@@ -2477,8 +2477,8 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed in a heap shared with other such copies. Reused ranges are
+    /// cleared before the first upload or shader access (`crate::ownedslab`).
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
@@ -2532,15 +2532,11 @@ impl Shadow {
                 }
                 None => {
                     // Else placed with other copies (`crate::ownedslab`), zeroed as a
-                    // committed buffer is.
-                    let placed_buf = (|| {
-                        let (heap, offset, placed) = crate::ownedslab::place(size)?;
-                        let buffer = host()?
-                            .owned_title_buffer(size, Some((&heap, offset)))
-                            .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    // committed buffer is (reused slots are GPU zero-filled ahead of use).
+                    let placed_buf = crate::ownedslab::owned_buffer(size).map(|(buffer, placed)| {
                         owned_slab = Some(placed);
-                        Some(buffer)
-                    })();
+                        buffer
+                    });
                     match placed_buf {
                         Some(buffer) => buffer,
                         None => {
@@ -2810,11 +2806,18 @@ impl Shadow {
         // whose first upload cannot be made. Else a piece of a card heap,
         // else committed ([`uploaded_buffer`]).
         let slab = if zeroed { None } else { crate::copyslab::take_card(size) };
+        let mut owned_slab = None;
         let (buffer, made_zeroed, card_made) = match &slab {
             Some(s) => (s.resource().clone(), true, None),
             None => {
                 let at = crate::copyslab::card_counting().then(std::time::Instant::now);
-                let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
+                let committed = || match crate::ownedslab::shadow_buffer(size, false) {
+                    Some((buffer, placed)) => {
+                        owned_slab = Some(placed);
+                        Some(buffer)
+                    }
+                    None => host.uav_buffer(crate::hostmem::Pool::Copies, size),
+                };
                 // No piece without the zeros its tail takes.
                 let (buffer, made_zeroed) = uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?;
                 // Only a committed copy is counted as one a card slab would serve.
@@ -2830,6 +2833,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.slab = slab;
+        shadow.owned_slab = owned_slab;
         if let Some(ns) = card_made {
             shadow.card_small = crate::copyslab::card_made(crate::copyslab::CardKind::Uploaded, size, ns);
         }
@@ -5734,12 +5738,24 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     }
     let host = host()?;
     let mut spilled = false;
+    let mut owned_slab = None;
     let mut on_card = None;
     if card_only {
         // If placement fails, the caller still has a usable system shadow.
         on_card = Some(card_for(size, &mut spilled)?);
     }
-    let Some((buffer, data)) = host.shared_buffer(crate::hostmem::Pool::Copies, size) else {
+    let placed_shared = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
+        // pool. A failed mapping drops the resource and its slab charge.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+        owned_slab = Some(place);
+        Some((buffer, data.cast::<u8>()))
+    });
+    let Some((buffer, data)) = placed_shared.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size)) else {
         if on_card.is_some() {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -5777,6 +5793,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         crate::copyslab::alive(size, true); // `LARP_COPY_SLABS`
     }
     shadow.card = card;
+    shadow.owned_slab = owned_slab;
     if spilled {
         shadow.place.spilled();
     }
