@@ -69,7 +69,9 @@ impl Shard {
 
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
-        Some(48..) => 768,
+        // 32 GB+ systems (accounting for BIOS/iGPU reservation yielding 31 GiB)
+        // auto-scale the decoded ZLIB working set to 1024 MiB.
+        Some(31..) => 1024,
         Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,
@@ -230,6 +232,20 @@ mod tests {
         assert_eq!(asked_mb(Some(" 64\t")), Some(64));
         assert_eq!(asked_mb(Some("lots")), None);
         assert_eq!(asked_mb(None), None);
+    }
+
+    #[test]
+    fn budget_auto_scales_on_32gb_plus_ram() {
+        assert_eq!(budget_mb(None), 0);
+        assert_eq!(budget_mb(Some(8)), 0);
+        assert_eq!(budget_mb(Some(15)), 192);
+        assert_eq!(budget_mb(Some(16)), 192);
+        assert_eq!(budget_mb(Some(24)), 512);
+        assert_eq!(budget_mb(Some(30)), 512);
+        assert_eq!(budget_mb(Some(31)), 1024);
+        assert_eq!(budget_mb(Some(32)), 1024);
+        assert_eq!(budget_mb(Some(48)), 1024);
+        assert_eq!(budget_mb(Some(64)), 1024);
     }
 
     #[test]

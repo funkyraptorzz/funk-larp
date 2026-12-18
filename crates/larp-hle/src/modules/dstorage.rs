@@ -291,15 +291,112 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<15> as *const (),
 ]);
 
+// Background streaming I/O priority, after larp-more-better (GPL-3.0-or-later)
+// and Tequila (`ae01ee1`): `LARP_DSTORAGE_LOW_IO_PRIO` / `LARP_DSTORAGE_MIP_NORMAL_PRIO`.
+// Each file keeps separate pools of reopened handles: bulk reads go through
+// handles hinted `IoPriorityHintLow`, while texture mip reads (into a mip
+// handle's transient buffer) and High/Realtime lane reads go through handles
+// left at normal priority, so high-speed driving's first-visible mips are not
+// starved by bulk background reads and no read pays a `SetFileInformationByHandle`
+// of its own. The title's original handle keeps its default priority for serial reads.
+
+thread_local! {
+    /// True while a DirectStorage worker is running a bulk (non-mip, non-high)
+    /// read that should use a low-priority handle when `LARP_DSTORAGE_LOW_IO_PRIO` is on.
+    static READ_BULK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BulkReadGuard(bool);
+
+impl BulkReadGuard {
+    fn enter(bulk: bool) -> Self {
+        let prev = READ_BULK.replace(bulk);
+        Self(prev)
+    }
+}
+
+impl Drop for BulkReadGuard {
+    fn drop(&mut self) {
+        READ_BULK.set(self.0);
+    }
+}
+
+/// `FILE_IO_PRIORITY_HINT_INFO` at an eight-byte-aligned address.
+#[repr(C, align(8))]
+struct AlignedHint(windows_sys::Win32::Storage::FileSystem::FILE_IO_PRIORITY_HINT_INFO);
+
+static LOW_IO_PRIO_ACCEPTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOW_IO_PRIO_REJECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wine maps I/O priority hints to nothing useful and some versions reject
+/// them; keep its handles as they are.
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+fn low_io_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !on_wine() && default_on(&ON, "LARP_DSTORAGE_LOW_IO_PRIO")
+}
+
+fn mip_normal_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    default_on(&ON, "LARP_DSTORAGE_MIP_NORMAL_PRIO")
+}
+
+/// Whether a read goes at normal I/O priority: texture mips (into a mip
+/// handle's transient buffer) and High/Realtime lanes.
+fn read_is_foreground(mip_normal: bool, class: usize, into: Option<&Destination>) -> bool {
+    mip_normal && (class >= 2 || matches!(into, Some(Destination::Buffer(_))))
+}
+
+/// Hints a reopened bulk reader `IoPriorityHintLow`; a refusal leaves it at
+/// normal priority (counted, said once).
+fn hint_low_io_priority(reader: &std::fs::File) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
+    };
+    let hint = AlignedHint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: the reader and the aligned input live through this synchronous call.
+    let accepted = unsafe {
+        SetFileInformationByHandle(
+            reader.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&raw const hint.0).cast(),
+            size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        )
+    } != 0;
+    let count = if accepted { &LOW_IO_PRIO_ACCEPTED } else { &LOW_IO_PRIO_REJECTED };
+    count.fetch_add(1, Ordering::Relaxed);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            accepted,
+            error = (!accepted).then(|| std::io::Error::last_os_error().to_string()),
+            "dstorage: LARP_DSTORAGE_LOW_IO_PRIO first background reader"
+        );
+    });
+}
+
 // Files.
 
 struct File {
     generation: u64,
     file: std::fs::File,
-    /// Handles the workers read through, reopened from `file` and given
-    /// back after each read. A synchronous handle runs one read at a time,
-    /// so workers sharing `file` would wait for each other's reads.
+    /// Normal-priority handles reopened from `file` and given back after each
+    /// foreground (mip / High / Realtime) read.
     readers: Mutex<Vec<std::fs::File>>,
+    /// Low-priority (`IoPriorityHintLow`) handles reopened from `file` for
+    /// bulk background reads when `LARP_DSTORAGE_LOW_IO_PRIO` is active.
+    bulk_readers: Mutex<Vec<std::fs::File>>,
     /// No more handles are opened: `file` is on a drive that seeks (or one
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
@@ -318,17 +415,13 @@ impl File {
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
             file,
             readers: Mutex::new(Vec::new()),
+            bulk_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
         }
     }
 
-    /// A handle of its own for one read: a returned one, else `file`
-    /// reopened (`None` if the host refuses; read through `file` then).
-    fn reader(&self) -> Option<std::fs::File> {
-        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Some(reader);
-        }
+    fn reopen(&self) -> Option<std::fs::File> {
         if self.no_readers.load(Ordering::Relaxed) {
             return None;
         }
@@ -345,6 +438,37 @@ impl File {
         }
         // SAFETY: a handle we just opened and nobody else owns.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    /// A normal-priority handle of its own for one read: a returned one, else
+    /// `file` reopened (`None` if the host refuses; read through `file` then).
+    #[cfg(test)]
+    fn reader(&self) -> Option<std::fs::File> {
+        self.reader_with_priority(false)
+    }
+
+    fn reader_with_priority(&self, bulk: bool) -> Option<std::fs::File> {
+        let pool = if bulk { &self.bulk_readers } else { &self.readers };
+        if let Some(reader) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        let reader = self.reopen()?;
+        if bulk {
+            hint_low_io_priority(&reader);
+        }
+        Some(reader)
+    }
+
+    /// Acquires a reader handle for the current thread's read priority
+    /// (`(handle, is_bulk)`).
+    fn reader_for_current_read(&self) -> Option<(std::fs::File, bool)> {
+        let bulk = low_io_priority_enabled() && READ_BULK.get();
+        self.reader_with_priority(bulk).map(|reader| (reader, bulk))
+    }
+
+    fn return_reader(&self, reader: std::fs::File, bulk: bool) {
+        let pool = if bulk { &self.bulk_readers } else { &self.readers };
+        pool.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
 }
 
@@ -546,6 +670,8 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
+    /// The lane's priority class (low, normal, high, real-time).
+    class: usize,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -777,7 +903,10 @@ fn run_job<'a>(
     landed: fn(Destination, bool),
 ) -> MutexGuard<'a, Lanes> {
     stats::started(job.queued);
+    let mip_normal = mip_normal_priority_enabled();
+    let _io_prio = BulkReadGuard::enter(!read_is_foreground(mip_normal, job.class, job.into.as_ref()));
     let mut result = execute_guarded(&job, execute);
+    drop(_io_prio);
     // Release source staging budget before synchronous mip landing so another
     // queued read can enter staging without waiting on GPU upload scheduling.
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -969,6 +1098,7 @@ impl Lanes {
         Some(Job {
             lane: id,
             seq,
+            class,
             request,
             into,
             staging,
@@ -1743,8 +1873,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let reader = state.reader();
-    let file = reader.as_ref().unwrap_or(&state.file);
+    let reader = state.reader_for_current_read();
+    let file = reader.as_ref().map_or(&state.file, |(f, _)| f);
     let read = read_exact_with(
         out,
         request.offset,
@@ -1752,8 +1882,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         inflate_cache::release_decoded,
     )
     .map_err(|(_, error)| error);
-    if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    if let Some((reader, bulk)) = reader {
+        state.return_reader(reader, bulk);
     }
     read
 }
@@ -2075,6 +2205,7 @@ mod queue_tests {
             generation: 1,
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
+            bulk_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
         };
@@ -2156,6 +2287,7 @@ mod queue_tests {
             generation: 2,
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
+            bulk_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
         };
@@ -2807,5 +2939,70 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn mip_and_high_reads_take_normal_io_priority() {
+        assert!(!read_is_foreground(true, 1, None));
+        assert!(!read_is_foreground(true, 0, Some(&Destination::Title)));
+        assert!(read_is_foreground(true, 2, None));
+        assert!(read_is_foreground(true, 3, Some(&Destination::Title)));
+        assert!(!read_is_foreground(false, 3, None));
+
+        // Mip transient buffer destination gets foreground priority even on a normal/low lane.
+        let _one = mip_buffers();
+        let (handle, ptr) = mip_handle_with_buffer(64);
+        let dest = larp_gpu::mips::destination(ptr as usize, 64);
+        assert!(matches!(dest, Destination::Buffer(_)));
+        assert!(read_is_foreground(true, 0, Some(&dest)));
+        assert!(read_is_foreground(true, 1, Some(&dest)));
+        assert!(!read_is_foreground(false, 1, Some(&dest)));
+        larp_gpu::mips::landed(dest, false);
+        larp_gpu::mips::release(handle);
+    }
+
+    #[test]
+    fn bulk_and_foreground_reads_use_separate_handle_pools() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-io-prio-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: file.cast_const(),
+            offset: 8,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut out = [0u8; 16];
+        {
+            let _bulk = BulkReadGuard::enter(true);
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+        }
+        {
+            let _fg = BulkReadGuard::enter(false);
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+        }
+        // SAFETY: created above and not shared.
+        let st = &unsafe { &*file.cast::<Instance<File>>() }.state;
+        let normal_count = st.readers.lock().unwrap().len();
+        let bulk_count = st.bulk_readers.lock().unwrap().len();
+        if low_io_priority_enabled() {
+            assert_eq!(bulk_count, 1, "bulk read must return handle to bulk_readers pool");
+            assert_eq!(normal_count, 1, "foreground read must return handle to normal readers pool");
+        } else {
+            assert_eq!(bulk_count, 0);
+            assert_eq!(normal_count, 1);
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 }
