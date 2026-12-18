@@ -129,6 +129,38 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | CFG_MERGE | RANGE | HOIST | FPCLASS | RAYQ;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+/// The D2 passes ([`d2`], from larp-more-better v0.6.3, GPL-3.0): not
+/// passes of `LARP_SHADER_OPT` (outside [`ALL`]) but of `LARP_SHADER_D2`
+/// (`emit::switches::shader_d2`, every one unless `0`), added to the
+/// module's passes by `Shader::clean_up`. This one: fence bits of memory
+/// nothing has written, group syncs of a group that is one wave, and
+/// barriers another already covers, dropped.
+pub const BARRIER: u32 = 1 << 12;
+/// D2: clamps and bounds checks the interval and known bits of their
+/// operands decide.
+pub const LDSRANGE: u32 = 1 << 13;
+/// D2: wave operations on a value every lane of the wave shares.
+pub const WAVESPLIT: u32 = 1 << 14;
+/// D2: descriptor handles, resource sizes and constant buffer rows no
+/// iteration changes, made once before their loop.
+pub const DESCHOIST: u32 = 1 << 15;
+/// D2: memory-only barriers that repeat, merged.
+pub const MEMFENCE: u32 = 1 << 16;
+/// Every D2 pass.
+pub const D2: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
+
+/// What the D2 passes know of the program besides its module
+/// (`Shader::clean_up`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptContext {
+    pub is_compute: bool,
+    pub is_mesh: bool,
+    pub threads: Option<[u32; 3]>,
+    pub wave_size: Option<u32>,
+    pub host_wave: u32,
+    pub title_lds_dwords: u32,
+    pub total_lds_dwords: u32,
+}
 
 /// Block count above which [`CFG_MERGE`] caps cross-block [`REUSE`] of cheap
 /// 1-cycle ALU/cast/handle values to avoid register-pressure live-range blowup
@@ -465,11 +497,33 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
+    /// Per block: its immediate dominator (the entry its own; `usize::MAX`
+    /// not reached).
+    pub(super) idom: Vec<usize>,
+    /// Per block: its place in `order` (`usize::MAX` not reached).
+    pub(super) rpo: Vec<usize>,
+}
+
+impl Tree {
+    /// Whether block `a` dominates block `b` (both reached).
+    pub(super) fn dominates(&self, a: usize, mut b: usize) -> bool {
+        if self.rpo[a] == usize::MAX || self.rpo[b] == usize::MAX {
+            return false;
+        }
+        while self.rpo[b] > self.rpo[a] {
+            let parent = self.idom[b];
+            if parent == b || parent == usize::MAX {
+                break;
+            }
+            b = parent;
+        }
+        b == a
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -512,7 +566,7 @@ impl Facts {
     }
 }
 
-fn mask(bits: u32) -> u64 {
+pub(super) fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
 
@@ -526,7 +580,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -537,7 +591,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -596,7 +650,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with(passes, &OptContext::default());
+    }
+
+    /// [`Self::optimise`], with what the D2 passes ([`D2`]) know of the
+    /// program besides its module.
+    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) {
         let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let sync_effects = |effects: &mut Option<Vec<Effect>>, funcs: &[Func]| {
@@ -680,6 +741,42 @@ impl Module {
                 }
             }
         }
+        // The D2 passes, after the rounds (larp-more-better's order), then
+        // the merges their changes open up.
+        if passes & D2 != 0 && !self.blocks.is_empty() {
+            let mut d2_changed = false;
+            if passes & WAVESPLIT != 0 {
+                d2_changed |= self.pass_wavesplit(ctx);
+            }
+            if passes & LDSRANGE != 0 {
+                d2_changed |= self.pass_ldsrange(ctx);
+            }
+            if passes & DESCHOIST != 0 {
+                d2_changed |= self.pass_deschoist(ctx);
+            }
+            if passes & BARRIER != 0 {
+                d2_changed |= self.pass_barrier(ctx);
+            }
+            if passes & MEMFENCE != 0 {
+                d2_changed |= self.pass_memfence(ctx);
+            }
+            if d2_changed {
+                dead_clean = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+                    for _ in 0..4 {
+                        sync_effects(&mut effects, &self.funcs);
+                        let effects = effects.as_deref().expect("effects computed");
+                        let mut changed = self.merge(passes, effects);
+                        if passes & FOLD != 0 {
+                            changed |= self.prune();
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if passes & (FOLD | DEAD) == (FOLD | DEAD)
             && !self.blocks.is_empty()
             && self.retype_float_joins()
@@ -724,7 +821,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -800,6 +897,8 @@ impl Module {
             order,
             children,
             preds,
+            idom,
+            rpo: number,
         }
     }
 
@@ -3860,8 +3959,12 @@ impl Module {
     }
 }
 
+#[path = "d2.rs"]
+mod d2;
 #[path = "fpclass.rs"]
 mod fpclass;
+#[path = "uniform_analysis.rs"]
+mod uniform_analysis;
 #[path = "vec_loads.rs"]
 mod vec_loads;
 #[path = "wave_idioms.rs"]

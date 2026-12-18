@@ -1550,3 +1550,120 @@ mod gpu {
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
 }
+
+/// The ray-tile sorts' scans after per-lane loops (`lower::scan_blocks`) and their group-indexed
+/// LDS bounds (`lower::group_derived`). Ported from larp-more-better v0.6.3 (GPL-3.0).
+mod lane_loop_scan_tests {
+    use super::super::lower;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, structure};
+
+    const V_MOV_V3_S5: u32 = 0x7E06_0205;
+    const S_MOV_S5_ZERO: u32 = 0xBE85_0380;
+    const S_LOAD_DWORDX4_S8_S4: [u32; 2] = [0xF408_0202, 125 << 25];
+    const V_MOV_V2_S0: u32 = 0x7E04_0200;
+    const S_MOV_B32_S14_EXEC: u32 = 0xBE8E_037E;
+    const V_MOV_V5_ZERO: u32 = 0x7E0A_0280;
+    const V_CMP_LT_U32_VCC_V5_V0: u32 = 0x7D82_0105;
+    const S_AND_B32_EXEC_EXEC_VCC: u32 = 0x877E_6A7E;
+    const S_CBRANCH_EXECZ_PAST_THE_LOOP: u32 = 0xBF88_0002;
+    const V_ADD_V5_ONE: u32 = 0x4A0A_0A81;
+    const S_BRANCH_BACK_TO_THE_TEST: u32 = 0xBF82_FFFB;
+    const S_MOV_B32_EXEC_S14: u32 = 0xBEFE_030E;
+    const V_LSHL_V1_V3_BY_9: u32 = 0x3402_0689;
+    const V_LSHL_V4_V0_BY_2: u32 = 0x3408_0082;
+    const DS_WRITE_B32_V1_V2: [u32; 2] = [0xD834_0000, 0x0000_0201];
+    const DS_READ_B32_V0_V4: [u32; 2] = [0xD8D8_0000, 0x0000_0004];
+    const S_WAITCNT_LGKMCNT_0: u32 = 0xBF8C_C07F;
+    const BUFFER_STORE_DWORD_V0_S8: [u32; 2] = [0xE070_0000, 0x8002_0000];
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn program(body: &[u32]) -> NativeProgram {
+        let mut words = vec![V_MOV_V3_S5, S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.push(V_MOV_V2_S0);
+        words.extend(body);
+        words.extend(BUFFER_STORE_DWORD_V0_S8);
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7 | 1 << 15, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn jump_latched_loop() -> Vec<u32> {
+        vec![
+            S_MOV_B32_S14_EXEC,
+            V_MOV_V5_ZERO,
+            V_CMP_LT_U32_VCC_V5_V0,
+            S_AND_B32_EXEC_EXEC_VCC,
+            S_CBRANCH_EXECZ_PAST_THE_LOOP,
+            V_ADD_V5_ONE,
+            S_BRANCH_BACK_TO_THE_TEST,
+            S_MOV_B32_EXEC_S14,
+        ]
+    }
+
+    fn group_indexed_lds() -> Vec<u32> {
+        let mut body = vec![V_LSHL_V1_V3_BY_9, V_LSHL_V4_V0_BY_2];
+        body.extend(DS_WRITE_B32_V1_V2);
+        body.extend(DS_READ_B32_V0_V4);
+        body.push(S_WAITCNT_LGKMCNT_0);
+        body
+    }
+
+    fn block_with(p: &ir::Program, name: &str) -> usize {
+        p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == name)).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn group_indexed_lds_addresses_are_found_and_thread_indexed_ones_are_not() {
+        let native = program(&group_indexed_lds());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let io = io::raise(&p, &native).expect("IO");
+        let derived = lower::group_derived(&p, &io);
+        let address = |name: &str| {
+            let inst = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == name).expect(name);
+            let crate::gfx10::Fields::Ds { addr: Some(crate::gfx10::Operand::Vector { reg, .. }), .. } = &inst.fields else {
+                panic!("{name} address")
+            };
+            inst.read(ir::Reg::V(*reg)).expect("address value")
+        };
+        assert!(derived.contains(&address("ds_write_b32")));
+        assert!(!derived.contains(&address("ds_read_b32")));
+    }
+
+    #[test]
+    fn the_blocks_after_a_lane_loop_are_behind_it_and_the_loop_is_not() {
+        let native = program(&jump_latched_loop());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let after = lower::after_own_loops(&st).expect("after own loops");
+        let inside = lower::own_loop_blocks(&st).expect("own loop blocks");
+        assert!(after[block_with(&p, "buffer_store_dword")]);
+        assert!(!after[block_with(&p, "v_add_nc_u32")] && inside[block_with(&p, "v_add_nc_u32")]);
+        assert!(!after[0]);
+        // no wave reduction behind the loop: nothing goes through LDS
+        let every = vec![true; st.exits.len()];
+        assert!(lower::scan_blocks(&p, &st, &every, false).is_none());
+    }
+}

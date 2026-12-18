@@ -39,7 +39,22 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    read_title(at, bytes).then_some(v)
+}
+
+/// Reads title memory at `at` into `dst` for a builder call's records: in place first
+/// (`LARP_RT_FAST_READ`, default on: [`crate::safecopy::copy_known`], whose faults the vectored
+/// handler answers), else, or when a page of it faulted, as every other reader does
+/// ([`crate::host::read_into`], which asks the kernel about memory not known readable). False if
+/// neither could read all of it.
+pub(crate) fn read_title(at: u64, dst: &mut [u8]) -> bool {
+    read_title_by(crate::perf_flags::rt_fast_read(), at, dst)
+}
+
+fn read_title_by(in_place: bool, at: u64, dst: &mut [u8]) -> bool {
+    // (the first 64 KiB of the address space are never memory: an offset taken from null)
+    (in_place && at >= 0x1_0000 && crate::safecopy::copy_known(at as *const u8, dst.as_mut_ptr(), dst.len()))
+        || crate::host::read_into(at as *const u8, dst)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -61,7 +76,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if records.is_empty() || read_title(ib + 12, &mut records) {
         packed_indices_len(d0, d1, &records)
     } else {
         // The records could not be read: the furthest placement falls back
@@ -421,5 +436,46 @@ mod tests {
         assert_eq!(packed_indices_len(0, 0, &[]), 12 + 256 + 4);
         assert_eq!(packed_indices_len(1, 0, &[]), 12 + 16 + 2 * 0x1FFFF + 256 + 4);
         assert_eq!(packed_indices_len(0, 5, &[]), 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4);
+    }
+}
+
+#[cfg(test)]
+mod fast_read_tests {
+    use super::{read, read_title_by};
+
+    #[test]
+    fn both_ways_read_the_same_bytes() {
+        let src: Vec<u8> = (0..80u8).collect();
+        for in_place in [false, true] {
+            let mut dst = [0u8; 80];
+            assert!(read_title_by(in_place, src.as_ptr() as u64, &mut dst));
+            assert_eq!(dst.as_slice(), src.as_slice(), "in place: {in_place}");
+        }
+        assert_eq!(read::<u32>(src.as_ptr() as u64), Some(0x0302_0100));
+    }
+
+    #[test]
+    fn memory_that_is_not_there_is_refused_by_both_ways() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: two pages of our own, the second made inaccessible, freed below.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!at.is_null());
+            let mut was = 0;
+            assert_ne!(VirtualProtect(at.cast::<u8>().add(0x1000).cast(), 0x1000, PAGE_NOACCESS, &mut was), 0);
+            // (a record that runs into the page not there)
+            let record = at as u64 + 0x1000 - 8;
+            for in_place in [false, true] {
+                assert!(!read_title_by(in_place, record, &mut [0u8; 16]), "in place: {in_place}");
+                assert!(read_title_by(in_place, record, &mut [0u8; 8]), "in place: {in_place}");
+            }
+            VirtualFree(at, 0, MEM_RELEASE);
+        }
+        assert_eq!(read::<u64>(0), None);
+        for in_place in [false, true] {
+            assert!(!read_title_by(in_place, 0x40, &mut [0u8; 4]), "in place: {in_place}");
+        }
     }
 }

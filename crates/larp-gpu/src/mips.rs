@@ -430,9 +430,22 @@ struct Buffer {
 /// A transient buffer's bytes, freed with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
+///
+/// With the pool (`LARP_MIPS_READ_POOL`, default on; after larp-more-better,
+/// GPL-3.0) the bytes are a block of a power-of-two size class, taken from
+/// blocks earlier buffers gave back where there is one, and given back at the
+/// end (up to [`POOL_BYTES`]). A reused block is not cleared: the storage
+/// queue writes every byte of a request's destination, zeroing what its
+/// decode does not reach (`larp_hle` dstorage `into_destination`), and a
+/// buffer is read ([`Memory::bytes`]) only once every byte has landed from
+/// requests that did not fail ([`landed`]).
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// The block's size: a class's ([`class_of`]) for a pooled one, else
+    /// `len.max(1)`.
+    cap: usize,
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -441,11 +454,128 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+/// The alignment of a buffer's bytes.
+const MEMORY_ALIGN: usize = 64;
+/// The smallest size class of the pool: 4 KiB.
+const POOL_MIN_SHIFT: u32 = 12;
+/// The classes, 4 KiB to 128 MiB ([`POOL_BYTES`]); a larger buffer has a
+/// block of its own, so large reads never over-allocate.
+const POOL_CLASSES: usize = 16;
+/// The most bytes the pool keeps for later buffers.
+const POOL_BYTES: usize = 128 << 20;
+/// How long an idle block is kept past the newest of its class
+/// ([`trim_read_pool`]); every idle block goes after it while RAM is low.
+const POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The class of a buffer of `len` bytes and its block's size; `None` past
+/// [`POOL_BYTES`].
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    if len > POOL_BYTES {
+        return None;
+    }
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+/// Idle blocks by class, oldest first with the time each came back, and
+/// their bytes.
+struct Pool {
+    free: [VecDeque<(usize, std::time::Instant)>; POOL_CLASSES],
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Pool {
+        Pool { free: [const { VecDeque::new() }; POOL_CLASSES], bytes: 0 }
+    }
+
+    /// The block of `class` given back last.
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let (at, _) = self.free.get_mut(class)?.pop_back()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    /// Keeps the block at `at` of `class` for a later buffer; false (the
+    /// caller frees it) when the pool would hold more than [`POOL_BYTES`].
+    fn give(&mut self, class: usize, cap: usize, at: usize, now: std::time::Instant) -> bool {
+        if self.bytes + cap > POOL_BYTES {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push_back((at, now));
+        self.bytes += cap;
+        true
+    }
+
+    /// The blocks idle for `idle` or more, taken out (with their size): all
+    /// of them with `all`, else all but the newest of each class.
+    fn expired(&mut self, now: std::time::Instant, idle: std::time::Duration, all: bool) -> Vec<(usize, usize)> {
+        let keep = usize::from(!all);
+        let mut expired = Vec::new();
+        for (class, free) in self.free.iter_mut().enumerate() {
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
+            while free.len() > keep && free.front().is_some_and(|&(_, at)| now.saturating_duration_since(at) >= idle) {
+                let Some((at, _)) = free.pop_front() else { break };
+                self.bytes -= cap;
+                expired.push((at, cap));
+            }
+        }
+        expired
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// Once a second (`crate::heaps::second`): blocks idle past [`POOL_IDLE`] go
+/// back to the system (every idle one while RAM is low), outside the pool's
+/// lock.
+pub(crate) fn trim_read_pool() {
+    let (now, low) = (std::time::Instant::now(), crate::heaps::low_ram());
+    let idle = if low { std::time::Duration::ZERO } else { POOL_IDLE };
+    let expired = POOL.lock().unwrap_or_else(|e| e.into_inner()).expired(now, idle, low);
+    for (at, cap) in expired {
+        free_block(at as *mut u8, cap);
+    }
+}
+
+/// Frees a block of `cap` bytes [`Memory`] allocated.
+fn free_block(at: *mut u8, cap: usize) {
+    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a block's layout");
+    // SAFETY: allocated with this layout by `Memory::block`, freed once.
+    unsafe { std::alloc::dealloc(at, layout) };
+}
+
 impl Memory {
+    /// `len` bytes (not 0) for a read: a pooled block (`LARP_MIPS_READ_POOL`)
+    /// or zeroed bytes of their own. Call with no lock of this module's held.
+    fn for_read(len: usize) -> Arc<Memory> {
+        if crate::perf_flags::mips_read_pool()
+            && let Some((class, cap)) = class_of(len)
+        {
+            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = reused.map_or_else(|| Self::block(cap), |at| at as *mut u8);
+            return Arc::new(Memory { at, len, cap, pooled: true });
+        }
+        Self::zeroed(len)
+    }
+
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let cap = len.max(1);
+        Arc::new(Memory { at: Self::block(cap), len, cap, pooled: false })
+    }
+
+    /// A zeroed block of `cap` bytes (not 0).
+    fn block(cap: usize) -> *mut u8 {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a block's layout");
+        // SAFETY: a layout of non-zero size.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        at
     }
 
     /// The bytes, to read.
@@ -454,15 +584,97 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `block`'s allocation, live while `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // The last reference: no request holds the bytes any more. A pooled
+        // block goes back for a later buffer, unless RAM is low.
+        if self.pooled
+            && !crate::heaps::low_ram()
+            && let Some((class, cap)) = class_of(self.len)
+            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize, std::time::Instant::now())
+        {
+            return;
+        }
+        free_block(self.at, self.cap);
+    }
+}
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{Memory, POOL_BYTES, POOL_CLASSES, Pool, class_of};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_read_takes_the_power_of_two_class_that_holds_it() {
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
+        assert_eq!(class_of(POOL_BYTES), Some((POOL_CLASSES - 1, POOL_BYTES)));
+        assert_eq!(class_of(POOL_BYTES + 1), None);
+        assert_eq!(class_of(600 << 20), None);
+    }
+
+    #[test]
+    fn blocks_given_back_are_taken_again_by_their_class_up_to_the_cap() {
+        let now = Instant::now();
+        let mut pool = Pool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000, now));
+        assert!(pool.give(3, 32 << 10, 0x2000, now));
+        assert_eq!(pool.bytes, 64 << 10);
+        assert_eq!(pool.take(4, 64 << 10), None);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert_eq!(pool.bytes, 0);
+        // Past the cap, the caller frees the block.
+        assert!(pool.give(15, POOL_BYTES / 2, 0x10_0000, now));
+        assert!(pool.give(15, POOL_BYTES / 2, 0x20_0000, now));
+        assert!(!pool.give(0, 4096, 0x3000, now));
+        assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn idle_blocks_expire_past_the_newest_of_their_class_or_all_when_asked() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(30);
+        let mut pool = Pool::new();
+        assert!(pool.give(0, 4096, 1, start));
+        assert!(pool.give(0, 4096, 2, start));
+        assert!(pool.give(1, 8192, 3, start));
+        assert!(pool.expired(start + idle - Duration::from_millis(1), idle, false).is_empty());
+        assert_eq!(pool.expired(start + idle, idle, false), [(1, 4096)]);
+        assert_eq!(pool.bytes, 4096 + 8192);
+        assert_eq!(pool.expired(start, Duration::ZERO, true), [(2, 4096), (3, 8192)]);
+        assert_eq!(pool.bytes, 0);
+    }
+
+    /// A buffer's bytes outlive the map's reference while a request holds
+    /// them; the block goes back only with the last reference.
+    #[test]
+    fn a_pooled_block_goes_back_with_its_last_reference() {
+        let memory = Memory::for_read(10_000);
+        assert_eq!(memory.len, 10_000);
+        assert!(memory.cap >= memory.len);
+        let held = memory.clone();
+        drop(memory);
+        // SAFETY: the held reference keeps the block; it is ours to write.
+        unsafe { std::ptr::write_bytes(held.at, 0x5A, held.len) };
+        drop(held);
+        let next = Memory::for_read(9_000);
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
+        assert!(next.cap >= next.len);
+        // Past the classes: a zeroed block of its own.
+        let big = Memory::for_read(POOL_BYTES + 1);
+        assert!(!big.pooled);
+        assert_eq!(big.cap, POOL_BYTES + 1);
     }
 }
 
@@ -1006,7 +1218,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READ_BYTES, len);
     // Allocated and zeroed before the mips' lock is taken: megabytes of it
     // held every other thread's mip call (a hitch of its own; Clancy da609f0).
-    let memory = Memory::zeroed(len as usize);
+    // A pooled block skips the allocation and the zeroing ([`Memory`]).
+    let memory = Memory::for_read(len as usize);
     with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {

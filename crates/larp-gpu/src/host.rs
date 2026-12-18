@@ -16038,10 +16038,160 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// frame generation owns it (`crate::slfg::buffers`), or as many as
+/// `LARP_SWAPCHAIN_BUFFERS` asks for while frame generation is off (the
+/// extra ones are what [`pace_presents`] lets fly).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else if frame_generation_off() {
+        asked_buffers()
+    } else {
+        BUFFERS
+    }
 }
+
+// ---- Presentation pacing coordination -------------------------------------------
+// Prevents double-pacing when Streamline, active FG, or Reflex is in control.
+// Ported from larp-more-better v0.6.3 (GPL-3.0).
+
+/// Parse `LARP_SWAPCHAIN_BUFFERS` (2..=4): how many back-buffers the swap
+/// chain is asked for while frame generation is off. Defaults to FUNK's
+/// [`BUFFERS`] (lmb defaults to 3), so pacing stays inert until asked for.
+const ASKED_BY_DEFAULT: u32 = BUFFERS;
+
+fn parse_swapchain_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(ASKED_BY_DEFAULT, |n| n.clamp(BUFFERS, 4))
+}
+
+fn asked_buffers() -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let buffers = parse_swapchain_buffers(std::env::var("LARP_SWAPCHAIN_BUFFERS").ok().as_deref());
+        if buffers != BUFFERS {
+            tracing::info!(
+                buffers,
+                in_flight = buffers - BUFFERS,
+                "swap chain: back buffers asked for (LARP_SWAPCHAIN_BUFFERS); presents in flight \
+                 are capped while Reflex and frame generation are off"
+            );
+        }
+        buffers
+    })
+}
+
+/// Returns `true` if no active FG (DLSS-G or Intel XeSS-FG) is running.
+fn frame_generation_off() -> bool {
+    crate::dlssfg::asked_count() == 0 && !crate::xefg::on()
+}
+
+/// How many in-flight presents to allow when pacing is active, or `None` to
+/// skip pacing entirely (Streamline, active FG, or Reflex is managing it).
+fn paced_in_flight_with(
+    streamline: bool,
+    fg_off: bool,
+    reflex_frame: u64,
+    ask: impl FnOnce() -> u32,
+) -> Option<usize> {
+    if streamline || !fg_off || reflex_frame != 0 {
+        return None;
+    }
+    let asked = ask();
+    (asked > BUFFERS).then(|| (asked - BUFFERS) as usize)
+}
+
+fn paced_in_flight(streamline: bool) -> Option<usize> {
+    paced_in_flight_with(
+        streamline,
+        frame_generation_off(),
+        crate::reflex::presenting(),
+        asked_buffers,
+    )
+}
+
+/// Telemetry counter: presents that were held by the pacing gate.
+static PACED_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits until the number of in-flight present-submissions in `flights` is at
+/// most `most`.  Removes already-landed entries from the front of `flights`.
+fn pace_presents(flights: &mut std::collections::VecDeque<u64>, most: usize) {
+    while let Some(oldest) = excess_flight(flights, FINISHED.load(Ordering::Acquire), most) {
+        PACED_WAITS.fetch_add(1, Ordering::Relaxed);
+        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+    }
+}
+
+fn excess_flight(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+    most: usize,
+) -> Option<u64> {
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
+    if most == 0 || flights.len() < most {
+        return None;
+    }
+    flights.pop_front()
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::{BUFFERS, excess_flight, parse_swapchain_buffers};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn back_buffers_are_funks_two_unless_asked_for_and_stay_between_two_and_four() {
+        assert_eq!(parse_swapchain_buffers(None), BUFFERS);
+        assert_eq!(parse_swapchain_buffers(Some("garbage")), BUFFERS);
+        assert_eq!(parse_swapchain_buffers(Some(" 3 ")), 3);
+        assert_eq!(parse_swapchain_buffers(Some("1")), BUFFERS);
+        assert_eq!(parse_swapchain_buffers(Some("2")), BUFFERS);
+        assert_eq!(parse_swapchain_buffers(Some("4")), 4);
+        assert_eq!(parse_swapchain_buffers(Some("5")), 4);
+        // The default keeps pacing inert: no flights beyond FUNK's two buffers.
+        assert_eq!(super::paced_in_flight_with(false, true, 0, || parse_swapchain_buffers(None)), None);
+    }
+
+    #[test]
+    fn streamline_skips_host_pacing_and_never_uses_asked_buffers() {
+        let mut asked_called = false;
+        let result = super::paced_in_flight_with(true, true, 0, || {
+            asked_called = true;
+            4
+        });
+        assert!(result.is_none());
+        assert!(!asked_called, "Streamline must never invoke asked_buffers()");
+    }
+
+    #[test]
+    fn pacing_is_skipped_when_fg_or_reflex_is_active() {
+        // FG active
+        assert!(super::paced_in_flight_with(false, false, 0, || 4).is_none());
+        // Reflex presenting
+        assert!(super::paced_in_flight_with(false, true, 1, || 4).is_none());
+        // Both off — pacing active
+        assert_eq!(super::paced_in_flight_with(false, true, 0, || 4), Some(2));
+        assert_eq!(super::paced_in_flight_with(false, true, 0, || BUFFERS), None);
+    }
+
+    #[test]
+    fn a_present_waits_only_for_flights_past_the_cap() {
+        let mut flights = VecDeque::from([5, 7]);
+        assert_eq!(excess_flight(&mut flights, 4, 1), Some(5));
+        assert_eq!(flights, [7]);
+        assert_eq!(excess_flight(&mut flights, 7, 1), None);
+        assert!(flights.is_empty());
+        let mut two = VecDeque::from([10, 11]);
+        assert_eq!(excess_flight(&mut two, 9, 2), Some(10));
+        assert_eq!(excess_flight(&mut two, 9, 2), None);
+        let mut none = VecDeque::from([1, 2, 3]);
+        assert_eq!(excess_flight(&mut none, 0, 0), None);
+        assert_eq!(none.len(), 3);
+    }
+}
+// ---- end presentation pacing ---------------------------------------------------
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -16111,6 +16261,11 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Submission stamps of presents currently in the air, used by the
+    /// presentation pacer to bound in-flight depth. Only active when
+    /// `LARP_SWAPCHAIN_BUFFERS` > 2 and neither Streamline/Reflex/FG is on.
+    /// Ported from larp-more-better v0.6.3 (GPL-3.0).
+    paced: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -19127,6 +19282,14 @@ impl Host {
                 // The frame cap and pacing (`crate::framecap`): with Streamline's or Intel's frame generation
                 // one present is all of a frame's pictures.
                 crate::framecap::pace(generating || xefg, true);
+                // Presentation pacing coordination: bound in-flight depth when
+                // `LARP_SWAPCHAIN_BUFFERS` > 2 and Streamline/Reflex/FG are all off.
+                // Ported from larp-more-better v0.6.3 (GPL-3.0).
+                let paced = paced_in_flight(streamline || crate::slfg::backend_streamline());
+                match paced {
+                    Some(most) => pace_presents(&mut p.paced, most),
+                    None => p.paced.clear(),
+                }
                 if let Some(prepared) = sl_frame {
                     crate::slfg::before_present(prepared, streamline_hudless, sl_warp);
                 } else if xefg {
@@ -19145,6 +19308,9 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if paced.is_some() {
+                        p.paced.push_back(flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);
@@ -19308,6 +19474,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                paced: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
             })

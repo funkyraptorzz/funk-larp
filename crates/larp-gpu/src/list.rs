@@ -10,6 +10,8 @@
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub(crate) mod v2_bind;
+
 use std::mem::offset_of;
 
 use windows::Win32::Graphics::Direct3D12::{

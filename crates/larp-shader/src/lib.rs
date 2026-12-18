@@ -92,8 +92,10 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/fpclass.rs"),
+        include_str!("emit/bitcode/uniform_analysis.rs"),
         include_str!("emit/bitcode/vec_loads.rs"),
         include_str!("emit/bitcode/wave_idioms.rs"),
         include_str!("emit/by_hash.rs"),
@@ -172,6 +174,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_NV_FAST_FLOAT",
     "LARP_OPT_CFG_MERGE",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

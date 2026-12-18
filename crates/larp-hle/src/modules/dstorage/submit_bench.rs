@@ -4,8 +4,10 @@ fn benchmark_submit_capacity_with_real_commands() {
     use std::hint::black_box;
     use std::time::Instant;
     for (batch, rounds) in [(1usize, 2000usize), (64, 2000), (4095, 300)] {
+        let lanes = test_lanes(32 << 20);
         let scheduler = Scheduler {
-            lanes: Mutex::new(test_lanes(32 << 20)),
+            active_destinations: lanes.destinations.active.clone(),
+            lanes: Mutex::new(lanes),
             work: Condvar::new(),
             finished: Condvar::new(),
         };

@@ -194,8 +194,8 @@ unsafe fn rel32_target(at: usize) -> usize {
 /// the title runs.
 pub fn install(blake3_hex: &str, base: usize, image_size: usize, code: &[(usize, usize)]) {
     let mask = larp_hle::settings::nofilter_mask();
-    if mask == 0 {
-        tracing::debug!("nofilter: every filter left to the title (nofilter_* off); nothing placed");
+    if mask == 0 && crate::mods::vise_loaded() {
+        tracing::debug!("nofilter: every filter left to VISE (nofilter_* off and VISE loaded); nothing placed");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(BUILD_1_0_2_1) {

@@ -384,7 +384,8 @@ pub const FIELDS: &[Field] = &[
     opt(4, "rt_struct_cache", "RT structure cache", "Opt-in cache of ray-tracing structures. Experimental.", TOGGLE, "off"),
     opt(4, "rt_fast_build", "RT fast build", "Opt-in fast ray-tracing builds. Off keeps the stock flags.", &["off", "tlas", "dynamic", "all"], "off"),
     hint(opt(4, "rt_ultra", "RT Ultra presets", "Opt-in ray-tracing tuning presets (LARP_RT_ULTRA). Off keeps the game's own values.", &["off", "auto", "crisp", "max", "raw"], "off"), "Opt-in. Applies at the next start."),
-    opt(4, "texture_bias", "Texture LOD bias", "Texture LOD softening under upscalers (LARP_TEXTURE_BIAS). Auto softens to curb moire; off/0 keeps the raw title bias.", &["auto", "off", "0", "0.25", "0.5", "1", "1.5", "2"], "auto"),
+    opt(4, "texture_bias", "Texture LOD bias", "Texture LOD softening under upscalers (LARP_TEXTURE_BIAS). Off (default) keeps the title's sharp mip bias; auto softens to curb moire.", &["off", "auto", "0", "0.25", "0.5", "1", "1.5", "2"], "off"),
+    opt(4, "aniso_16", "16x anisotropic filtering", "Raise plain anisotropic texture filtering to 16x (LARP_ANISO_16). Shadow and min/max samplers keep the title's own.", TOGGLE, "on"),
     opt(4, "f16_native", "Native half floats", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
     opt(4, "interp_high_half", "Interpolant high half", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
     opt(4, "trainer", "Trainer controller hold", "Pause pad input while a Z-ROX trainer menu is open.", TOGGLE, "off"),
@@ -1246,6 +1247,23 @@ mod tests {
             .apply(&[("rain_fix".into(), "on".into())], &defaults, |_| dir.path().join("b"))
             .unwrap();
         assert_eq!(files.values(&defaults).unwrap()["rain_fix"], "on");
+    }
+
+    #[test]
+    fn crisp_texture_defaults_agree_across_launcher_script_and_shipped_ini() {
+        // texture_bias off (the title's sharp mip bias) and aniso_16 on.
+        let defaults = script_defaults(include_str!("../../../scripts/launch-funk.ps1"));
+        let shipped = Ini::parse(include_str!("../../../scripts/options.funk.ini"));
+        for (key, want) in [("texture_bias", "off"), ("aniso_16", "on")] {
+            let f = field(key).unwrap();
+            assert_eq!(f.file, FileKind::Options, "{key}");
+            assert_eq!(f.default, want, "{key}");
+            assert_eq!(defaults[key], want, "{key}");
+            assert_eq!(shipped.get(key), Some(want), "{key}");
+        }
+        assert!(accepts(field("texture_bias").unwrap(), "auto"));
+        assert!(accepts(field("aniso_16").unwrap(), "off"));
+        assert!(!accepts(field("aniso_16").unwrap(), "8"));
     }
 
     #[test]

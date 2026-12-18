@@ -21,8 +21,8 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -40,6 +40,7 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    home: Weak<Home<Arc<Pooled>>>,
     state: Mutex<State>,
 }
 
@@ -110,6 +111,74 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
+/// Free allocator stacks owned by one recording thread. The final lease may
+/// return on another thread, so each kind has its own lock.
+struct Home<T> {
+    free: [Mutex<Vec<T>>; 3],
+    counts: &'static [AtomicUsize; 3],
+}
+
+impl<T> Home<T> {
+    fn new(counts: &'static [AtomicUsize; 3]) -> Self {
+        Self {
+            free: Default::default(),
+            counts,
+        }
+    }
+
+    fn pop(&self, kind: usize) -> Option<T> {
+        let mut free = self.free[kind].lock().unwrap_or_else(|e| e.into_inner());
+        let item = free.pop()?;
+        self.counts[kind].fetch_sub(1, Relaxed);
+        Some(item)
+    }
+
+    fn push(&self, kind: usize, item: T, cap: Option<usize>) {
+        let mut free = self.free[kind].lock().unwrap_or_else(|e| e.into_inner());
+        let count = &self.counts[kind];
+        if let Some(cap) = cap {
+            if count
+                .fetch_update(Relaxed, Relaxed, |n| (n < cap).then(|| n + 1))
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            count.fetch_add(1, Relaxed);
+        }
+        free.push(item);
+    }
+}
+
+impl<T> Drop for Home<T> {
+    fn drop(&mut self) {
+        for (stack, count) in self.free.iter_mut().zip(self.counts) {
+            let free = stack.get_mut().unwrap_or_else(|e| e.into_inner());
+            count.fetch_sub(free.len(), Relaxed);
+        }
+    }
+}
+
+static HOME_FREE_COUNT: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+fn allocator_affine_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pool_flag("LARP_ALLOCATOR_AFFINE"))
+}
+
+fn allocator_pool_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pool_flag("LARP_ALLOCATOR_POOL_OPT"))
+}
+
+fn pool_flag(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| {
+        ["0", "false", "off", "no"]
+            .iter()
+            .any(|off| v.trim().eq_ignore_ascii_case(off))
+    })
+}
+
 /// `LARP_ALLOCATOR_TRIM=1` (an A/B, off): an allocator that had more than [`SPIKE_LISTS`] lists since its
 /// reset, or one past [`FREE_CAP`] kept of its kind, is released instead of kept, so the driver gives back the
 /// memory it grew to at a loading spike (kept, it holds its peak for good). From LarpCeption v2 (REA,
@@ -118,26 +187,52 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), 
 fn trim_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_ALLOCATOR_TRIM").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        let on = std::env::var("LARP_ALLOCATOR_TRIM")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!(spike_lists = SPIKE_LISTS, free_cap = FREE_CAP, "command allocators: spiked and surplus ones released (LARP_ALLOCATOR_TRIM)");
+            let (spike_lists, free_cap) = trim_limits(allocator_pool_opt_on());
+            tracing::info!(
+                spike_lists,
+                free_cap,
+                "command allocators: spiked and surplus ones released (LARP_ALLOCATOR_TRIM)"
+            );
         }
         on
     })
 }
 const SPIKE_LISTS: u32 = 512;
 const FREE_CAP: usize = 96;
+const LEGACY_SPIKE_LISTS: u32 = 64;
+const LEGACY_FREE_CAP: usize = 24;
 
 /// Whether a reset allocator that took `lists` lists since its last reset, with `kept` of its kind
 /// already free, is released rather than kept ([`trim_on`]).
-fn trimmed(lists: u32, kept: usize) -> bool {
-    lists > SPIKE_LISTS || kept >= FREE_CAP
+fn trim_limits(optimized: bool) -> (u32, usize) {
+    if optimized {
+        (SPIKE_LISTS, FREE_CAP)
+    } else {
+        (LEGACY_SPIKE_LISTS, LEGACY_FREE_CAP)
+    }
 }
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.) With [`trim_on`], a spiked one or one
 /// past the cap is released instead.
 fn free(pooled: Arc<Pooled>) {
+    let home = if allocator_affine_on() {
+        let Some(home) = pooled.home.upgrade() else {
+            return;
+        };
+        Some(home)
+    } else {
+        None
+    };
+    let (spike_lists, free_cap) = trim_limits(allocator_pool_opt_on());
+    let lists = std::mem::take(&mut lock(&pooled).lists_since_reset);
+    let trim = trim_on();
+    if trim && lists > spike_lists {
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -145,9 +240,12 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    let lists = std::mem::take(&mut lock(&pooled).lists_since_reset);
+    if let Some(home) = home {
+        home.push(kind, pooled, trim.then_some(free_cap));
+        return;
+    }
     let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-    if trim_on() && trimmed(lists, free[kind].len()) {
+    if trim && free[kind].len() >= free_cap {
         drop(free);
         drop(pooled);
         return;
@@ -159,6 +257,7 @@ fn free(pooled: Arc<Pooled>) {
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
+    home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -169,14 +268,40 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::{FREE_CAP, SPIKE_LISTS, drain_preserving_capacity, trimmed};
+    use super::{
+        COMPUTE, DIRECT, FREE_CAP, Home, SPIKE_LISTS, drain_preserving_capacity, trim_limits,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
 
     #[test]
-    fn spiked_or_surplus_allocators_are_trimmed() {
-        assert!(!trimmed(SPIKE_LISTS, FREE_CAP - 1));
-        assert!(trimmed(SPIKE_LISTS + 1, 0));
-        assert!(trimmed(1, FREE_CAP));
-        assert!(!trimmed(0, 0));
+    fn affine_pools_keep_kinds_separate_and_enforce_shared_trim_cap() {
+        static COUNTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+        let first = Arc::new(Home::new(&COUNTS));
+        let weak = Arc::downgrade(&first);
+        let second = Home::new(&COUNTS);
+        std::thread::spawn(move || {
+            let home = weak.upgrade().unwrap();
+            home.push(DIRECT, 1, Some(1));
+            home.push(COMPUTE, 2, Some(1));
+        })
+        .join()
+        .unwrap();
+
+        second.push(DIRECT, 3, Some(1));
+        assert_eq!(second.pop(DIRECT), None);
+        assert_eq!(first.pop(DIRECT), Some(1));
+        second.push(DIRECT, 3, Some(1));
+        assert_eq!(second.pop(DIRECT), Some(3));
+
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(COUNTS[COMPUTE].load(Relaxed), 0);
+        assert_eq!(trim_limits(true), (SPIKE_LISTS, FREE_CAP));
+        assert_eq!(trim_limits(false), (64, 24));
     }
 
     #[test]
@@ -215,12 +340,13 @@ impl Taken {
 
 impl Drop for Taken {
     fn drop(&mut self) {
+        drop(self.home.take());
         self.let_go();
     }
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -242,7 +368,12 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let p = take(kind, true)?;
+                    let home = allocator_affine_on().then(|| {
+                        taken
+                            .home
+                            .get_or_insert_with(|| Arc::new(Home::new(&HOME_FREE_COUNT)))
+                    });
+                    let p = take(kind, true, home.as_deref())?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -251,7 +382,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
+            let p = take(kind, false, None)?;
             claim(&p, frame);
             Ok(p)
         })?;
@@ -279,19 +410,42 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+fn take(
+    kind: usize,
+    taken: bool,
+    home: Option<&Arc<Home<Arc<Pooled>>>>,
+) -> windows::core::Result<Arc<Pooled>> {
+    let kept = if let Some(home) = home {
+        home.pop(kind)
+    } else if allocator_affine_on() {
+        None
+    } else {
+        FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            crate::made::at(
+                if kind == COPY {
+                    "copy command allocator"
+                } else {
+                    "command allocator"
+                },
+                0,
+            );
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let allocator: ID3D12CommandAllocator =
+                unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                home: home.map(Arc::downgrade).unwrap_or_default(),
+                state: Mutex::default(),
+            })
         }
     };
     lock(&pooled).taken = taken;
@@ -354,8 +508,20 @@ pub(crate) fn skipped_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let [used, reset, lists, skipped] =
+        [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let free = if allocator_affine_on() {
+        HOME_FREE_COUNT
+            .iter()
+            .map(|count| count.load(Relaxed))
+            .sum::<usize>()
+    } else {
+        FREE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+    };
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists skipped as untouched (no work or barriers) {:.1}",

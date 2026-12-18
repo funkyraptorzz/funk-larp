@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 104] = [
+const RUNTIME_ONLY: [&str; 123] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -224,6 +224,27 @@ const RUNTIME_ONLY: [&str; 104] = [
     "LARP_NO_LENS_FLARE",
     "LARP_NO_DOF",
     "LARP_SKIP_PIPELINES",
+    // v1.6.3 runtime-only performance & crispness knobs (More Better + Bogdy ports):
+    // none alters a pipeline description or shader translation.
+    "LARP_V2_BIND_DEDUP",
+    "LARP_ALLOCATOR_POOL_OPT",
+    "LARP_ALLOCATOR_AFFINE",
+    "LARP_TABLE_MEMO",
+    "LARP_RT_FAST_READ",
+    "LARP_RT_LIVE_CACHE",
+    "LARP_RT_LIVE_CHUNKED",
+    "LARP_RT_TRANSIENT_POOL",
+    "LARP_RT_PARALLEL_BLAS",
+    "LARP_BARRIERS_SORTED_RT",
+    "LARP_RT_LEAN_BARRIERS",
+    "LARP_RT_OWN_COMPACTION",
+    "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+    "LARP_DSTORAGE_FAST_EMPTY_PROBE",
+    "LARP_MIPS_READ_POOL",
+    "LARP_SPILL_GUARD",
+    "LARP_BUFOBJ_DIRTY_UPLOAD",
+    "LARP_SWAPCHAIN_BUFFERS",
+    "LARP_ANISO_16",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),

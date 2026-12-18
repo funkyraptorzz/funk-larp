@@ -1703,6 +1703,12 @@ struct Lower<'a> {
     gone_slot: Option<u32>,
     /// This thread's dword of those (made in the entry block).
     gone_own: Option<V>,
+    /// The first LDS dword of one per thread, the lanes of a console wave (`width`), and the
+    /// blocks whose wave reductions go through them ([`scan_blocks`], [`Lower::lds_reduction`]).
+    scan: Option<(u32, u32, Vec<bool>)>,
+    /// The title's own LDS dwords, and the values made from the group id ([`group_derived`]):
+    /// LDS accesses at addresses made of those stay inside the title's dwords.
+    bounds: Option<(u32, HashSet<Value>)>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: &'a Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
@@ -2050,6 +2056,88 @@ pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(blocks)
+}
+
+/// Per IR block: reached from the test of a loop each lane leaves on its own
+/// ([`own_loop_tests`]) without passing through such a loop again: where the
+/// lanes, having left those loops one by one, run together again. None with an
+/// indirect exit. (larp-more-better v0.6.3, GPL-3.0.)
+pub(super) fn after_own_loops(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let tests = own_loop_tests(st)?;
+    let inside = own_loop_blocks(st)?;
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut after = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&b| tests[b]).flat_map(succ).collect();
+    while let Some(b) = stack.pop() {
+        if after[b] || inside[b] {
+            continue;
+        }
+        after[b] = true;
+        stack.extend(succ(b));
+    }
+    Some(after)
+}
+
+/// The values made from the group id by scalar or vector arithmetic (not
+/// through memory): LDS addresses made of them index per-group tables, which
+/// [`Lower::bounds`] keeps inside the title's own LDS. (larp-more-better
+/// v0.6.3, GPL-3.0.)
+pub(super) fn group_derived(p: &Program, io: &Io) -> HashSet<Value> {
+    let mut found: HashSet<Value> =
+        io.inputs.iter().filter(|(_, i)| matches!(i, Input::GroupId(_))).map(|&(v, _)| v).collect();
+    let mask = |r: Reg| matches!(r, Reg::S(EXEC) | Reg::S(127));
+    let mut before = 0;
+    while !found.is_empty() && found.len() != before {
+        before = found.len();
+        for blk in &p.blocks {
+            for phi in &blk.phis {
+                if phi.args.iter().any(|a| found.contains(a)) {
+                    found.insert(phi.value);
+                }
+            }
+            for inst in &blk.insts {
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_))
+                    && inst.reads.iter().any(|&(r, v)| !mask(r) && found.contains(&v))
+                {
+                    found.extend(inst.writes.iter().filter(|&&(r, _)| !mask(r)).map(|&(_, v)| v));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Per IR block: a wave sum, prefix sum or other reduction ([`super::wave::sections`]) after
+/// the loops each lane leaves on its own ([`after_own_loops`]), in a block every lane runs
+/// (`every`) and, with `met`, one with a group barrier of its own. There the host wave's
+/// lanes need not have reconverged when the wave operation runs (a radix sort's histogram
+/// scan after per-lane counting loops), so the reduction goes through LDS instead
+/// ([`Lower::lds_reduction`]). None if there is no such block. (larp-more-better v0.6.3,
+/// GPL-3.0: the ray-tile sorts' black sky.)
+pub(super) fn scan_blocks(p: &Program, st: &Structured, every: &[bool], met: bool) -> Option<Vec<bool>> {
+    use super::wave::{Op, Shape};
+    let after = after_own_loops(st)?;
+    let scans = |b: usize| {
+        super::wave::sections(p, b).values().any(|sec| {
+            sec.shapes.values().any(|sh| match *sh {
+                Shape::Prefix(op, ..) => matches!(op, Op::AddU | Op::AddF),
+                Shape::Active(op, ..) => op != Op::AddH,
+                _ => false,
+            })
+        })
+    };
+    let meets = |b: usize| !met || p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
+    let found: Vec<bool> = (0..st.exits.len())
+        .map(|b| after[b] && every.get(b).copied().unwrap_or(false) && meets(b) && scans(b))
+        .collect();
+    found.contains(&true).then_some(found)
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -3937,6 +4025,8 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut scan: Option<(u32, u32, Vec<bool>)> = None;
+        let mut bounds: Option<(u32, HashSet<Value>)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
@@ -3945,6 +4035,12 @@ impl<'a> Lower<'a> {
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
+            }
+            // LDS addresses made from the group id stay inside the title's dwords
+            // (larp-more-better v0.6.3): past them lie ours (`scan`, exchanges)
+            let derived = group_derived(p, x.io);
+            if !derived.is_empty() && s.lds_dwords > 0 {
+                bounds = Some((s.lds_dwords, derived));
             }
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
@@ -4105,6 +4201,23 @@ impl<'a> Lower<'a> {
             if group > 32 && !fixed.left.is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
+            }
+            // wave reductions after the loops each lane leaves on its own go through LDS,
+            // one dword per thread (`scan_blocks`; larp-more-better v0.6.3)
+            let sized = console_lanes || one_wave && s.lds_dwords > 0;
+            let width = if exchange.is_some() { 64 } else { wave };
+            let every = match &exchange {
+                Some((_, small, all)) => (!small).then(|| all.clone()),
+                None => sized.then(|| fixed.whole_blocks(x.st).map(<[bool]>::to_vec)).flatten(),
+            };
+            if !own_barriers
+                && !LOCAL_WAVES.get()
+                && let Some(every) = every
+                && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
+                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= 8192
+            {
+                scan = Some((s.lds_dwords, width, blocks));
+                s.lds_dwords += group.next_multiple_of(width);
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -4295,6 +4408,8 @@ impl<'a> Lower<'a> {
             wavewise,
             gone_slot,
             gone_own: None,
+            scan,
+            bounds,
             span: None,
             live_guards: HashMap::new(),
             round16: &fixed.round16,
@@ -4607,6 +4722,10 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
+        // after the loops each lane leaves on its own: through LDS (`scan_blocks`)
+        if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
+            return Ok(self.lds_reduction(op, x, prefix, ident));
+        }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if float { self.as_float(x) } else { x };
@@ -4733,6 +4852,100 @@ impl<'a> Lower<'a> {
         // once the release loop limit was gone. With its own value a helper lane advances
         // through its own list and leaves. A live lane's result stays what it was.
         Ok(if prefix.is_none() { self.helper_reads_own(x, r) } else { r })
+    }
+
+    /// Whether IR block `b`'s wave reductions go through LDS ([`scan_blocks`]).
+    fn scans(&self, b: usize) -> bool {
+        !self.local && self.scan.as_ref().is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
+    }
+
+    /// `op` (`prefix`: its prefix, inclusive or not, of a sum) over the lanes of this thread's
+    /// console wave, through LDS: each thread stores its input `x` (as an integer) to its own
+    /// dword of `scan`, the group meets, each thread folds its wave's dwords (below it for a
+    /// prefix; past the group's threads the identity `ident`), and the group meets again
+    /// before the dwords are written anew. The result as an integer. Unlike a DXIL wave
+    /// operation this needs no host-wave reconvergence after per-lane loops.
+    /// (larp-more-better v0.6.3, GPL-3.0.)
+    fn lds_reduction(&mut self, op: super::wave::Op, x: V, prefix: Option<bool>, ident: u32) -> V {
+        let (slot, width) = self.scan.as_ref().map(|&(slot, width, _)| (slot, width)).expect("scans");
+        self.close_span();
+        let thread = self.console_thread();
+        let c = self.cur;
+        let lds = self.s.lds();
+        let base = self.s.m.i32(slot);
+        let own = self.s.m.bin(c, Bin::Add, base, thread);
+        let ptr = self.s.m.element(c, lds, own);
+        self.s.m.store(c, ptr, x);
+        self.group_sync(c);
+        let (high, low) = (self.s.m.i32(!(width - 1)), self.s.m.i32(width - 1));
+        let first = self.s.m.bin(c, Bin::And, thread, high);
+        let lane = self.s.m.bin(c, Bin::And, thread, low);
+        let start = self.s.m.bin(c, Bin::Add, base, first);
+        let group = self.s.threads.map_or(width, |t| t.iter().product());
+        let id = self.s.m.i32(ident);
+        let mut parts: Vec<V> = (0..width)
+            .map(|k| {
+                let kk = self.s.m.i32(k);
+                let index = self.s.m.bin(c, Bin::Add, start, kk);
+                let ptr = self.s.m.element(c, lds, index);
+                let v = self.s.m.load(c, ptr);
+                let v = match prefix {
+                    Some(inclusive) => {
+                        let keep = self.s.m.cmp(c, if inclusive { pred::IUGE } else { pred::IUGT }, lane, kk);
+                        self.s.m.select(c, keep, v, id)
+                    }
+                    None => v,
+                };
+                if group % width == 0 {
+                    return v;
+                }
+                let at = self.s.m.bin(c, Bin::Add, first, kk);
+                let k_group = self.s.m.i32(group);
+                let there = self.s.m.cmp(c, pred::IULT, at, k_group);
+                self.s.m.select(c, there, v, id)
+            })
+            .collect();
+        while parts.len() > 1 {
+            parts = parts
+                .chunks(2)
+                .map(|two| match *two {
+                    [lo, hi] => self.lds_join(op, lo, hi),
+                    [one] => one,
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
+        self.group_sync(c);
+        parts[0]
+    }
+
+    /// `op` of two lanes' values `lo` and `hi` (integers, float bits for a float operation),
+    /// as an integer ([`Self::lds_reduction`]).
+    fn lds_join(&mut self, op: super::wave::Op, lo: V, hi: V) -> V {
+        let c = self.cur;
+        use super::wave::Op;
+        let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+        let (lo, hi) = if float { (self.as_float(lo), self.as_float(hi)) } else { (lo, hi) };
+        let r = match op {
+            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+            Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
+            Op::And => self.s.m.bin(c, Bin::And, lo, hi),
+            Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
+            _ => {
+                // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                let code = match op {
+                    Op::MaxF => 35,
+                    Op::MinF => 36,
+                    Op::MinU => 40,
+                    Op::MaxU => 39,
+                    Op::MinI => 38,
+                    _ => 37,
+                };
+                let (ty, sfx) = if float { (self.s.t.f32, "f32") } else { (self.s.t.i32, "i32") };
+                self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
+            }
+        };
+        if float { self.as_int(r) } else { r }
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -8708,8 +8921,19 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // (out-of-bounds console accesses read 0 and drop writes), except an
+        // address made from the group id where LDS past the title's own is ours
+        // (`bounds`): there an access past the title's dwords reads 0 and writes
+        // nothing, as on the console, instead of landing in the scan's dwords.
+        let title = match (&self.bounds, addr) {
+            (Some((title, derived)), Some(Operand::Vector { reg, .. }))
+                if inst.read(Reg::V(*reg)).is_some_and(|v| derived.contains(&v)) =>
+            {
+                Some(*title)
+            }
+            _ => None,
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
@@ -8719,8 +8943,25 @@ impl<'a> Lower<'a> {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
             }
+            let inside = title.map(|t| {
+                let (k, z) = (l.s.m.i32(t), l.s.m.i32(0));
+                let inside = l.s.m.cmp(c, pred::IULT, index, k);
+                index = l.s.m.select(c, inside, index, z);
+                inside
+            });
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), inside)
+        };
+        let kept = |l: &mut Self, x: V, inside: Option<V>| match inside {
+            Some(inside) => {
+                let z = l.s.m.i32(0);
+                l.s.m.select(l.cur, inside, x, z)
+            }
+            None => x,
+        };
+        let within = |l: &mut Self, inside: Option<V>| match (guard, inside) {
+            (Some(g), Some(inside)) => Some(l.s.m.bin(l.cur, Bin::And, g, inside)),
+            (g, inside) => g.or(inside),
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -8754,7 +8995,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -8764,6 +9005,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = kept(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -8806,7 +9048,8 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
-                let at = self.begin_guarded(guard);
+                let write = within(self, inside);
+                let at = self.begin_guarded(write);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -8825,8 +9068,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = kept(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -8859,9 +9103,19 @@ impl<'a> Lower<'a> {
                     stores.push((off + 4 * k as u32, x));
                 }
             }
+            if title.is_some() {
+                for (off, x) in stores {
+                    let (p, inside) = dword(self, off);
+                    let write = within(self, inside);
+                    let at = self.begin_guarded(write);
+                    self.s.m.store(self.cur, p, x);
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, _) = dword(self, off);
                 self.s.m.store(self.cur, p, x);
             }
             self.end_guarded(at, &[]);
@@ -8897,7 +9151,16 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        let outside = match (guard, inside) {
+            (Some(g), Some(_)) => {
+                let lost = kept(self, outside, inside);
+                self.s.m.select(self.cur, g, lost, outside)
+            }
+            (None, Some(_)) => kept(self, outside, inside),
+            _ => outside,
+        };
+        let guard = within(self, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),

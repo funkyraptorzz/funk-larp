@@ -131,7 +131,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("quality"),
-            Target::Sharpening => Some("off"),
+            Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
@@ -220,6 +220,11 @@ pub const NOFILTER_GRAIN: u8 = 1 << 2;
 pub const NOFILTER_LENS: u8 = 1 << 3;
 /// Every group.
 pub const NOFILTER_ALL: u8 = NOFILTER_VIGNETTE | NOFILTER_COLOR | NOFILTER_GRAIN | NOFILTER_LENS;
+
+/// `upscaler_sharpening` left at default: a light 0.2, after Victory Bogdy
+/// V2.5.0 (GPL-3.0). `off` (0) or another strength is kept as written.
+/// [`Target::layer_default`] names it for the menu.
+pub const DEFAULT_SHARPENING: f64 = 0.2;
 
 /// The gameplay views that each have a field of view of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1518,6 +1523,18 @@ mod traced_tests {
         texts.sort_unstable();
         texts.dedup();
         assert_eq!(texts.len(), res.choices.len(), "no preset twice");
+    }
+
+    #[test]
+    fn upscaler_sharpening_defaults_to_a_light_0_2_and_keeps_off_selectable() {
+        use super::{DEFAULT_SHARPENING, SETTINGS, Target};
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").unwrap();
+        assert_eq!(s.target, Target::Sharpening);
+        assert_eq!(s.target.layer_default(), Some("0.2"));
+        assert_eq!(DEFAULT_SHARPENING, 0.2);
+        // The default is one of the menu's own choices, and off stays first.
+        assert!(s.choices.iter().any(|c| c.text == "0.2" && c.value == DEFAULT_SHARPENING));
+        assert_eq!((s.choices[0].text, s.choices[0].value), ("off", 0.0));
     }
 
     #[test]

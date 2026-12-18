@@ -1580,7 +1580,7 @@ impl Module {
 
     /// The fence and sync flags of a `dx.op.barrier` (`Some(None)`: not a
     /// constant).
-    fn barrier_mode(&self, i: u32) -> Option<Option<u64>> {
+    pub(super) fn barrier_mode(&self, i: u32) -> Option<Option<u64>> {
         let args = self.call_named(V::Inst(i), "dx.op.barrier")?;
         Some(args.get(1).and_then(|&m| self.int_k(m)).map(|(_, k)| k))
     }

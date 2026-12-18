@@ -172,7 +172,18 @@ pub(crate) struct Shadow {
     written_in: usize,
     /// Of such a copy: the bytes counted for it in [`UPLOAD_MAPPED`].
     written_counted: u64,
+    /// Of a buffer object's such copy (`LARP_BUFOBJ_DIRTY_UPLOAD`,
+    /// [`owned_upload_mapped`]): the write-watch asking its last whole
+    /// upload or dirty upload was made at (`crate::watch::dirty_4k_spans`),
+    /// from which a close sends only the pages written since. 0: none yet
+    /// (the next upload is whole); [`DIRTY_NEVER`]: every upload is whole
+    /// (not write-watched memory, or shaders wrote the copy). Written only
+    /// under `OWNED_SENDS` (and by `gpu_writes`' `DIRTY_NEVER`).
+    dirty_since: AtomicU64,
 }
+
+/// [`Shadow::dirty_since`]: the copy's uploads are all whole.
+const DIRTY_NEVER: u64 = u64::MAX;
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
 /// and the buffers placed in it from another 64 KiB line on
@@ -2123,6 +2134,13 @@ pub(crate) fn memory_line() {
             UPLOAD_MAPPED[2].load(Ordering::Relaxed),
         );
     }
+    if DIRTY_UPLOADS[0].load(Ordering::Relaxed) != 0 {
+        tracing::info!(
+            "  buffer objects' closes sending only written pages (LARP_BUFOBJ_DIRTY_UPLOAD): {} so far, {} MB not sent",
+            DIRTY_UPLOADS[0].load(Ordering::Relaxed),
+            DIRTY_UPLOADS[1].load(Ordering::Relaxed) >> 20,
+        );
+    }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
@@ -2415,6 +2433,7 @@ impl Shadow {
             place: crate::cardmem::placeline::Mark::new(),
             written_in: 0,
             written_counted: 0,
+            dirty_since: AtomicU64::new(0),
         }
     }
 
@@ -2853,6 +2872,9 @@ impl Shadow {
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
+            // What shaders write is in the copy alone: a dirty upload would
+            // keep it where a whole one puts the title's bytes back.
+            self.dirty_since.store(DIRTY_NEVER, Ordering::Release);
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
             return;
@@ -4681,9 +4703,88 @@ fn owned_upload_mapped(_sends: std::sync::MutexGuard<'static, Sends>, shadow: &A
     // SAFETY: the copy's mapping, of its size on 64 KiB (`len` bytes at
     // least), alive with the copy; written under the lock alone.
     let into = unsafe { std::slice::from_raw_parts_mut(data, shadow.len as usize) };
+    #[cfg(not(feature = "diagnostics"))]
+    if dirty_upload_mapped(into, shadow, why) {
+        store_fence();
+        return;
+    }
     write_up(into, shadow, why);
     store_fence();
 }
+
+/// `LARP_BUFOBJ_DIRTY_UPLOAD` (default on; after larp-more-better v0.6.3,
+/// GPL-3.0, `shadow.rs` `object_written`): a buffer object's copy in card
+/// memory the CPU maps ([`owned_upload_mapped`], `OWNED_SENDS` held) gets
+/// at a write lock's close only the 4 KiB pages of title memory written
+/// since its last upload (`crate::watch::dirty_4k_spans`); the rest of the
+/// copy already holds the title's bytes, which nothing but the title's
+/// writes (seen by the write watch) and shaders (which end it,
+/// [`DIRTY_NEVER`]) change. True if it was sent so; false: the caller sends
+/// the whole copy, which first takes the write watch's baseline here.
+///
+/// Diagnostics builds keep whole uploads (their check hashes every byte
+/// sent), as do copies on the copy queue (`crate::host` sends each from the
+/// copy's first byte).
+#[cfg(not(feature = "diagnostics"))]
+fn dirty_upload_mapped(into: &mut [u8], shadow: &Arc<Shadow>, why: Upload) -> bool {
+    let Some(object) = &shadow.uploaded else { return false };
+    if !crate::perf_flags::bufobj_dirty_upload() {
+        return false;
+    }
+    let since = shadow.dirty_since.load(Ordering::Acquire);
+    if since == DIRTY_NEVER {
+        return false;
+    }
+    let (start, len) = (shadow.start as usize, shadow.len as usize);
+    // The object left the class (shaders, a copy or the layer may have
+    // written its copy or its memory unseen): whole from now on.
+    if !object.in_class() {
+        dirty_baseline(shadow, since, None);
+        return false;
+    }
+    // A first use, or none sent yet from a baseline: whole, from a new one.
+    if !matches!(why, Upload::Written) || since == 0 {
+        dirty_baseline(shadow, since, crate::watch::dirty_4k_spans(start, len, 0).map(|(now, _)| now));
+        return false;
+    }
+    let Some((now, spans)) = crate::watch::dirty_4k_spans(start, len, since) else {
+        dirty_baseline(shadow, since, None);
+        return false;
+    };
+    // Written pages are read after their bits were reset: a write racing
+    // this read is seen by the next close.
+    let dirty: usize = spans.iter().map(|&(a, b)| b - a).sum();
+    if dirty * 4 >= len * 3 {
+        // Most of it: whole (one copy), from this asking.
+        dirty_baseline(shadow, since, Some(now));
+        return false;
+    }
+    for &(a, b) in &spans {
+        if !crate::host::read_title((start + a) as *const u8, &mut into[a..b]) {
+            // A page not readable: whole, as before (it reads as zeros).
+            dirty_baseline(shadow, since, Some(now));
+            return false;
+        }
+    }
+    dirty_baseline(shadow, since, Some(now));
+    crate::bufobj::sent_bytes(crate::bufobj::Sent::Close, dirty as u64);
+    DIRTY_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+    DIRTY_UPLOADS[1].fetch_add((len - dirty) as u64, Ordering::Relaxed);
+    true
+}
+
+/// The copy `shadow`'s next upload goes from the asking `now` (`None`: the
+/// memory is not write-watched, every upload whole), unless shaders ended
+/// its dirty uploads meanwhile (`expected` no longer there).
+#[cfg(not(feature = "diagnostics"))]
+fn dirty_baseline(shadow: &Shadow, expected: u64, now: Option<u64>) {
+    let next = now.unwrap_or(DIRTY_NEVER);
+    let _ = shadow.dirty_since.compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Dirty uploads of buffer objects ([`dirty_upload_mapped`]) and the bytes
+/// they did not send.
+pub(crate) static DIRTY_UPLOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Drains the CPU's write-combined stores into card memory it maps before a
 /// lock is let go, so that a submission made after sees them (a store

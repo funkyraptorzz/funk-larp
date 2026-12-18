@@ -115,6 +115,9 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 mod compute;
+mod ranges;
+
+pub(crate) use ranges::{Ranges, Touched};
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -124,6 +127,11 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+/// `D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO`, and those of a
+/// structure's build and copy.
+const SYNC_POSTBUILD_INFO: u32 = 0x4000;
+const SYNC_BUILD_STRUCTURE: u32 = 0x80_0000;
+const SYNC_COPY_STRUCTURE: u32 = 0x100_0000;
 /// `D3D12_BARRIER_SYNC_SPLIT`: one half of a split barrier.
 const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
@@ -134,6 +142,8 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+/// `D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE`.
+const ACCESS_STRUCTURE_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -1391,18 +1401,23 @@ pub(crate) fn record_held(list7: &ID3D12GraphicsCommandList7, held: u8) {
             record(list7, &b.globals, &b.textures);
         }
         HELD_GLOBAL => record(list7, &[take_held_global(key).unwrap_or(FULL)], &[]),
+        HELD_BUILDS => {
+            take_held_builds(key);
+            record(list7, &[BUILDS_AFTER], &[]);
+        }
         _ => record(list7, &[Wait::CopyAfter.global()], &[]),
     }
 }
 
 /// Drops what is held for `list7` in the tables here ([`HELD_GLOBALS`],
-/// [`HELD_BATCHES`]): its recording was thrown away
+/// [`HELD_BATCHES`], [`HELD_TOUCHED`]): its recording was thrown away
 /// (`crate::host::HostList::open`), and a batch's textures are held by
 /// the list only until then.
 pub(crate) fn forget_held(list7: &ID3D12GraphicsCommandList7) {
     let key = list7.as_raw() as usize;
     take_held_global(key);
     take_held_batch(key);
+    take_held_builds(key);
 }
 
 /// The held state of a [`crate::host::Recorder`] for a global barrier
@@ -1433,6 +1448,99 @@ const _: () = assert!(
         && HELD_COPY_SPANS != HELD_GLOBAL
         && HELD_COPY_SPANS != HELD_BATCH
 );
+
+/// The held state for the wait after ray-tracing builds ([`builds_after`]):
+/// [`BUILDS_AFTER`] in every way, with what the builds touched in
+/// [`HELD_TOUCHED`].
+const HELD_BUILDS: u8 = 6;
+const _: () = assert!(
+    HELD_BUILDS != crate::host::HELD_NONE
+        && HELD_BUILDS != crate::host::HELD_COPY
+        && HELD_BUILDS != crate::host::HELD_CONSTANTS
+        && HELD_BUILDS != HELD_GLOBAL
+        && HELD_BUILDS != HELD_BATCH
+        && HELD_BUILDS != HELD_COPY_SPANS
+);
+
+/// The wait after ray-tracing builds and the passes of ours beside them: all
+/// they wrote (structures, scratch, compacted sizes, copies of positions)
+/// before everything after, read or written in any way. No less than the
+/// legacy unordered-access barrier of no resource it stands for, which orders
+/// shaders' and builds' unordered access alone.
+pub(crate) const BUILDS_AFTER: Global = Global {
+    sync: [SYNC_ALL_SHADING | SYNC_POSTBUILD_INFO | SYNC_BUILD_STRUCTURE | SYNC_COPY_STRUCTURE, SYNC_ALL],
+    access: [ACCESS_UNORDERED_ACCESS | ACCESS_STRUCTURE_WRITE, ACCESS_COMMON],
+};
+
+/// What the builds behind a held [`BUILDS_AFTER`] touched, by the list's
+/// `ID3D12GraphicsCommandList7` pointer, as [`HELD_GLOBALS`].
+static HELD_TOUCHED: std::sync::Mutex<Vec<(usize, Touched)>> = std::sync::Mutex::new(Vec::new());
+/// Entries in [`HELD_TOUCHED`]: none, no lock.
+static HELD_TOUCHED_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What the builds held for the list at `key` touched, no longer held there.
+fn take_held_builds(key: usize) -> Option<Touched> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if HELD_TOUCHED_N.load(Relaxed) == 0 {
+        return None;
+    }
+    let mut held = HELD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|h| h.0 == key)?;
+    let (_, t) = held.swap_remove(at);
+    HELD_TOUCHED_N.store(held.len(), Relaxed);
+    Some(t)
+}
+
+/// After ray-tracing builds on `list` that touched `touched`:
+/// [`BUILDS_AFTER`], held back for what follows (the next command through
+/// the list records it first; a barrier before any command takes it in), so
+/// that builds apart from these may go without it ([`builds_before`]).
+/// Nothing of it with `LARP_DEDUP_BARRIERS=0`: recorded now.
+pub(crate) fn builds_after(list: &HostList, touched: Touched) {
+    use std::sync::atomic::Ordering::Relaxed;
+    list.noted_barrier();
+    // (Nothing is held: the builds were recorded through the list.)
+    list.list.flush();
+    if !folding() {
+        record(list.list.raw7(), &[BUILDS_AFTER], &[]);
+        return;
+    }
+    let key = list.list.raw7().as_raw() as usize;
+    {
+        let mut held = HELD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+        match held.iter_mut().find(|h| h.0 == key) {
+            Some(h) => h.1 = touched,
+            None => held.push((key, touched)),
+        }
+        HELD_TOUCHED_N.store(held.len(), Relaxed);
+    }
+    list.list.hold_copy_after(HELD_BUILDS);
+}
+
+/// Before ray-tracing builds on `list` that will touch `next`: where nothing
+/// but builds was recorded since a held [`BUILDS_AFTER`] and they have no
+/// hazard with `next` ([`Touched::apart`]), what they touched, and no wait is
+/// needed: whatever came before those builds was ordered before everything
+/// after it by the wait ahead of them. The wait after them is then no longer
+/// held: the caller holds it again behind its own builds, with both calls'
+/// ranges ([`builds_after`]). Else `None`, with what is held left held: the
+/// caller records its wait as ever.
+pub(crate) fn builds_before(list: &HostList, next: &Touched) -> Option<Touched> {
+    if list.list.held() != HELD_BUILDS {
+        return None;
+    }
+    let key = list.list.raw7().as_raw() as usize;
+    let apart = {
+        let held = HELD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+        held.iter().find(|h| h.0 == key).is_some_and(|h| h.1.apart(next))
+    };
+    if !apart {
+        return None;
+    }
+    let before = take_held_builds(key)?;
+    list.list.take_held();
+    Some(before)
+}
 
 /// Bytes `[start, end)` of the buffer at `buffer` (its raw pointer) that a
 /// copy on the card reads or writes.
@@ -1724,6 +1832,10 @@ fn take_held(list: &crate::host::Recorder) -> Held {
         crate::host::HELD_NONE => Held::None,
         HELD_GLOBAL => Held::Global(take_held_global(key).unwrap_or(FULL)),
         HELD_BATCH => Held::Batch(take_held_batch(key).unwrap_or_else(Batch::full)),
+        HELD_BUILDS => {
+            take_held_builds(key);
+            Held::Global(BUILDS_AFTER)
+        }
         kind => Held::Copy(kind),
     }
 }
@@ -3207,6 +3319,126 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    mod builds {
+        use super::super::*;
+        use crate::host::pix_test_support::{MockListPixOp, mock_host_list, mock_host_list_of};
+
+        fn op(g: Global) -> MockListPixOp {
+            MockListPixOp::Global(g.sync, g.access)
+        }
+
+        fn marker() -> MockListPixOp {
+            MockListPixOp::SetMarker("next".to_owned())
+        }
+
+        fn touched(written: (u64, u64)) -> Touched {
+            let mut t = Touched::new(true);
+            t.written.add(written);
+            t
+        }
+
+        #[test]
+        fn the_wait_after_builds_names_d3d12s_stages() {
+            use windows::Win32::Graphics::Direct3D12::*;
+            assert_eq!(
+                BUILDS_AFTER.sync[0],
+                (D3D12_BARRIER_SYNC_ALL_SHADING
+                    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO
+                    | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE)
+                    .0 as u32
+            );
+            assert_eq!(
+                BUILDS_AFTER.access[0],
+                (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE).0
+                    as u32
+            );
+            assert!(orders_all_after(&BUILDS_AFTER) && BUILDS_AFTER.global_takes());
+            // A compute list takes it as it is.
+            assert_eq!(compute::global(&BUILDS_AFTER), BUILDS_AFTER);
+        }
+
+        #[test]
+        fn any_command_records_the_wait_after_builds_first() {
+            for compute in [false, true] {
+                let (list, log) = mock_host_list_of(compute);
+                builds_after(&list, touched((0, 100)));
+                assert!(log.ops.lock().unwrap().is_empty());
+                list.pix_set_marker("next");
+                list.close();
+                log.assert_no_failures();
+                assert_eq!(*log.ops.lock().unwrap(), vec![op(BUILDS_AFTER), marker(), MockListPixOp::Close]);
+            }
+        }
+
+        #[test]
+        fn a_list_closed_behind_builds_has_their_wait() {
+            let (list, log) = mock_host_list();
+            builds_after(&list, touched((0, 100)));
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(BUILDS_AFTER), MockListPixOp::Close]);
+        }
+
+        #[test]
+        fn builds_apart_need_one_wait_after_them_all() {
+            let (list, log) = mock_host_list();
+            builds_after(&list, touched((0, 100)));
+            let next = touched((100, 200));
+            let before = builds_before(&list, &next).expect("apart");
+            builds_after(&list, before.with(next));
+            // (what the first call wrote is still known)
+            assert!(builds_before(&list, &touched((50, 60))).is_none());
+            assert!(builds_before(&list, &touched((150, 160))).is_none());
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(BUILDS_AFTER), MockListPixOp::Close]);
+        }
+
+        #[test]
+        fn builds_that_meet_leave_the_wait_for_the_next_command() {
+            let (list, log) = mock_host_list();
+            builds_after(&list, touched((0, 100)));
+            assert!(builds_before(&list, &touched((99, 200))).is_none());
+            assert!(builds_before(&list, &Touched::everything()).is_none());
+            list.pix_set_marker("next");
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(BUILDS_AFTER), marker()]);
+            // Something was recorded since: nothing is apart from it.
+            assert!(builds_before(&list, &touched((100, 200))).is_none());
+        }
+
+        #[test]
+        fn a_barrier_or_copy_behind_builds_takes_their_wait_in() {
+            let title = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+            let (list, log) = mock_host_list();
+            builds_after(&list, touched((0, 100)));
+            pend(&list.list, title);
+            assert!(builds_before(&list, &touched((100, 200))).is_none(), "a barrier came between");
+            list.pix_set_marker("next");
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(BUILDS_AFTER.union(&title).unwrap()), marker()]);
+
+            let (list, log) = mock_host_list();
+            builds_after(&list, touched((0, 100)));
+            wait(&list, Wait::CopyBefore);
+            let both = BUILDS_AFTER.union(&Wait::CopyBefore.global()).unwrap();
+            assert_eq!(*log.ops.lock().unwrap(), vec![op(both)]);
+            assert_eq!(both, FULL);
+        }
+
+        #[test]
+        fn a_recording_thrown_away_takes_its_builds_with_it() {
+            let (list, log) = mock_host_list();
+            builds_after(&list, touched((0, 100)));
+            assert!(list.list.take_copy_after());
+            forget_held(list.list.raw7());
+            assert!(take_held_builds(list.list.raw7().as_raw() as usize).is_none());
+            assert!(builds_before(&list, &touched((100, 200))).is_none());
+            list.pix_set_marker("next");
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), vec![marker()]);
+        }
     }
 
     mod copy_waits {

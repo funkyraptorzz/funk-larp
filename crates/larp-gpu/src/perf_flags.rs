@@ -73,6 +73,73 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_RT_FAST_READ` (default ON; from larp-more-better, GPL-3.0): a builder call's records in
+/// title memory are read in place, with the kernel's read behind a fault.
+#[inline]
+pub(crate) fn rt_fast_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_FAST_READ", "in-place reads of RT build records & packed indices")
+}
+
+/// `LARP_RT_LIVE_CACHE` (default ON; from larp-more-better, GPL-3.0): the bottom levels' table is
+/// uploaded once per change into a buffer the lists share, not into each list's upload memory.
+#[inline]
+pub(crate) fn rt_live_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_LIVE_CACHE", "RT bottom-level table uploaded once per change")
+}
+
+/// `LARP_RT_LIVE_CHUNKED` (default ON; from larp-more-better, GPL-3.0): the bottom levels' table
+/// is read again only in the 4 MiB buckets of names that changed.
+#[inline]
+pub(crate) fn rt_live_chunked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_LIVE_CHUNKED", "incremental 4 MiB bucketed RT bottom-level table")
+}
+
+/// `LARP_RT_TRANSIENT_POOL` (default ON; from larp-more-better, GPL-3.0): the buffers RT builds
+/// decode, place instances and scratch into are used again once their list is reset.
+#[inline]
+pub(crate) fn rt_transient_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_TRANSIENT_POOL", "pooled transient buffers for RT instances, decodes & scratch")
+}
+
+/// `LARP_RT_PARALLEL_BLAS` (default ON; from larp-more-better, GPL-3.0): the wait after a call of
+/// RT builds is held back, and calls of bottom levels in a row with no hazard go without one.
+#[inline]
+pub(crate) fn rt_parallel_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_PARALLEL_BLAS", "no wait between RT build calls with no hazard")
+}
+
+/// `LARP_BARRIERS_SORTED_RT` (default ON; from larp-more-better, GPL-3.0): the ranges RT builds
+/// touch are kept sorted and joined for their overlap checks.
+#[inline]
+pub(crate) fn barriers_sorted_rt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_BARRIERS_SORTED_RT", "sorted RT range overlap checks")
+}
+
+/// Pooled transient mip read buffers (`crate::mips::Memory`; after
+/// larp-more-better, GPL-3.0). `LARP_MIPS_READ_POOL=0`: a zeroed allocation
+/// per read, as before.
+#[inline]
+pub(crate) fn mips_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
+}
+
+/// Buffer objects' closes send only the pages written since their last
+/// upload (`crate::shadow::dirty_upload_mapped`; after larp-more-better,
+/// GPL-3.0). `LARP_BUFOBJ_DIRTY_UPLOAD=0`: whole uploads, as before.
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn bufobj_dirty_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_BUFOBJ_DIRTY_UPLOAD", "dirty-page uploads of buffer objects' mapped copies")
+}
+
 /// Opt-in boolean helper (defaults to OFF unless explicitly set to `1`/`on`/`true`).
 fn opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
     value

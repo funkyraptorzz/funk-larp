@@ -524,6 +524,7 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    table_memo: Option<Box<TableMemo>>,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -859,6 +860,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.table_memo = None;
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1027,6 +1029,101 @@ struct Counts {
     buffers: u64,
     textures: u64,
     objects: u64,
+}
+
+const TABLE_MEMO_SLOTS: usize = 16;
+const TABLE_MEMO_ENTRIES: usize = 32;
+
+fn table_memo_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ENABLED.get_or_init(|| {
+            std::env::var("LARP_TABLE_MEMO").ok().is_none_or(|value| {
+                ["1", "true", "on", "yes"].iter().any(|on| value.trim().eq_ignore_ascii_case(on))
+            })
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableMemoEpoch {
+    list: u64,
+    part: u64,
+    live: u64,
+    heap: usize,
+    counts: Counts,
+}
+
+struct TableMemo {
+    epoch: TableMemoEpoch,
+    // Keep this COM identity live so heap address reuse cannot make a hit.
+    host_heap: ID3D12DescriptorHeap,
+    entries: [Option<TableMemoEntry>; TABLE_MEMO_ENTRIES],
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct TableMemoKey {
+    layout: u64,
+    len: usize,
+    count: usize,
+    entries: [u32; TABLE_MEMO_SLOTS],
+    records: [Option<[u64; 4]>; TABLE_MEMO_SLOTS],
+    words: [u32; TABLE_MEMO_SLOTS],
+}
+
+impl TableMemoKey {
+    fn new(layout: u64, table: &Built) -> Option<Self> {
+        let len = table.entries.len();
+        let count = table.words.len();
+        if layout == 0
+            || len == 0
+            || len > TABLE_MEMO_SLOTS
+            || count > TABLE_MEMO_SLOTS
+            || table.owed != 0
+            || table.entries.iter().any(|&entry| {
+                Own::of(entry) != Own::None
+                    || entry_kind(entry) != ResourceType::Srv
+            })
+        {
+            return None;
+        }
+        let mut key = Self { layout, len, count, ..Self::default() };
+        key.entries[..len].copy_from_slice(&table.entries);
+        // Keep the entire descriptor record, including the view generation.
+        key.records[..len].copy_from_slice(&table.records);
+        key.words[..count].copy_from_slice(&table.words);
+        Some(key)
+    }
+
+    fn index(&self) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hash = crate::descriptor::stage::KeyHasher::default();
+        self.layout.hash(&mut hash);
+        self.words[..self.count].hash(&mut hash);
+        hash.finish() as usize % TABLE_MEMO_ENTRIES
+    }
+}
+
+#[test]
+fn table_memo_checks_descriptor_generation_even_when_slot_words_match() {
+    let mut table = Built {
+        entries: vec![0],
+        records: vec![Some([0, 7, 0, 0])],
+        words: vec![23],
+        ..Built::default()
+    };
+    let original = TableMemoKey::new(1, &table).unwrap();
+    table.records[0] = Some([0, 8, 0, 0]);
+    let replaced = TableMemoKey::new(1, &table).unwrap();
+    assert_eq!(original.index(), replaced.index());
+    assert!(original != replaced);
+
+    table.owed = 1;
+    assert!(TableMemoKey::new(1, &table).is_none());
+}
+
+struct TableMemoEntry {
+    key: TableMemoKey,
+    placement: (usize, u64),
 }
 
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
@@ -2289,16 +2386,33 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    fast: Option<Box<[crate::list::v2_bind::SentPoint; 2]>>,
 }
 
 impl Sent {
+    fn fast_point(&mut self, compute: bool) -> Option<&mut crate::list::v2_bind::SentPoint> {
+        use crate::list::v2_bind::{SentPoint, enabled};
+        enabled().then(|| &mut self.fast.get_or_insert_with(|| Box::new([SentPoint::EMPTY; 2]))[usize::from(compute)])
+    }
+
+    fn clear(&mut self) {
+        self.begin(false);
+        self.begin(true);
+    }
+
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
+        if let Some(fast) = &mut self.fast {
+            fast[usize::from(compute)].clear();
+        }
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
+        if let Some(fast) = &mut self.fast {
+            fast[usize::from(compute)].forget(param, Arg::Constants as u8);
+        }
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
         }
@@ -2322,12 +2436,21 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        let emit = if let Some(point) = self.fast_point(compute) {
+            point.check_and_update_slot(param, kind as u8, value)
+        } else {
+            let had = self.at(compute, param);
+            if (had.kind, had.value) == (kind as u8, value) {
+                false
+            } else {
+                (had.kind, had.value) = (kind as u8, value);
+                true
+            }
+        };
+        if !emit {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2349,6 +2472,11 @@ impl Sent {
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
+        if let Some(point) = self.fast_point(compute) {
+            return point
+                .check_and_update_constants(param, Arg::Constants as u8, values)
+                .map_or(0..0, |(first, count)| first..first + count);
+        }
         let had = self.at(compute, param);
         let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
         let range = constant_span(previous, values);
@@ -2546,6 +2674,7 @@ impl State {
             set();
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
+            self.table_memo = None;
         }
     }
 
@@ -2598,7 +2727,7 @@ impl State {
             views,
             host_pipeline,
             host_roots,
-            sent: _,
+            sent,
             host_heaps,
             heap_tables,
             dynamic,
@@ -2619,6 +2748,7 @@ impl State {
             part,
             scratch,
             memo,
+            table_memo,
             input_vertex,
             input_index,
             input_copies,
@@ -2663,6 +2793,8 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *host_roots = [0; 2];
+        sent.clear();
+        *table_memo = None;
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
@@ -2876,6 +3008,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let before = self.heaps;
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
         for &h in heaps {
@@ -2883,6 +3016,9 @@ impl State {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        if self.heaps != before {
+            self.table_memo = None;
         }
     }
 
@@ -3192,13 +3328,17 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.sent.begin(true);
+        self.table_memo = None;
     }
 
     /// Like [`State::host_compute_lost`], and the host descriptor heaps were also replaced
     /// (for instance by [`crate::omm::record_prepared_on_host`]).
     pub(crate) fn host_heaps_and_compute_lost(&mut self) {
+        self.table_memo = None;
         self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        self.host_roots = [0; 2];
+        self.sent.clear();
         self.host_heaps = [0, 0];
     }
 
@@ -3229,8 +3369,10 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.table_memo = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.sent.clear();
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
@@ -3688,6 +3830,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.sent.clear();
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
@@ -6224,7 +6367,15 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                (built.chunk, built.offset) = if table_memo_enabled()
+                    && !from_before
+                    && staged_here
+                    && let Some(key) = TableMemoKey::new(layout, built)
+                {
+                    self.put_memo_table(list, heap_key, host, now, key)?
+                } else {
+                    self.put(list, heap_key, host, &built.words)?
+                };
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -6535,6 +6686,39 @@ impl State {
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
         Some((chunk, offset))
+    }
+
+    /// Reuse only the immutable scratch placement. The normal table walk
+    /// already resolved views, retained resources and handled visibility.
+    fn put_memo_table(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        counts: Counts,
+        key: TableMemoKey,
+    ) -> Option<(usize, u64)> {
+        let epoch = TableMemoEpoch { list: list.id(), part: self.part, live: self.live.serial(), heap: heap_key, counts };
+        let memo = self.table_memo.get_or_insert_with(|| Box::new(TableMemo {
+            epoch,
+            host_heap: host.heap.clone(),
+            entries: Default::default(),
+        }));
+        if memo.epoch != epoch || memo.host_heap.as_raw() != host.heap.as_raw() {
+            memo.epoch = epoch;
+            memo.host_heap = host.heap.clone();
+            memo.entries.fill_with(|| None);
+        }
+        let index = key.index();
+        if let Some(entry) = &memo.entries[index]
+            && entry.key == key
+        {
+            return Some(entry.placement);
+        }
+
+        let placement = self.put(list, heap_key, host, &key.words[..key.count])?;
+        self.table_memo.as_mut().unwrap().entries[index] = Some(TableMemoEntry { key, placement });
+        Some(placement)
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
@@ -7596,6 +7780,7 @@ impl State {
             if !unclamped || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.sent.begin(true);
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.

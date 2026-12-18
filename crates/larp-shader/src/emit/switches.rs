@@ -145,9 +145,44 @@ pub fn early_depth_recover() -> bool {
     *ON.get_or_init(|| env_bool("LARP_EARLY_DEPTH_RECOVER", true))
 }
 
+/// The D2 passes over the module (`bitcode::opt::D2`, from larp-more-better
+/// v0.6.3) that run (`LARP_SHADER_D2`): every one when unset, `1`, `on` or
+/// `all`; none for `0`, `off`, `false`, `no` or `none`; otherwise those named
+/// in a list (`barrier`, `ldsrange`, `wavesplit`, `deschoist`, `memfence`,
+/// split by `,` `+` `|` or spaces), so each can be measured alone.
+pub(crate) fn shader_d2() -> u32 {
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_shader_d2(std::env::var("LARP_SHADER_D2").ok().as_deref()))
+}
+
+fn parse_shader_d2(raw: Option<&str>) -> u32 {
+    use super::bitcode::opt::{BARRIER, D2, DESCHOIST, LDSRANGE, MEMFENCE, WAVESPLIT};
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return D2;
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "1" | "on" | "all" | "true" | "yes" => return D2,
+        "0" | "off" | "false" | "no" | "none" => return 0,
+        _ => {}
+    }
+    lower
+        .split([',', '+', '|', ' '])
+        .filter_map(|name| match name.trim() {
+            "barrier" => Some(BARRIER),
+            "ldsrange" => Some(LDSRANGE),
+            "wavesplit" => Some(WAVESPLIT),
+            "deschoist" => Some(DESCHOIST),
+            "memfence" => Some(MEMFENCE),
+            _ => None,
+        })
+        .fold(0, |m, b| m | b)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fast_float;
+    use super::{fast_float, parse_shader_d2};
+    use crate::emit::bitcode::opt::{BARRIER, D2, MEMFENCE};
 
     #[test]
     fn fast_float_parsing() {
@@ -161,5 +196,17 @@ mod tests {
             fast_float::MAX_MIN | fast_float::MED3
         );
         assert_eq!(fast_float::parse(Some("0x1f")), fast_float::ALL);
+    }
+
+    #[test]
+    fn shader_d2_parsing() {
+        assert_eq!(parse_shader_d2(None), D2);
+        assert_eq!(parse_shader_d2(Some(" ")), D2);
+        assert_eq!(parse_shader_d2(Some("1")), D2);
+        assert_eq!(parse_shader_d2(Some("ALL")), D2);
+        assert_eq!(parse_shader_d2(Some("0")), 0);
+        assert_eq!(parse_shader_d2(Some("off")), 0);
+        assert_eq!(parse_shader_d2(Some("barrier,memfence")), BARRIER | MEMFENCE);
+        assert_eq!(parse_shader_d2(Some("Barrier + bogus")), BARRIER);
     }
 }

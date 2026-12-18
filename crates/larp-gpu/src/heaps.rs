@@ -516,6 +516,40 @@ pub(crate) fn trim_idle_card_spare() {
     }
 }
 
+/// How long a card heap stands wholly free before a sustained spill
+/// releases it ([`trim_card_spares_now`]).
+const SPILL_SPARE_IDLE_MS: u64 = 250;
+
+/// The sustained WDDM spill guard's trim (`crate::cardmem::spill_guard`):
+/// every card heap of placed buffers wholly free for [`SPILL_SPARE_IDLE_MS`]
+/// goes back to the system at once, where [`trim_idle_card_spare`] gives back
+/// one a frame after [`OVER_BUDGET_IDLE_MS`]. A heap is free only once every
+/// buffer placed in it was destroyed, so nothing the GPU uses goes. Returns
+/// the bytes released.
+pub(crate) fn trim_card_spares_now() -> u64 {
+    let now = crate::host::now_ms();
+    let mut bytes = 0;
+    for kind in CARD_KINDS {
+        let released: Vec<Heap> = {
+            let mut pools = pools();
+            let pool = &mut pools[kind as usize];
+            let growth = pool.growth;
+            pool.heaps
+                .iter_mut()
+                .filter(|h| {
+                    h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, SPILL_SPARE_IDLE_MS))
+                })
+                .filter_map(Option::take)
+                .collect()
+        };
+        for h in released {
+            bytes += h.size;
+            release(kind, Some(h));
+        }
+    }
+    bytes
+}
+
 /// The heap kinds on the card.
 const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
 
@@ -550,6 +584,8 @@ pub(crate) fn second() {
     // Idle GPU detile scratch arenas past the warm reserve go back to the
     // card heaps (all of them while the card is over its budget).
     crate::detile_gpu::trim_idle();
+    // Idle pooled mip read buffers past their keep (`LARP_MIPS_READ_POOL`).
+    crate::mips::trim_read_pool();
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

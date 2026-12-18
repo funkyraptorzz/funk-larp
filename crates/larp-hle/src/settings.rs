@@ -518,7 +518,10 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(f64::from(larp_gpu::dlss::DEFAULT_SCALE))),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        // Unset: 0.2, after Victory Bogdy V2.5.0 (GPL-3.0); an explicit off or 0 stays off.
+        Target::Sharpening => {
+            larp_gpu::sharpen::ask(value.unwrap_or(larp_game::settings::DEFAULT_SHARPENING))
+        }
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
@@ -2103,6 +2106,24 @@ mod tests {
         ours(Target::RainFix, None);
         assert_eq!(rain_fix(), None);
         RAIN_FIX.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn sharpening_defaults_to_0_2_but_off_and_custom_values_are_kept() {
+        let _globals = test_globals();
+        let before = larp_gpu::sharpen::strength();
+        let s = SETTINGS.iter().find(|s| s.target == Target::Sharpening).expect("sharpening");
+        let pick = |text: &str| parse(s, text).unwrap().map(|i| s.choices[i].value);
+        assert_eq!(parse(s, "default"), Some(None));
+        ours(Target::Sharpening, None);
+        assert_eq!(larp_gpu::sharpen::strength(), 0.2, "unset is a light 0.2");
+        ours(Target::Sharpening, pick("off"));
+        assert_eq!(larp_gpu::sharpen::strength(), 0.0, "off stays off");
+        ours(Target::Sharpening, pick("0"));
+        assert_eq!(larp_gpu::sharpen::strength(), 0.0, "0 stays off");
+        ours(Target::Sharpening, pick("0.7"));
+        assert_eq!(larp_gpu::sharpen::strength(), 0.7);
+        larp_gpu::sharpen::ask(f64::from(before));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //! block it tries to reuse. Overlaps, duplicates and adjacent requests are
 //! distinct; a read remains indexed until its destination has actually landed.
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 pub(super) struct Destinations {
@@ -10,6 +12,10 @@ pub(super) struct Destinations {
     // class only starts within one maximum length of the query can meet it.
     ranges: [BTreeMap<(usize, usize), usize>; 32],
     nonempty: u32,
+    // Reads indexed, duplicates included: shared with the scheduler for
+    // lock-free negative probes (`Scheduler::destination_in_flight`). Written
+    // only here, under the lanes lock. After larp-more-better (GPL-3.0).
+    pub(super) active: Arc<AtomicUsize>,
 }
 
 impl Destinations {
@@ -21,6 +27,8 @@ impl Destinations {
     pub(super) fn add(&mut self, dest: Option<(usize, usize)>) {
         let Some(dest) = dest else { return };
         let (class, key) = Self::key(dest);
+        // Published before inserting: a positive probe waits for the lock.
+        self.active.fetch_add(1, Ordering::Release);
         *self.ranges[class].entry(key).or_default() += 1;
         self.nonempty |= 1 << class;
     }
@@ -32,6 +40,7 @@ impl Destinations {
         if let std::collections::btree_map::Entry::Occupied(mut e) = range.entry(key) {
             *e.get_mut() -= 1;
             if *e.get() == 0 { e.remove(); }
+            self.active.fetch_sub(1, Ordering::Release);
         }
         if range.is_empty() { self.nonempty &= !(1 << class); }
     }
@@ -69,9 +78,14 @@ mod tests {
             for at in [0x17fff, 0x18000, 0x20000, 0x201ff, 0x20200, 0x3bfff, 0x3c000, 0x40000, 0x40001] {
                 for len in [0, 1, 0x10000] { assert_eq!(idx.meets(at, len), scan(&live, at, len)); }
             }
+            assert_eq!(idx.active.load(Ordering::Acquire), live.len());
             if !live.is_empty() { idx.remove(Some(live.remove(0))); }
         }
         assert_eq!(idx.nonempty, 0);
+        assert_eq!(idx.active.load(Ordering::Acquire), 0);
+        // A removal of a destination never indexed leaves the count alone.
+        idx.remove(Some((0x9000, 16)));
+        assert_eq!(idx.active.load(Ordering::Acquire), 0);
         idx.add(Some((usize::MAX - 5, u32::MAX as usize)));
         assert!(idx.meets(usize::MAX - 1, 0));
         assert!(!idx.meets(0, 1));

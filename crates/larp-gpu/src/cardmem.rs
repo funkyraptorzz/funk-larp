@@ -538,6 +538,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // An idle spare heap of placed buffers goes back while the card is at
     // its target (`crate::heaps`; VODKA v0.6.1), whatever the card's size.
     crate::heaps::trim_idle_card_spare();
+    spill_guard();
     repromote_after_spill();
     // Before the pager's sample: there is none until the title's pool is known.
     lifeboat::tick();
@@ -579,6 +580,183 @@ pub(crate) fn pressure_tick(frame: u64) {
     // A zero budget keeps the pool's size (no shrink to a target of 0).
     if let Some(f) = pressure_figures(figures()) {
         crate::pager::elastic_tick(f.used, f.target());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The sustained WDDM spill guard (after larp-more-better v0.6.3, GPL-3.0,
+// `cardmem.rs` `WddmSpillGuard`).
+//
+// On an 8-16 GB card a use past the system's own budget for frame after frame
+// is WDDM demoting the frame's resources over PCIe: p99 hitches. Past
+// [`SPILL_SUSTAINED_FRAMES`] frames in a row it is said once, and the layer's
+// disposable card memory goes at once (idle placed-buffer heaps, idle GPU
+// detile scratch), at most every [`SPILL_TRIM_COOLDOWN_FRAMES`] frames while
+// it lasts. Nothing a resource of the title's or the GPU uses goes: only
+// heaps and arenas no live resource is in. The per-frame trims (one heap a
+// frame after a second over budget) stay as they are. `LARP_SPILL_GUARD=0`:
+// off.
+// ---------------------------------------------------------------------------
+
+/// The guard's cards: from 7 through 17 GiB of dedicated memory (smaller
+/// cards are always tight and are handled by the tight-budget paths; larger
+/// ones do not spill from the layer's spares).
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+/// Frames in a row past the system's budget before the guard acts.
+const SPILL_SUSTAINED_FRAMES: u32 = 12;
+/// Frames between two of its trims while the spill lasts.
+const SPILL_TRIM_COOLDOWN_FRAMES: u32 = 30;
+
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+/// What one frame's look asks of the guard.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SpillAction {
+    /// Say the sustained spill (once a run).
+    warn: bool,
+    /// Trim now.
+    trim: bool,
+    /// Frames in a row past the budget.
+    sustained: u32,
+}
+
+#[derive(Debug, Default)]
+struct SpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl SpillGuard {
+    const NEW: SpillGuard = SpillGuard { over_streak: 0, cooldown: 0, warned: false };
+
+    /// One frame's look: `used` against the system's own budget `system`
+    /// (not a launch-lowered one: past it WDDM demotes) on a card of
+    /// `dedicated` bytes.
+    fn observe(&mut self, dedicated: u64, system: u64, used: u64) -> SpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return SpillAction::default();
+        }
+        if system == 0 || used <= system {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+            return SpillAction::default();
+        }
+        self.over_streak = self.over_streak.saturating_add(1);
+        if self.over_streak < SPILL_SUSTAINED_FRAMES {
+            return SpillAction { sustained: self.over_streak, ..SpillAction::default() };
+        }
+        let warn = !std::mem::replace(&mut self.warned, true);
+        let trim = self.cooldown == 0;
+        if trim {
+            self.cooldown = SPILL_TRIM_COOLDOWN_FRAMES;
+        } else {
+            self.cooldown -= 1;
+        }
+        SpillAction { warn, trim, sustained: self.over_streak }
+    }
+}
+
+#[cfg(test)]
+mod spill_guard_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn only_8_to_16_gb_class_cards_are_guarded() {
+        assert!(!spill_guard_eligible(6 * GIB));
+        assert!(spill_guard_eligible(7 * GIB));
+        assert!(spill_guard_eligible(12 * GIB));
+        assert!(spill_guard_eligible(16_376 << 20));
+        assert!(!spill_guard_eligible(24 * GIB));
+        let mut g = SpillGuard::NEW;
+        for _ in 0..100 {
+            assert_eq!(g.observe(24 * GIB, 20 * GIB, 23 * GIB), SpillAction::default());
+        }
+    }
+
+    #[test]
+    fn a_sustained_spill_warns_once_and_trims_with_a_cooldown() {
+        let (card, budget, over) = (8 * GIB, 7 * GIB, 7 * GIB + (300 << 20));
+        let mut g = SpillGuard::NEW;
+        for frame in 1..SPILL_SUSTAINED_FRAMES {
+            let a = g.observe(card, budget, over);
+            assert!(!a.warn && !a.trim, "frame {frame}");
+            assert_eq!(a.sustained, frame);
+        }
+        let a = g.observe(card, budget, over);
+        assert!(a.warn && a.trim);
+        // The cooldown: no trim for SPILL_TRIM_COOLDOWN_FRAMES frames, no warning again.
+        for _ in 0..SPILL_TRIM_COOLDOWN_FRAMES {
+            let a = g.observe(card, budget, over);
+            assert!(!a.warn && !a.trim);
+        }
+        let a = g.observe(card, budget, over);
+        assert!(a.trim && !a.warn);
+    }
+
+    #[test]
+    fn a_frame_back_under_the_budget_restarts_the_count() {
+        let (card, budget) = (12 * GIB, 11 * GIB);
+        let mut g = SpillGuard::NEW;
+        for _ in 0..SPILL_SUSTAINED_FRAMES - 1 {
+            g.observe(card, budget, budget + 1);
+        }
+        assert_eq!(g.observe(card, budget, budget), SpillAction::default());
+        for _ in 0..SPILL_SUSTAINED_FRAMES - 1 {
+            assert!(!g.observe(card, budget, budget + 1).trim);
+        }
+        assert!(g.observe(card, budget, budget + 1).trim);
+        // No budget reported: never over.
+        let mut g = SpillGuard::NEW;
+        for _ in 0..100 {
+            assert!(!g.observe(card, 0, budget).trim);
+        }
+    }
+}
+
+/// `LARP_SPILL_GUARD` (default on): whether [`spill_guard`] acts.
+fn spill_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_SPILL_GUARD", "sustained WDDM VRAM spill guard")
+}
+
+/// Once a frame ([`pressure_tick`], outside every lock of this module): the
+/// guard's look, and its trim when it asks.
+fn spill_guard() {
+    static GUARD: Mutex<SpillGuard> = Mutex::new(SpillGuard::NEW);
+    if !spill_guard_on() {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let Some(f) = figures() else { return };
+    let dedicated = host.adapter_memory();
+    let action = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, f.system, f.used);
+    if action.warn {
+        tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            frames = action.sustained,
+            "card memory: past the system's budget frame after frame (WDDM moves resources to system memory: \
+             hitches); the layer's idle card memory is given back, and lower ray tracing / texture settings help \
+             (said once)"
+        );
+    }
+    if action.trim {
+        let heaps = crate::heaps::trim_card_spares_now();
+        crate::detile_gpu::trim_idle();
+        tracing::info!(
+            used_mb = f.used >> 20,
+            budget_mb = f.system >> 20,
+            heaps_mb = heaps >> 20,
+            "card memory: sustained spill: idle card heaps and detile scratch given back"
+        );
     }
 }
 

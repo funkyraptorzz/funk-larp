@@ -56,7 +56,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                raised_anisotropy(reduction << 7 | filter, self.anisotropy).clamp(1, 16)
             } else {
                 1
             },
@@ -73,17 +73,61 @@ impl Fields {
     }
 }
 
-/// None selects automatic softening. Zero keeps the title's bias intact.
-fn texture_bias(value: &str) -> Option<f32> {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("off") {
+/// `LARP_TEXTURE_BIAS`: `None` selects automatic upscaler softening
+/// (`auto`, opt-in). Unset, `off`, `0` or an unknown value keep the title's
+/// own sharp mip bias (`Some(0.0)`); a number 0 to 2 is a fixed softening.
+/// (Default `off` after Victory Bogdy V2.5.0, GPL-3.0.)
+fn texture_bias(value: Option<&str>) -> Option<f32> {
+    let Some(value) = value.map(str::trim) else {
         return Some(0.0);
+    };
+    if value.eq_ignore_ascii_case("auto") {
+        return None;
     }
-    value
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(0.0, 2.0))
+    Some(
+        value
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 2.0)),
+    )
+}
+
+/// `LARP_ANISO_16`: a sampler the title made anisotropic with a plain filter
+/// (not comparison, minimum or maximum) filters with 16x. Unset, `1` or `on`:
+/// raised; `0`, `off` or `false`: the title's own. Read once, at the first
+/// sampler made. After Victory Bogdy V2.5.0's anisotropy floor (GPL-3.0).
+fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
+    static AT_LEAST: OnceLock<u32> = OnceLock::new();
+    let at_least = *AT_LEAST.get_or_init(|| {
+        let at_least = aniso_16(std::env::var("LARP_ANISO_16").ok().as_deref());
+        tracing::info!(
+            at_least,
+            "samplers: plain anisotropic samplers filter with at least this (0: the title's own; LARP_ANISO_16)"
+        );
+        at_least
+    });
+    raised(filter, anisotropy, at_least)
+}
+
+/// The anisotropy floor `LARP_ANISO_16` asks for (0: off).
+fn aniso_16(text: Option<&str>) -> u32 {
+    match text.map(str::trim) {
+        Some(t) if t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => {
+            0
+        }
+        _ => 16,
+    }
+}
+
+/// [`raised_anisotropy`] for a given `at_least` (0: off).
+fn raised(filter: u32, anisotropy: u32, at_least: u32) -> u32 {
+    /// D3D12_FILTER_ANISOTROPIC and D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT, plain reduction.
+    const PLAIN_ANISOTROPIC: [u32; 2] = [0x55, 0x54];
+    if at_least == 0 || !PLAIN_ANISOTROPIC.contains(&filter) {
+        return anisotropy;
+    }
+    anisotropy.max(at_least).min(16)
 }
 
 /// Ease by -log2(render / output) through Performance, then another
@@ -107,11 +151,8 @@ fn auto_offset(scale: f32, second: f32) -> f32 {
 /// descriptors may still be in use when the render scale changes.
 fn upscaler_offset(second: f32) -> f32 {
     static OFFSET: OnceLock<Option<f32>> = OnceLock::new();
-    let offset = OFFSET.get_or_init(|| {
-        std::env::var("LARP_TEXTURE_BIAS")
-            .ok()
-            .and_then(|v| texture_bias(&v))
-    });
+    let offset =
+        OFFSET.get_or_init(|| texture_bias(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref()));
     offset.unwrap_or_else(|| {
         // Query the active ratio on a fine grid to avoid 16-pixel rounding.
         // With the title's own upscaler, infer it from the bias instead.
@@ -179,12 +220,12 @@ mod tests {
 
     #[test]
     fn softening_only_reduces_negative_secondary_bias() {
-        assert_eq!(texture_bias("auto"), None);
-        assert_eq!(texture_bias("NaN"), None);
-        assert_eq!(texture_bias(" OFF "), Some(0.0));
-        assert_eq!(texture_bias("0"), Some(0.0));
-        assert_eq!(texture_bias("0.75"), Some(0.75));
-        assert_eq!(texture_bias("3"), Some(2.0));
+        assert_eq!(texture_bias(Some("auto")), None);
+        assert_eq!(texture_bias(Some(" AUTO ")), None);
+        assert_eq!(texture_bias(Some(" OFF ")), Some(0.0));
+        assert_eq!(texture_bias(Some("0")), Some(0.0));
+        assert_eq!(texture_bias(Some("0.75")), Some(0.75));
+        assert_eq!(texture_bias(Some("3")), Some(2.0));
         assert_eq!(level_bias(0.5, -1.5, |_| 0.75), -0.25);
         assert_eq!(level_bias(0.5, -0.5, |_| 2.0), 0.5);
         assert_eq!(level_bias(0.5, 0.5, |_| 2.0), 1.0);
@@ -193,5 +234,36 @@ mod tests {
         assert_eq!(auto_offset(0.5, -2.0), 1.0);
         assert_eq!(auto_offset(1.0 / 3.0, -2.0), 1.25);
         assert_eq!(auto_offset(0.0, -1.5), 0.5);
+    }
+
+    #[test]
+    fn texture_bias_defaults_to_the_titles_sharp_bias() {
+        // Unset or unknown: off (no softening), so upscaler samplers keep their bias.
+        assert_eq!(texture_bias(None), Some(0.0));
+        assert_eq!(texture_bias(Some("NaN")), Some(0.0));
+        assert_eq!(texture_bias(Some("bogus")), Some(0.0));
+        let off = texture_bias(None).unwrap();
+        assert_eq!(level_bias(0.5, -1.5, |_| off), -1.0);
+    }
+
+    #[test]
+    fn aniso_16_raises_only_plain_anisotropic_filters() {
+        assert_eq!(aniso_16(None), 16);
+        assert_eq!(aniso_16(Some("1")), 16);
+        assert_eq!(aniso_16(Some(" ON ")), 16);
+        assert_eq!(aniso_16(Some("0")), 0);
+        assert_eq!(aniso_16(Some(" Off ")), 0);
+        assert_eq!(aniso_16(Some("false")), 0);
+        // Plain anisotropic (0x55, and mip point 0x54): raised to 16.
+        assert_eq!(raised(0x55, 4, 16), 16);
+        assert_eq!(raised(0x54, 1, 16), 16);
+        assert_eq!(raised(0x55, 16, 16), 16);
+        // Comparison, minimum and maximum reductions: untouched.
+        for filter in [0x80 | 0x55, 0x100 | 0x55, 0x180 | 0x55, 0x80 | 0x54] {
+            assert_eq!(raised(filter, 4, 16), 4, "{filter:#x}");
+        }
+        // Non-anisotropic filters, and the switch off: untouched.
+        assert_eq!(raised(0x15, 4, 16), 4);
+        assert_eq!(raised(0x55, 4, 0), 4);
     }
 }

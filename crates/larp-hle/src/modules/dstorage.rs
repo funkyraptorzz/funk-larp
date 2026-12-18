@@ -470,6 +470,9 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
+    /// `Lanes::destinations`' count of indexed reads, read without the lock
+    /// ([`Scheduler::destination_in_flight`]).
+    active_destinations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Requests to start, or staging space freed.
     work: Condvar,
     /// A request finished (for full queues and `close`).
@@ -630,10 +633,12 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let destinations = destinations::Destinations::default();
             Some(Scheduler {
+                active_destinations: destinations.active.clone(),
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
-                    destinations: Default::default(),
+                    destinations,
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
@@ -677,7 +682,29 @@ fn scheduler() -> Option<&'static Scheduler> {
     Some(scheduler)
 }
 
+/// Whether a default-on switch `name` is on: unset, or anything but `0` /
+/// `off` (trimmed). Read once into `flag`.
+fn default_on(flag: &OnceLock<bool>, name: &str) -> bool {
+    *flag.get_or_init(|| switch_on(std::env::var(name).ok().as_deref()))
+}
+
+fn switch_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
 impl Scheduler {
+    /// Whether an indexed read meets `[at, at + len)`. With `fast`, no read
+    /// indexed at all answers without the lanes lock: an enqueue publishes
+    /// the count under the lock before its address can be used, and the
+    /// count's last decrement (Release) is acquired here with the writes
+    /// that landed before it. After larp-more-better (GPL-3.0).
+    fn destination_in_flight(&self, at: usize, len: usize, fast: bool) -> bool {
+        if fast && self.active_destinations.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.lock().destinations.meets(at, len)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1194,7 +1221,9 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    // `LARP_DSTORAGE_FAST_EMPTY_PROBE=0`: every probe takes the lanes lock.
+    static FAST: OnceLock<bool> = OnceLock::new();
+    scheduler.destination_in_flight(at, len, default_on(&FAST, "LARP_DSTORAGE_FAST_EMPTY_PROBE"))
 }
 
 // Request options.
@@ -1347,11 +1376,26 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    // `LARP_DSTORAGE_SKIP_EMPTY_WAKE=0`: every submit wakes the workers.
+    static SKIP_EMPTY: OnceLock<bool> = OnceLock::new();
+    let skip_empty = default_on(&SKIP_EMPTY, "LARP_DSTORAGE_SKIP_EMPTY_WAKE");
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
+    // Clocks and the status flush run on empty batches too.
     lanes.submit(id);
-    scheduler.work.notify_all();
+    if wake_on_submit(pending, skip_empty) {
+        scheduler.work.notify_all();
+    }
+}
+
+/// Whether a submit of `pending` commands wakes the workers. An empty one
+/// queues no read: a worker's job comes from a read queued earlier (whose
+/// submit woke them) or from staging freed or a job finished, which wake
+/// them themselves; statuses are written under the lock by `Lane::flush`,
+/// with no worker. After larp-more-better (GPL-3.0).
+fn wake_on_submit(pending: usize, skip_empty: bool) -> bool {
+    pending != 0 || !skip_empty
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2350,6 +2394,7 @@ mod queue_tests {
         lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
         lanes.submit(1);
         let scheduler = Scheduler {
+            active_destinations: lanes.destinations.active.clone(),
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -2360,6 +2405,47 @@ mod queue_tests {
         assert_eq!(lanes.lanes[&1].running.len(), 1);
         drop(lanes);
         (scheduler, job, array)
+    }
+
+    #[test]
+    fn empty_submits_skip_the_wake_only_while_switched_on() {
+        assert!(wake_on_submit(1, true));
+        assert!(wake_on_submit(3, false));
+        assert!(!wake_on_submit(0, true));
+        assert!(wake_on_submit(0, false));
+        assert!(switch_on(None));
+        assert!(switch_on(Some(" 1 ")));
+        assert!(!switch_on(Some("0 ")));
+        assert!(!switch_on(Some("OFF")));
+    }
+
+    #[test]
+    fn the_fast_destination_probe_answers_as_the_locked_index() {
+        let lanes = test_lanes(32 << 20);
+        let scheduler = Scheduler {
+            active_destinations: lanes.destinations.active.clone(),
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        for fast in [false, true] {
+            assert!(!scheduler.destination_in_flight(0x1000, 0x100, fast));
+        }
+        scheduler.lock().destinations.add(Some((0x1000, 0x200)));
+        scheduler.lock().destinations.add(Some((0x1000, 0x200)));
+        for fast in [false, true] {
+            assert!(scheduler.destination_in_flight(0x1100, 0x10, fast));
+            assert!(!scheduler.destination_in_flight(0x4000, 0x10, fast));
+        }
+        // A duplicate stays indexed until its last copy lands.
+        scheduler.lock().destinations.remove(Some((0x1000, 0x200)));
+        for fast in [false, true] {
+            assert!(scheduler.destination_in_flight(0x1100, 0x10, fast));
+        }
+        scheduler.lock().destinations.remove(Some((0x1000, 0x200)));
+        for fast in [false, true] {
+            assert!(!scheduler.destination_in_flight(0x1100, 0x10, fast));
+        }
     }
 
     /// What `run_job` must leave behind on every path: no staging held,

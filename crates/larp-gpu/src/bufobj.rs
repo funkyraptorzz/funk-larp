@@ -989,6 +989,19 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     let _ = object;
 }
 
+/// As [`sent`] for an upload of only the `bytes` written since the last one
+/// (`crate::shadow`'s dirty uploads; never in diagnostics builds, whose
+/// check hashes every byte).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn sent_bytes(why: Sent, bytes: u64) {
+    let (n, b) = match why {
+        Sent::First => (FIRST_USES, FIRST_BYTES),
+        Sent::Close => (CLOSES, CLOSE_BYTES),
+    };
+    add(n, 1);
+    add(b, bytes);
+}
+
 /// A list of a program that stores by address declared every copy in the
 /// by-address directory written, and one is an object's (`crate::memory`):
 /// not acted on, counted.

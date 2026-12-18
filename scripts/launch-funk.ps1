@@ -120,7 +120,8 @@ $opt = @{
     weather_fix         = 'on'
     rain_fix            = 'on'
     rt_ultra            = 'off'
-    texture_bias        = 'auto'
+    texture_bias        = 'off'
+    aniso_16            = 'on'
 }
 if (Test-Path -LiteralPath $ini) {
     foreach ($line in Get-Content -LiteralPath $ini) {
@@ -291,13 +292,20 @@ if ($rtUltraValues -notcontains $opt['rt_ultra']) {
     $opt['rt_ultra'] = 'off'
 }
 if ($opt['rt_ultra'] -ne 'off') { $env:LARP_RT_ULTRA = $opt['rt_ultra'] }
-# Texture LOD bias softening (LARP_TEXTURE_BIAS): auto (default), off/0 (raw title bias), or softening offset 0..2.
+# Texture LOD bias softening (LARP_TEXTURE_BIAS): off (default, the title's sharp mip bias), auto (upscaler softening), 0, or softening offset 0.25..2.
 $textureBiasValues = @('auto', 'off', '0', '0.25', '0.5', '1', '1.5', '2')
 if ($textureBiasValues -notcontains $opt['texture_bias']) {
-    Write-Warning "${ini}: texture_bias must be one of: $($textureBiasValues -join ', '); auto is used"
-    $opt['texture_bias'] = 'auto'
+    Write-Warning "${ini}: texture_bias must be one of: $($textureBiasValues -join ', '); off is used"
+    $opt['texture_bias'] = 'off'
 }
-if ($opt['texture_bias'] -ne 'auto') { $env:LARP_TEXTURE_BIAS = $opt['texture_bias'] }
+# Always passed on: the engine's own default (unset) is off, so auto must be named to soften.
+$env:LARP_TEXTURE_BIAS = $opt['texture_bias']
+# 16x anisotropic floor for plain anisotropic samplers (LARP_ANISO_16): on (default) or off.
+if (@('on', 'off') -notcontains $opt['aniso_16']) {
+    Write-Warning "${ini}: aniso_16 must be on or off; on is used"
+    $opt['aniso_16'] = 'on'
+}
+$env:LARP_ANISO_16 = if ($opt['aniso_16'] -eq 'off') { '0' } else { '1' }
 # Depth of field off: its blur is 0, so its two passes are not run at all, added to any LARP_SKIP_PIPELINES
 # already asked for: 456f02b52910aabc the composite (PS_CompositeIndirectDrawBlend, blending the blur back in),
 # 03c01507703d7449 the blur (CS_MainBlur). The hashes are of the game's own programs (crates\larp-gpu\src\dof.rs).

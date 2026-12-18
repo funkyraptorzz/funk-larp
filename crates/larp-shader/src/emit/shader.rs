@@ -863,7 +863,17 @@ impl Shader {
         if passes != 0 {
             self.m.host_threads = self.host_threads();
             self.m.wave_size = self.wave_size;
-            self.m.optimise(passes);
+            // The D2 passes (`LARP_SHADER_D2`, every one by default).
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
+                is_mesh: self.mesh.is_some(),
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::lower::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with(passes | super::switches::shader_d2(), &ctx);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
