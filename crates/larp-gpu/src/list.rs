@@ -142,6 +142,9 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// The bound pipeline runs the title's window culling program and the AMD night
+    /// barrier is on ([`night_cull`]): each dispatch is followed by it.
+    night_cull: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -981,6 +984,7 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
+        night_cull: std::sync::atomic::AtomicBool::new(night_cull(pipeline)),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -2206,7 +2210,28 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    // SAFETY: the title passes one of our lists.
+    unsafe { &*this.cast::<List>() }.night_cull.store(night_cull(pipeline), std::sync::atomic::Ordering::Relaxed);
     with_state(this, |_, state| state.set_pipeline(pipeline));
+}
+
+/// Whether binding `pipeline` arms the AMD night barrier ([`List::night_cull`]): it is on
+/// for this host and the pipeline runs the window culling program. Nothing but a relaxed
+/// load and a cached switch read on a host it is off for.
+fn night_cull(pipeline: This) -> bool {
+    crate::barriers::night_barriers_on() && crate::pipeline::any_shader(pipeline, crate::barriers::is_window_culling)
+}
+
+/// Behind a dispatch on title list `this`: the AMD night barrier where its bound pipeline
+/// armed it ([`night_cull`]).
+fn after_dispatch(this: This) {
+    // SAFETY: the title passes one of our lists.
+    if !unsafe { &*this.cast::<List>() }.night_cull.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(list) = host_list(this) {
+        crate::barriers::night_barrier(list);
+    }
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2509,11 +2534,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        super::after_dispatch(this);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        super::after_dispatch(this);
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
@@ -3262,6 +3289,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            night_cull: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

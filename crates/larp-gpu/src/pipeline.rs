@@ -1010,6 +1010,11 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// Whether any shader of title pipeline `this` passes `test` on its hash (false for null).
+pub(crate) fn any_shader(this: This, test: impl Fn(&str) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| test(&s.hash))
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate or the host refuses it. One still being made is waited for
 /// ([`make::ready`]; not with `LARP_WAIT_PIPELINES=0`).

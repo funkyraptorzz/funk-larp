@@ -61,6 +61,15 @@ pub(crate) fn is_intel_vendor() -> bool {
     host_vendor() == INTEL
 }
 
+/// AMD's PCI vendor id, as a DXGI adapter's `VendorId`.
+pub(crate) const AMD: u32 = 0x1002;
+
+/// Whether the host adapter is AMD's whatever runs it ([`HOST_VENDOR`]): one relaxed load,
+/// usable where no [`Host`] is at hand (`HostDevice::is_amd` asks the adapter each call).
+pub(crate) fn is_amd_vendor() -> bool {
+    host_vendor() == AMD
+}
+
 /// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
 fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
     (vendor == INTEL && !wine, vendor == INTEL)
