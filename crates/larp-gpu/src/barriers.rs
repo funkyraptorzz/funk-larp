@@ -1398,7 +1398,7 @@ pub(crate) fn record_held(list7: &ID3D12GraphicsCommandList7, held: u8) {
     match held {
         HELD_BATCH => {
             let b = take_held_batch(key).unwrap_or_else(Batch::full);
-            record(list7, &b.globals, &b.textures);
+            record_batch(list7, &b);
         }
         HELD_GLOBAL => record(list7, &[take_held_global(key).unwrap_or(FULL)], &[]),
         HELD_BUILDS => {
@@ -1639,6 +1639,8 @@ pub(crate) fn copy_after(list: &HostList, done: CopySpans) {
 struct Batch {
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    /// Number of textures queued before the single contiguous global group.
+    prefix: usize,
 }
 
 // SAFETY: a batch's textures borrow host textures that the list it is
@@ -1648,15 +1650,103 @@ struct Batch {
 // pointers are not dereferenced on the thread that moves it.
 unsafe impl Send for Batch {}
 
+fn mixed_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_COALESCE_MIXED_BARRIERS",
+        "order-preserving mixed texture+global barrier coalescing",
+    )
+}
+
+fn global_ordering_boundary(g: &Global) -> bool {
+    *g == FULL
+        || g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+        || g.access.contains(&ACCESS_NO_ACCESS)
+}
+
+fn batch_ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
+    globals.iter().any(global_ordering_boundary) || textures.iter().any(ordering_boundary)
+}
+
+/// A global names no resource. Unless it is buffer-only, keep a separate
+/// call for any possible read/write or write/write handoff when coalescing
+/// a texture prefix ahead of a global barrier. COMMON can include writes,
+/// and unrecognized masks do not prove independence. No sync or access mask
+/// is rewritten by this test.
+fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
+    const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x4 | ACCESS_INDIRECT_ARGUMENT;
+    const READS: u32 = BUFFER_ONLY | 0x40 | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | 0x2000 | 0x1_0000;
+    let read = |access: u32| access != ACCESS_COMMON && access & !READS == 0;
+    globals.iter().any(|g| {
+        if g.access.iter().all(|&a| a != ACCESS_COMMON && a & !BUFFER_ONLY == 0) {
+            return false;
+        }
+        !read(g.access[0]) || textures.iter().any(|t| !read(t.access[1]))
+    })
+}
+
 impl Batch {
+    #[cfg(test)]
+    fn new(globals: &[Global], textures: &[Texture]) -> Self {
+        Self {
+            globals: globals.to_vec(),
+            textures: textures.to_vec(),
+            prefix: 0,
+        }
+    }
+
     /// What stands for a held batch whose value is missing (nothing makes
     /// one): [`FULL`], never less.
     fn full() -> Self {
-        Self { globals: vec![FULL], textures: Vec::new() }
+        Self {
+            globals: vec![FULL],
+            textures: Vec::new(),
+            prefix: 0,
+        }
     }
 
     fn is_empty(&self) -> bool {
         self.globals.is_empty() && self.textures.is_empty()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.globals.clear();
+        self.textures.clear();
+        self.prefix = 0;
+    }
+
+    fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
+        self.try_merge_with(globals, textures, mixed_barriers_enabled())
+    }
+
+    fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
+        if globals.is_empty() && textures.is_empty() {
+            return true;
+        }
+        if !self.is_empty() {
+            if !joins(self, globals, textures) {
+                return false;
+            }
+            if !self.textures.is_empty() && !globals.is_empty() {
+                // G,T,G needs two distinct global groups. Never deduplicate
+                // globals across intervening transitions.
+                if !mixed
+                    || (!self.globals.is_empty() && self.prefix != self.textures.len())
+                    || batch_ordering_boundary(&self.globals, &self.textures)
+                    || batch_ordering_boundary(globals, textures)
+                    || mixed_hazard(&self.textures, globals)
+                {
+                    return false;
+                }
+                self.prefix = self.textures.len();
+            }
+        }
+        self.globals.extend_from_slice(globals);
+        self.textures.extend_from_slice(textures);
+        dedup_globals_in(&mut self.globals);
+        true
     }
 }
 
@@ -1737,15 +1827,17 @@ fn hold_batch(list: &crate::host::Recorder, read: &mut Read) {
     let mut batch = match take_held(list) {
         Held::None => Batch::default(),
         Held::Batch(b) => b,
-        held => Batch { globals: held.global().into_iter().collect(), textures: Vec::new() },
+        held => Batch {
+            globals: held.global().into_iter().collect(),
+            textures: Vec::new(),
+            prefix: 0,
+        },
     };
-    if !batch.is_empty() && !joins(&batch, &read.kept, &read.textures) {
-        record(list.raw7(), &batch.globals, &batch.textures);
+    if !batch.try_merge(&read.kept, &read.textures) {
+        record_batch(list.raw7(), &batch);
         batch = Batch::default();
+        batch.try_merge(&read.kept, &read.textures);
     }
-    batch.globals.extend_from_slice(&read.kept);
-    batch.textures.extend_from_slice(&read.textures);
-    dedup_globals_in(&mut batch.globals);
     hold_batch_value(list, batch);
 }
 
@@ -1854,7 +1946,7 @@ fn folding() -> bool {
 /// such barrier, `held` recorded now and `g` alone.
 fn fold_now(list: &crate::host::Recorder, held: Held, g: Global) -> Global {
     if let Held::Batch(b) = &held {
-        record(list.raw7(), &b.globals, &b.textures);
+        record_batch(list.raw7(), b);
         return g;
     }
     let Some(h) = held.global() else {
@@ -1883,15 +1975,14 @@ fn pend(list: &crate::host::Recorder, g: Global) {
         return;
     }
     let held = take_held(list);
-    // A held batch takes `g` in where `g` waits for none of it ([`joins`]).
+    // A held batch takes `g` in where `g` waits for none of it and
+    // preserves order-safe mixed coalescing ([`Batch::try_merge`]).
     if let Held::Batch(mut b) = held {
-        if joins(&b, &[g], &[]) {
-            b.globals.push(g);
-            dedup_globals_in(&mut b.globals);
+        if b.try_merge(&[g], &[]) {
             hold_batch_value(list, b);
             return;
         }
-        record(list.raw7(), &b.globals, &b.textures);
+        record_batch(list.raw7(), &b);
         hold_global(list, g);
         return;
     }
@@ -2035,18 +2126,78 @@ pub(crate) fn night_barrier(list: &HostList) {
 /// a compute list (`crate::queues::async_compute`) each is first made legal
 /// there ([`compute`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    record_ordered_list(list7, globals, textures, 0);
+}
+
+fn record_batch(list7: &ID3D12GraphicsCommandList7, batch: &Batch) {
+    if !batch.is_empty() {
+        record_ordered_list(list7, &batch.globals, &batch.textures, batch.prefix);
+    }
+}
+
+/// D3D12 Enhanced Barriers, "Barrier Ordering": group indices are part of
+/// queue order. Keep a texture prefix *before* a subsequent global, even
+/// when both calls can share one Barrier. Compact each texture run alone.
+fn record_ordered_list(
+    list7: &ID3D12GraphicsCommandList7,
+    globals: &[Global],
+    textures: &[Texture],
+    prefix: usize,
+) {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = textures.len() > 1
         && *RUNS.get_or_init(|| transition_runs_asked(std::env::var_os("LARP_TRANSITION_RUNS").as_deref()));
-    let runs = subresource_runs(textures, enabled);
-    let textures = runs.as_ref();
+    let (before, after) = textures.split_at(prefix);
+    let before = subresource_runs(before, enabled);
+    let after = subresource_runs(after, enabled);
     // SAFETY: a plain query of a live list.
     if crate::queues::async_compute() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
         let globals: Vec<Global> = globals.iter().map(compute::global).collect();
-        let textures: Vec<Texture> = textures.iter().map(compute::texture).collect();
-        return record_as_is(list7, &globals, &textures);
+        let before: Vec<Texture> = before.iter().map(compute::texture).collect();
+        let after: Vec<Texture> = after.iter().map(compute::texture).collect();
+        return record_ordered_groups(&globals, &before, &after, |groups| {
+            // SAFETY: an open list, and the caller holds all texture resources.
+            unsafe { list7.Barrier(groups) };
+        });
     }
-    record_as_is(list7, globals, textures);
+    record_ordered_groups(globals, before.as_ref(), after.as_ref(), |groups| {
+        // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
+        // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
+        // call, and the textures they borrow are held by the caller.
+        unsafe { list7.Barrier(groups) };
+    });
+}
+
+fn record_ordered_groups(
+    globals: &[Global],
+    before: &[Texture],
+    after: &[Texture],
+    emit: impl FnOnce(&[D3D12_BARRIER_GROUP]),
+) {
+    let texture_group = |run: &[Texture]| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: run.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: run.as_ptr().cast() },
+    };
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
+    let mut count = 0;
+    if !before.is_empty() {
+        groups[count] = texture_group(before);
+        count += 1;
+    }
+    if !globals.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: globals.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !after.is_empty() {
+        groups[count] = texture_group(after);
+        count += 1;
+    }
+    emit(&groups[..count]);
 }
 
 /// Whether texture barrier `t` must stay an entry of its own: it has flags
@@ -2131,32 +2282,6 @@ fn subresource_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_,
         runs.push(next);
     }
     Cow::Owned(runs)
-}
-
-/// [`record`] with the barriers as they are.
-fn record_as_is(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-    let mut count = 0;
-    if !globals.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
-        };
-        count += 1;
-    }
-    if !textures.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
-        };
-        count += 1;
-    }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -4280,14 +4405,16 @@ mod tests {
 
         #[test]
         fn a_global_call_behind_a_held_batch_joins_it_only_where_it_does_not_wait_for_it() {
-            let t = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            let mut t = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            t.access = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
             let free = Global { sync: TARGET_TO_COPY, access: [0x4, ACCESS_COPY_SOURCE] };
             let (list, log) = mock_host_list();
             texture_call(&list, &[], &[t]);
             title_call(&list, free);
             list.close();
             log.assert_no_failures();
-            assert_eq!(*log.ops.lock().unwrap(), vec![op(free), tex_op(&t), MockListPixOp::Close]);
+            // Order-preserving mixed coalescing keeps the texture prefix ahead of the global.
+            assert_eq!(*log.ops.lock().unwrap(), vec![tex_op(&t), op(free), MockListPixOp::Close]);
             assert_eq!(calls(&log), 1);
 
             // The title's full wait waits for everything: two calls.
@@ -4309,6 +4436,105 @@ mod tests {
                 *log.ops.lock().unwrap(),
                 vec![tex_op(&t), op(Wait::CopyBefore.global()), op(Wait::CopyAfter.global()), MockListPixOp::Close]
             );
+        }
+
+        #[test]
+        fn mixed_groups_keep_native_order_masks_and_transition_run_boundaries() {
+            let mut a = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            a.access = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+            let mut b = tex(0x2000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            b.access = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+            let g = Global { sync: TARGET_TO_COPY, access: [ACCESS_SHADER_RESOURCE; 2] };
+            let mut pending = Batch::new(&[], &[a]);
+            assert!(!pending.try_merge_with(&[g], &[], false));
+            assert!(pending.try_merge_with(&[g], &[], true));
+            assert!(pending.try_merge_with(&[g], &[], true));
+            assert_eq!(pending.globals, [g]);
+            assert_eq!(pending.prefix, 1);
+            let (before, after) = pending.textures.split_at(pending.prefix);
+            record_ordered_groups(&pending.globals, before, after, |groups| {
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_TEXTURE);
+                assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+            });
+
+            pending.clear();
+            assert_eq!(pending.prefix, 0);
+            assert!(pending.try_merge_with(&[], &[a], true));
+            assert!(pending.try_merge_with(&[g], &[b], true));
+            assert!(!pending.try_merge_with(&[g], &[], true), "cannot fold across a second transition");
+            let (before, after) = pending.textures.split_at(pending.prefix);
+            record_ordered_groups(&pending.globals, before, after, |groups| {
+                assert_eq!(groups.len(), 3);
+                assert!(groups.iter().all(|group| group.NumBarriers == 1));
+                assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_TEXTURE);
+                assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+                assert_eq!(groups[2].Type, D3D12_BARRIER_TYPE_TEXTURE);
+            });
+
+            let mut reverse = Batch::new(&[g], &[]);
+            assert!(reverse.try_merge_with(&[], &[a], true));
+            let (before, after) = reverse.textures.split_at(reverse.prefix);
+            record_ordered_groups(&reverse.globals, before, after, |groups| {
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_GLOBAL);
+                assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_TEXTURE);
+            });
+            assert!(!reverse.try_merge_with(&[g], &[], true));
+        }
+
+        #[test]
+        fn mixed_groups_reject_raw_war_waw_and_unknown_access_in_texture_first_and_preserve_g_then_t() {
+            let read = ACCESS_SHADER_RESOURCE;
+            let write = ACCESS_UNORDERED_ACCESS;
+            for first in [read, write, ACCESS_COMMON, ACCESS_NO_ACCESS, 0x4000_0000] {
+                for second in [read, write, ACCESS_COMMON, ACCESS_NO_ACCESS, 0x4000_0000] {
+                    let mut t = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+                    let mut g = Global { sync: TARGET_TO_COPY, access: [read; 2] };
+                    t.access = [read, first];
+                    g.access[0] = second;
+                    let mut pending = Batch::new(&[], &[t]);
+                    let merged = pending.try_merge_with(&[g], &[], true);
+                    assert_eq!(merged, first == read && second == read, "T->G {first:x} {second:x}");
+                    if !merged {
+                        assert_eq!(pending.prefix, 0);
+                        assert!(pending.globals.is_empty());
+                        assert!(!pending.textures.is_empty());
+                    }
+                }
+            }
+            // Baseline G-then-T keeps coalescing both when mixed=false and mixed=true.
+            for mixed in [false, true] {
+                let g = Global { sync: TARGET_TO_COPY, access: [write, read] };
+                let mut t = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+                t.access = [write, read];
+                let mut pending = Batch::new(&[g], &[]);
+                assert!(pending.try_merge_with(&[], &[t], mixed), "G->T parity mixed={mixed}");
+                assert_eq!(pending.prefix, 0);
+            }
+        }
+
+        #[test]
+        fn mixed_groups_respect_splits_discard_full_and_buffer_only_globals() {
+            let mut a = tex(0x1000, COMPUTE_TO_PIXEL, [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]);
+            a.access = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+            let g = Global { sync: TARGET_TO_COPY, access: [0x2; 2] }; // CONSTANT_BUFFER (buffer-only)
+            assert!(Batch::new(&[], &[a]).try_merge_with(&[g], &[], true));
+            for side in 0..2 {
+                let mut split = g;
+                split.sync[side] = SYNC_SPLIT;
+                let mut no_access = g;
+                no_access.access[side] = ACCESS_NO_ACCESS;
+                for fence in [FULL, split, no_access] {
+                    assert!(!Batch::new(&[], &[a]).try_merge_with(&[fence], &[], true));
+                }
+                let mut undefined = a;
+                undefined.layout[side] = LAYOUT_UNDEFINED;
+                assert!(!Batch::new(&[], &[undefined]).try_merge_with(&[g], &[], true));
+            }
+            let mut discard = a;
+            discard.flags = 1;
+            assert!(!Batch::new(&[], &[discard]).try_merge_with(&[g], &[], true));
         }
 
         #[test]

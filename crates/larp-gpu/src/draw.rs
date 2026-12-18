@@ -480,6 +480,9 @@ pub(crate) struct State {
     /// The staged slots the host list's tables named and made readable
     /// ([`Seen`]).
     seen: Seen,
+    /// 8 KiB L1 direct-mapped memo of staged descriptors for this list/scope
+    /// (`LARP_STAGED_MEMO`, ported from VODKA v0.7.7 `907360f` & `ae5890b`).
+    staged_memo: StagedMemo,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -511,8 +514,13 @@ pub(crate) struct State {
     /// Single dynamic slots and views made for byte-addressed records in
     /// [`State::view_entry`], keyed by `(heap_key, i, generation)`.
     byte_views: crate::host::FastMap<(usize, u32, u32), (u32, crate::descriptor::View)>,
-    /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`: `(heap_key, staged_here)`.
-    last_staged_heap: (usize, bool),
+    /// Per-list raw SRV slot cache for constant-buffer table entries
+    /// (`Constants::At`), keyed by `(heap_key, buffer_ptr, offset, len)`.
+    table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// `(list_id, refresh_epoch, stage_seq)` under which `table_const_raw_srv` stands.
+    table_raw_scope: (u64, u64, u64),
+    /// Cached `stage::region_bounds(&host.heap)` for `self.heaps[0]`: `(heap_key, bounds)`.
+    last_staged_heap: (usize, Option<(u32, u32)>),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -981,6 +989,8 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.byte_views.clear();
+        self.table_const_raw_srv.clear();
+        self.table_raw_scope = (0, 0, 0);
         self.tables_gone = true;
     }
 }
@@ -1314,7 +1324,7 @@ const LASTS_SHIFT: u32 = 27;
 /// an open lock the list must note, `crate::bufobj::opened`); while the
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Lasts {
     Counts = 0,
@@ -1493,9 +1503,26 @@ impl Seen {
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        self.ready_with(n, kind, texture, |seen| {
+            if texture {
+                seen.textures_now(list);
+            } else {
+                seen.refreshes_now(list);
+            }
+        })
+    }
+
+    #[inline]
+    fn ready_with(
+        &mut self,
+        n: usize,
+        kind: ResourceType,
+        texture: bool,
+        sync: impl FnOnce(&mut Self),
+    ) -> Option<Lasts> {
         if texture {
             (kind == ResourceType::Srv && {
-                self.textures_now(list);
+                sync(self);
                 self.texture.test(n)
             })
             .then_some(Lasts::Counts)
@@ -1503,7 +1530,7 @@ impl Seen {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
             }
-            self.refreshes_now(list);
+            sync(self);
             self.write.test(n).then_some(Lasts::Counts)
         } else {
             if self.owned_read.test(n) {
@@ -1512,7 +1539,7 @@ impl Seen {
             if self.object_read.test(n) {
                 return Some(Lasts::Opening);
             }
-            self.refreshes_now(list);
+            sync(self);
             self.read.test(n).then_some(Lasts::Counts)
         }
     }
@@ -2446,6 +2473,155 @@ enum Arg {
     Constants,
 }
 
+const STAGED_MEMO_LEN: usize = 512;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StagedMemoEntry {
+    key: u64,
+    slot: u32,
+    epoch: u16,
+    flags: u8,
+    _pad: u8,
+}
+
+const _: () = assert!(size_of::<StagedMemoEntry>() == 16);
+
+impl StagedMemoEntry {
+    #[inline]
+    fn texture(self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct StagedScope {
+    heap_key: usize,
+    list_id: u64,
+    live_serial: u64,
+    moved: u64,
+    seq: u64,
+}
+
+/// 8 KiB L1 direct-mapped memo of staged descriptor slots for the active list
+/// and staging scope (`LARP_STAGED_MEMO`, default on). Live pins the slot until
+/// `moved` or `seq` advances; never retains a `Taken` pointer or readability
+/// decision (always rechecked against `Seen`).
+struct StagedMemo {
+    entries: Box<[StagedMemoEntry; STAGED_MEMO_LEN]>,
+    epoch: u16,
+    scope: StagedScope,
+    enabled: bool,
+}
+
+impl Default for StagedMemo {
+    fn default() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self {
+            entries: Box::new([StagedMemoEntry::default(); STAGED_MEMO_LEN]),
+            epoch: 1,
+            scope: StagedScope::default(),
+            enabled: crate::perf_flags::env_bool(&ON, "LARP_STAGED_MEMO", "8 KiB L1 staged descriptor memo"),
+        }
+    }
+}
+
+impl StagedMemo {
+    #[inline]
+    fn sync(&mut self, scope: StagedScope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.entries.fill(StagedMemoEntry::default());
+                self.epoch = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn observe_move(&mut self, moved: u64) {
+        if moved != self.scope.moved {
+            self.sync(StagedScope { moved, ..self.scope });
+        }
+    }
+
+    #[inline]
+    fn key(r: &crate::descriptor::Record) -> u64 {
+        (u64::from(r.generation) << 32) | u64::from(r.i)
+    }
+
+    #[inline]
+    fn index(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, slot: u32, texture: bool) {
+        if self.enabled && key != 0 {
+            self.entries[Self::index(key)] = StagedMemoEntry {
+                key,
+                slot,
+                epoch: self.epoch,
+                flags: u8::from(texture),
+                _pad: 0,
+            };
+        }
+    }
+
+    #[inline]
+    fn repeat(
+        &self,
+        key: u64,
+        (base, slots): (u32, u32),
+        seen: &mut Seen,
+        read: bool,
+        ready: impl FnOnce(&mut Seen, usize, bool) -> Option<Lasts>,
+    ) -> Option<(StagedMemoEntry, Option<Lasts>)> {
+        if !self.enabled {
+            return None;
+        }
+        let e = self.entries[Self::index(key)];
+        if key != 0
+            && e.epoch == self.epoch
+            && e.key == key
+            && let Some(n) = crate::descriptor::stage::numbered_in(base, slots, e.slot)
+            && seen.named.test(n)
+        {
+            let lasts = ready(seen, n, e.texture());
+            (lasts.is_some() || !read).then_some((e, lasts))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn read_again(
+        &self,
+        key: u64,
+        word: u32,
+        (base, slots): (u32, u32),
+        seen: &mut Seen,
+        ready: impl FnOnce(&mut Seen, usize, bool) -> Option<Lasts>,
+    ) -> Option<(StagedMemoEntry, Lasts)> {
+        if !self.enabled {
+            return None;
+        }
+        let e = self.entries[Self::index(key)];
+        if key != 0
+            && e.epoch == self.epoch
+            && e.key == key
+            && e.slot == word
+            && let Some(n) = crate::descriptor::stage::numbered_in(base, slots, word)
+            && seen.named.test(n)
+        {
+            ready(seen, n, e.texture()).map(|lasts| (e, lasts))
+        } else {
+            None
+        }
+    }
+}
+
 /// One root parameter's argument as the host list has it.
 #[derive(Default)]
 struct Had {
@@ -2823,6 +2999,7 @@ impl State {
             held,
             live,
             seen,
+            staged_memo: _,
             root_uav_slots,
             table_slots,
             persistent,
@@ -2831,6 +3008,8 @@ impl State {
             singles,
             list_views,
             byte_views,
+            table_const_raw_srv,
+            table_raw_scope,
             last_staged_heap,
             tables_gone,
             upload_blocks,
@@ -2908,7 +3087,9 @@ impl State {
         singles.1.reuse();
         list_views.reuse();
         byte_views.reuse();
-        *last_staged_heap = (0, false);
+        table_const_raw_srv.reuse();
+        *table_raw_scope = (0, 0, 0);
+        *last_staged_heap = (0, None);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3960,13 +4141,24 @@ impl State {
                         let staged_here = if self.last_staged_heap.0 == heap_key {
                             self.last_staged_heap.1
                         } else {
-                            let here = crate::descriptor::stage::region_in(&host.heap);
+                            let here = crate::descriptor::stage::region_bounds(&host.heap);
                             self.last_staged_heap = (heap_key, here);
                             here
                         };
                         let live = self.live.begin();
                         self.seen.begin(list, live);
-                        (heap, host, heap_key, staged_here, list.id(), self.live.serial())
+                        let list_id = list.id();
+                        let live_serial = self.live.serial();
+                        if staged_here.is_some() {
+                            self.staged_memo.sync(StagedScope {
+                                heap_key,
+                                list_id,
+                                live_serial,
+                                moved: crate::descriptor::stage::moved(),
+                                seq: crate::descriptor::stage::seq(),
+                            });
+                        }
+                        (heap, host, heap_key, staged_here, list_id, live_serial)
                     })
                 }
             }
@@ -4927,7 +5119,11 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let raw_groups = if threads { groups_of(p, asked) } else { asked };
+        let ([x, y, z], clamped) = clamp_direct_dispatch(raw_groups, group_base(p).is_some());
+        if clamped {
+            warn_clamped_dispatch(self.pipeline, raw_groups, [x, y, z]);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5958,7 +6154,7 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -6005,7 +6201,7 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -6022,6 +6218,7 @@ impl State {
         // bind.
         let now = {
             let moved = crate::descriptor::stage::moved();
+            self.staged_memo.observe_move(moved);
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
@@ -6330,7 +6527,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         (table, first, described): (u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
@@ -6463,7 +6660,7 @@ impl State {
             if changed {
                 (built.chunk, built.offset) = if table_memo_enabled()
                     && !from_before
-                    && staged_here
+                    && staged_here.is_some()
                     && let Some(key) = TableMemoKey::new(layout, built)
                 {
                     self.put_memo_table(list, heap_key, host, now, key)?
@@ -6564,7 +6761,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, staged_here, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -6607,7 +6804,7 @@ impl State {
         title: Option<u32>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         handle: u64,
         old: u32,
         word: u32,
@@ -6668,6 +6865,7 @@ impl State {
     fn read_entry(
         &mut self,
         list: &HostList,
+        staged_here: Option<(u32, u32)>,
         title: Option<u32>,
         word: u32,
         handle: u64,
@@ -6677,29 +6875,49 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
-        {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+        if let Some(r) = crate::descriptor::staged_record(handle) {
+            if let Some(region) = staged_here
+                && let Some((_e, lasts)) = self.staged_memo.read_again(
+                    StagedMemo::key(&r),
+                    word,
+                    region,
+                    &mut self.seen,
+                    |seen, n, texture| seen.ready(list, n, kind, texture),
+                )
             {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
+                self.repeat_checked(list, &r, !_e.texture());
                 count_view(Sight::Repeat);
                 return Some(lasts);
             }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+            if let Some(q) = stage::quick(&r)
+                && q.index == word
+                && let Some(n) = staged_here
+                    .and_then(|(b, s)| stage::numbered_in(b, s, word))
+                    .or_else(|| stage::numbered(word))
             {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
+                if self.seen.named.test(n)
+                    && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+                {
+                    if staged_here.is_some() {
+                        self.staged_memo.insert(StagedMemo::key(&r), word, q.texture);
                     }
-                    _ => None,
-                };
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, &r, !q.texture);
+                    count_view(Sight::Repeat);
+                    return Some(lasts);
+                }
+                if let Some(taken) = stage::find(&r, &self.live)
+                    && taken.index() == word
+                {
+                    return match readable(list, kind, taken.view(), Some(&taken)) {
+                        Some(steady) if self.seen.named.test(n) => {
+                            self.seen.made_ready(list, n, steady);
+                            Some(steady.lasts())
+                        }
+                        _ => None,
+                    };
+                }
             }
         }
         match crate::descriptor::view(handle) {
@@ -6842,6 +7060,46 @@ impl State {
     /// (`crate::descriptor::stage::quick`). Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
     /// made readable.
+    #[inline]
+    fn prepare_table_raw_cache(&mut self, list_id: u64, refresh_epoch: u64, stage_seq: u64) {
+        let scope = (list_id, refresh_epoch, stage_seq);
+        if self.table_raw_scope != scope {
+            self.table_const_raw_srv.clear();
+            self.table_raw_scope = scope;
+        }
+    }
+
+    #[inline]
+    fn table_raw_slot(
+        &mut self,
+        key: (usize, usize, u64, u64),
+        make: impl FnOnce(&mut Self) -> Option<u32>,
+    ) -> Option<(u32, bool)> {
+        if let Some(&slot) = self.table_const_raw_srv.get(&key) {
+            return Some((slot, false));
+        }
+        let slot = make(self)?;
+        self.table_const_raw_srv.insert(key, slot);
+        Some((slot, true))
+    }
+
+    fn table_raw_at(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+    ) -> Option<(u32, bool)> {
+        self.prepare_table_raw_cache(list.id(), list.refresh_key().1, crate::descriptor::stage::seq());
+        self.table_raw_slot((heap_key, buffer.as_raw() as usize, offset, len), |state| {
+            let slot = state.single(heap_key, host)?;
+            host.raw_at(slot, buffer, offset, len);
+            Some(slot)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
         &mut self,
@@ -6849,7 +7107,7 @@ impl State {
         title: Option<u32>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         raw: Option<[u64; 4]>,
         kind: ResourceType,
         read: bool,
@@ -6885,14 +7143,35 @@ impl State {
         let record = raw.and_then(crate::descriptor::staged_record_from);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
-        if staged_here
+        if let Some(region) = staged_here
+            && let Some(r) = &record
+            && let Some((e, ready)) = self.staged_memo.repeat(
+                StagedMemo::key(r),
+                region,
+                &mut self.seen,
+                read,
+                |seen, n, texture| seen.ready(list, n, kind, texture),
+            )
+        {
+            #[cfg(feature = "diagnostics")]
+            self.repeat_checked(list, r, read && !e.texture());
+            count_view(Sight::Repeat);
+            count(staged_kind);
+            as_constants();
+            let lasts = ready.unwrap_or(Lasts::Counts);
+            return Some(Entry { word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
+        }
+        if let Some((base, slots)) = staged_here
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
+            && let Some(n) = stage::numbered_in(base, slots, q.index)
             && self.seen.named.test(n)
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
+                if self.staged_memo.enabled && (!cfg!(feature = "diagnostics") || ready.is_some()) {
+                    self.staged_memo.insert(StagedMemo::key(r), q.index, q.texture);
+                }
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
@@ -6919,7 +7198,7 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here.is_some() => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -6931,7 +7210,7 @@ impl State {
                         crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
                     }
                     let index = taken.index();
-                    let n = stage::numbered(index);
+                    let n = staged_here.and_then(|(b, s)| stage::numbered_in(b, s, index));
                     count_view(match (taken.made, taken.found) {
                         (true, _) => Sight::Made,
                         (false, Found::Table) => Sight::Table,
@@ -6948,6 +7227,9 @@ impl State {
                         }
                     }
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    if self.staged_memo.enabled && n.is_some() && why == 0 {
+                        self.staged_memo.insert(StagedMemo::key(&r), index, texture);
+                    }
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
@@ -7029,12 +7311,13 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    // Preserve the full room of the original constant buffer view.
+                    let len = u64::from(size).next_multiple_of(256);
+                    let (index, made) = self.table_raw_at(list, heap_key, host, &buffer, offset, len)?;
                     count(constant_kind);
-                    count(constant_made_kind);
+                    if made {
+                        count(constant_made_kind);
+                    }
                     constants(index)
                 }
                 None => {
@@ -7994,6 +8277,39 @@ fn a_mesh_dispatch_keeps_all_three_group_counts() {
     assert_eq!(mesh_groups([7, 3, 2]), [7, 3, 2]);
     assert_eq!(mesh_groups([5, 0, 0]), [5, 0, 0]);
     assert_eq!(mesh_groups([70_000, 1, 65_536]), [65_535, 1, 65_535]);
+}
+
+/// D3D12's 65,535 thread groups a dimension for a direct `Dispatch`. With
+/// `has_group_base` the caller splits `x` itself (`group_base`), so only
+/// `y` and `z` are clamped; otherwise all three. Ported from Tequila `443b868`
+/// (adapted from larp-more-better v0.6.1, GPL-3.0-or-later).
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let most = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(most) };
+    let out = [x, groups[1].min(most), groups[2].min(most)];
+    (out, out != groups)
+}
+
+const CLAMP_SIGNATURES: usize = 64;
+
+fn first_clamp_signature(said: &mut Vec<(usize, [u32; 3])>, signature: (usize, [u32; 3])) -> bool {
+    if said.len() >= CLAMP_SIGNATURES || said.contains(&signature) {
+        return false;
+    }
+    said.push(signature);
+    true
+}
+
+fn warn_clamped_dispatch(pipeline: usize, asked: [u32; 3], clamped: [u32; 3]) {
+    static SAID: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    if first_clamp_signature(&mut SAID.lock().unwrap_or_else(|e| e.into_inner()), (pipeline, asked)) {
+        tracing::warn!(
+            pipeline = format_args!("{pipeline:#x}"),
+            requested = format_args!("{}x{}x{}", asked[0], asked[1], asked[2]),
+            clamped = format_args!("{}x{}x{}", clamped[0], clamped[1], clamped[2]),
+            "dispatch: thread groups past D3D12's 65,535 a dimension, clamped (said once for this pipeline and size)"
+        );
+    }
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -10341,5 +10657,155 @@ mod ia_dedup_tests {
         let off = std::env::var("LARP_IA_DEDUP")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         assert_eq!(ia_dedup(), !off);
+    }
+}
+
+#[cfg(test)]
+mod vodka_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn staged_memo_invalidates_on_scope_changes_and_epoch_wrap() {
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        let scope = StagedScope { heap_key: 1, list_id: 2, live_serial: 3, moved: 4, seq: 5 };
+        let mut seen = Seen::default();
+        seen.named.set(2);
+        let key = StagedMemo::key(&crate::descriptor::Record { generation: 3, i: 11, carried: [0; 5] });
+        assert_eq!(key, (3 << 32) | 11);
+        let mut hit = |memo: &StagedMemo, key, region| {
+            memo.repeat(key, region, &mut seen, true, |_, n, texture| {
+                assert_eq!(n, 2);
+                assert!(!texture);
+                Some(Lasts::Counts)
+            })
+            .map(|(e, _)| e.slot)
+        };
+        for changed in [
+            StagedScope { heap_key: 7, ..scope },
+            StagedScope { list_id: 7, ..scope },
+            StagedScope { live_serial: 7, ..scope },
+            StagedScope { moved: 7, ..scope },
+            StagedScope { seq: 7, ..scope },
+        ] {
+            memo.sync(scope);
+            memo.insert(key, 12, false);
+            memo.sync(scope);
+            assert_eq!(hit(&memo, key, (10, 3)), Some(12));
+            assert_eq!(hit(&memo, key, (10, 2)), None);
+            assert_eq!(hit(&memo, key, (13, 3)), None);
+            memo.sync(changed);
+            assert_eq!(hit(&memo, key, (10, 3)), None);
+            assert_eq!(memo.entries[StagedMemo::index(key)].key, key);
+        }
+        memo.epoch = 1;
+        memo.insert(key, 12, false);
+        memo.epoch = u16::MAX;
+        memo.observe_move(99);
+        assert_eq!(memo.epoch, 1);
+        assert_eq!(hit(&memo, key, (10, 3)), None);
+        memo.insert(0, 12, false);
+        assert_eq!(hit(&memo, 0, (10, 3)), None);
+        let collision = (1..).find(|&k| StagedMemo::index(k) == StagedMemo::index(key)).unwrap();
+        memo.insert(collision, 12, false);
+        assert_eq!(hit(&memo, key, (10, 3)), None);
+    }
+
+    #[test]
+    fn staged_memo_respects_seen_ready_and_read_again_requires_matching_slot() {
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        let mut seen = Seen::default();
+        let mut readable_calls = 0;
+        let mut bind = |memo: &StagedMemo, seen: &mut Seen, kind, read, invalidate| {
+            let result = memo.repeat(42, (10, 4), seen, read, |seen, n, texture| {
+                seen.ready_with(n, kind, texture, |seen| {
+                    if invalidate {
+                        seen.empty_list_bits();
+                    }
+                })
+            });
+            if result.is_none() && read {
+                readable_calls += 1;
+            }
+            result.map(|(_, lasts)| lasts)
+        };
+        memo.insert(42, 12, true);
+        seen.texture.set(2);
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), None); // unnamed
+        seen.named.set(2);
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Counts)));
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Uav, true, false), None);
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, true), None);
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, false, false), Some(None)); // owed
+        memo.insert(42, 12, false);
+        seen.read.set(2);
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Counts)));
+        assert!(
+            memo.read_again(42, 12, (10, 4), &mut seen, |s, n, t| s.ready_with(n, ResourceType::Srv, t, |_| {}))
+                .is_some()
+        );
+        assert!(
+            memo.read_again(42, 13, (10, 4), &mut seen, |s, n, t| s.ready_with(n, ResourceType::Srv, t, |_| {}))
+                .is_none()
+        );
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, true), None);
+        seen.object_read.set(2);
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Opening)));
+        seen.object_read.clear();
+        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), None);
+        assert_eq!(readable_calls, 5);
+    }
+
+    #[test]
+    fn table_const_raw_srv_reuses_within_scope_and_invalidates_on_scope_or_clear() {
+        let mut state = State::default();
+        let key = (7, 0x1004, 256, 256);
+        let mut next = 9u32;
+        let bind = |s: &mut State, key, next: &mut u32| {
+            s.table_raw_slot(key, |_| {
+                let slot = *next;
+                *next += 1;
+                Some(slot)
+            })
+            .unwrap()
+        };
+        state.prepare_table_raw_cache(12, 4, 2);
+        assert_eq!(bind(&mut state, key, &mut next), (9, true));
+        state.prepare_table_raw_cache(12, 4, 2);
+        assert_eq!(bind(&mut state, key, &mut next), (9, false));
+        for other in [(8, 0x1004, 256, 256), (7, 0x2004, 256, 256), (7, 0x1004, 512, 256), (7, 0x1004, 256, 64)] {
+            assert!(state.table_raw_slot(other, |_| None).is_none());
+        }
+        for (list, refresh, seq) in [(12, 5, 2), (12, 5, 3), (13, 5, 3)] {
+            state.prepare_table_raw_cache(list, refresh, seq);
+            assert!(state.table_const_raw_srv.is_empty());
+            assert!(bind(&mut state, key, &mut next).1);
+        }
+        state.tables_done();
+        assert!(state.table_const_raw_srv.is_empty());
+        state.table_const_raw_srv.insert(key, 9);
+        state.clear();
+        assert!(state.table_const_raw_srv.is_empty());
+    }
+
+    #[test]
+    fn direct_dispatch_clamps_dimensions_over_65535() {
+        assert_eq!(clamp_direct_dispatch([65_536, 1, 1], false), ([65_535, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([65_535, 65_535, 65_535], false), ([65_535, 65_535, 65_535], false));
+        assert_eq!(clamp_direct_dispatch([1, 70_000, 80_000], false), ([1, 65_535, 65_535], true));
+        assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([131_072, 65_536, 2], true), ([131_072, 65_535, 2], true));
+    }
+
+    #[test]
+    fn clamped_dispatches_are_said_once_per_signature_and_bounded() {
+        let mut said = Vec::new();
+        assert!(first_clamp_signature(&mut said, (1, [65_536, 1, 1])));
+        assert!(!first_clamp_signature(&mut said, (1, [65_536, 1, 1])));
+        assert!(first_clamp_signature(&mut said, (2, [65_536, 1, 1])));
+        assert!(first_clamp_signature(&mut said, (1, [70_000, 1, 1])));
+        for i in 0..CLAMP_SIGNATURES * 2 {
+            first_clamp_signature(&mut said, (100 + i, [65_536, 1, 1]));
+        }
+        assert_eq!(said.len(), CLAMP_SIGNATURES);
     }
 }
