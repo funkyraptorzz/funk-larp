@@ -547,12 +547,68 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+/// Opt-in controller shortcut: hold View alone for 0.5 s to toggle first-person
+/// view (`LARP_PAD_VIEW_FIRST_PERSON`, off by default, live-updatable from F10).
+static PAD_VIEW_FIRST_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAD_VIEW_FIRST_PERSON_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn pad_view_first_person_enabled() -> bool {
+    PAD_VIEW_FIRST_PERSON_INIT.get_or_init(|| {
+        let on = std::env::var("LARP_PAD_VIEW_FIRST_PERSON")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        PAD_VIEW_FIRST_PERSON.store(on, std::sync::atomic::Ordering::Relaxed);
+    });
+    PAD_VIEW_FIRST_PERSON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_pad_view_first_person(on: bool) {
+    let _ = PAD_VIEW_FIRST_PERSON_INIT.set(());
+    PAD_VIEW_FIRST_PERSON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct ViewHoldState {
+    since: Option<std::time::Instant>,
+    fired: bool,
+}
+
+static VIEW_HOLD: Mutex<ViewHoldState> = Mutex::new(ViewHoldState { since: None, fired: false });
+const PAD_VIEW_HOLD_DURATION: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn poll_pad_view_first_person(sole_view_held: bool, now: std::time::Instant) -> bool {
+    let Ok(mut st) = VIEW_HOLD.lock() else { return false };
+    if !sole_view_held {
+        st.since = None;
+        st.fired = false;
+        return false;
+    }
+    if st.fired {
+        return false;
+    }
+    let started = *st.since.get_or_insert(now);
+    if now.saturating_duration_since(started) >= PAD_VIEW_HOLD_DURATION {
+        st.fired = true;
+        return true;
+    }
+    false
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
     use crate::settings as menu;
-    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    let (mut held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    if pad_view_first_person_enabled() && !menu::is_open() {
+        let sole_view = pad_buttons == VIEW;
+        if poll_pad_view_first_person(sole_view, std::time::Instant::now()) {
+            held |= menu::FIRST_PERSON;
+        }
+    } else if let Ok(mut st) = VIEW_HOLD.lock() {
+        st.since = None;
+        st.fired = false;
+    }
     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());

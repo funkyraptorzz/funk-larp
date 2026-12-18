@@ -51,6 +51,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start { key: "pad_view_first_person", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAD_VIEW_FIRST_PERSON") },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -359,6 +360,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "pad_view_first_person" {
+        crate::modules::gameinput::set_pad_view_first_person(value == "1");
+        println!("settings       menu: pad_view_first_person -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_trigger_strength" {

@@ -166,6 +166,8 @@
         "look.start.stream_budget.label": "Streaming budget",
         "look.start.stretch.about": "Fills the whole window with the picture instead of keeping its shape with bars.",
         "look.start.stretch.label": "Stretch to the window",
+        "look.start.pad_view_first_person.about": "Hold the controller View button for half a second to switch between first-person and third-person view.",
+        "look.start.pad_view_first_person.label": "Hold View for first person",
         "look.start.vehicle_auto_center.about": "The camera turns back behind the vehicle after the mouse moves it.",
         "look.start.vehicle_auto_center.label": "Auto-center the camera when driving",
         "look.start.wheel_invert.about": "The wheel scrolls the other way.",

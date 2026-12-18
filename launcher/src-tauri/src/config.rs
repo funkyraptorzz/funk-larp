@@ -470,7 +470,7 @@ pub const VODKA_FIELDS: &[Field] = &[
     hint(opt(4, "dlss_int8", "DLSS INT8 acceleration", "Use INT8 math for DLSS on RTX 20 and 30 series GPUs.", TOGGLE, "off"), "RTX 20 and 30 series."),
     opt(4, "dlss_sharpener", "DLSS sharpener", "Sharpen the DLSS picture with RCAS or CAS. Default leaves the engine's choice.", &["default", "off", "rcas", "cas"], "default"),
     // The v1.6.2 script's default. There, Full also sets LARP_WARM=all (over Startup shader warm-up) and Fast LARP_WARM=used.
-    hint(opt(4, "shader_prep", "Shader preparation", "CPU workers for Translate shaders (CPU only): Full every core, Balanced half, Fast two. With the v1.6.2 launch script Full also compiles the whole catalog at startup and Fast only the used pipelines, over Startup shader warm-up.", &["full", "balanced", "fast"], "balanced"), "Full and Fast override Startup shader warm-up."),
+    hint(opt(4, "shader_prep", "Shader preparation", "CPU workers for Translate shaders (CPU only): Full every core, Balanced half, Fast two. With the v1.6.2 launch script Full also compiles the whole catalog at startup and Fast only the used pipelines, over Startup shader warm-up.", &["full", "balanced", "fast"], "full"), "Full and Fast override Startup shader warm-up."),
     opt(4, "lazy_pipelines", "Lazy pipeline compilation", "Compile pipelines when first drawn instead of during preparation.", TOGGLE, "off"),
 ];
 
@@ -1178,7 +1178,7 @@ mod tests {
         // The v1.6.2 script (engine branch) dropped the two pipeline budgets and
         // gives these defaults; the older one lists the budgets. Both must pass
         // `the_launch_scripts_table_covers_every_options_key`.
-        let v162 = "$opt = @{\n    shader_wait = 'full'\n    dlss_sharpener      = 'default'\n    shader_prep         = 'balanced'\n}\n";
+        let v162 = "$opt = @{\n    shader_wait = 'full'\n    dlss_sharpener      = 'default'\n    shader_prep         = 'full'\n}\n";
         let defaults = script_defaults(v162);
         for f in VODKA_FIELDS.iter().filter(|f| defaults.contains_key(f.key)) {
             assert_eq!(defaults[f.key], f.default, "{}", f.key);
