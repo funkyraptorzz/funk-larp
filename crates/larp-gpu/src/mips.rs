@@ -2121,9 +2121,10 @@ struct Stored {
     /// The description it is of: a name found with another is not taken.
     key: [u32; 14],
     /// The handles that show it and the open changes that took it; none:
-    /// kept, at `since` in [`Store::kept`], of `bytes`.
+    /// kept, at `since` in [`Store::kept`], of `bytes`, entered at `kept_at_ms`.
     users: u32,
     since: u64,
+    kept_at_ms: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
@@ -2205,7 +2206,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, kept_at_ms: 0, bytes: 0, hashes });
         true
     }
 
@@ -2223,7 +2224,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.kept_at_ms, s.bytes) = (self.tick, crate::keptagain::now_ms(), bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -2256,14 +2257,22 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = kept_limit(None, None, kept_cap());
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = kept_limit(Some(f.budget), Some(f.target()), kept_cap());
         // Nothing kept while the use is over the target (LARP_CARD_TRIM, LarpCity Neo).
         self.limit = crate::cardmem::reserve::kept_limit(self.limit, kept_cap().is_some(), f.used, f.target());
         self.trim_to_limit(frame);
+
+        // Progressive age-based VRAM trim (60/20/5/2 s at 70/80/88/100% pressure).
+        // In Tier::Calm (< 70% of budget), goal_bytes == 0 so zero work is done.
+        let decision = crate::cardmem::trim::evaluate(f.used, f.budget, f.target());
+        if decision.goal_bytes > 0 {
+            self.trim_by_age(frame, decision);
+        }
+
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -2272,8 +2281,46 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest_inner(frame, decision.bypass_protect) else { break };
             free += bytes;
+        }
+    }
+
+    fn trim_by_age(&mut self, frame: u64, d: crate::cardmem::trim::Decision) {
+        let now_ms = crate::keptagain::now_ms();
+        let (mut evicted_objects, mut evicted_bytes) = (0u64, 0u64);
+        let mut scanned = 0usize;
+        let max_scan = self.kept.len();
+        while evicted_objects < d.max_objects as u64
+            && evicted_bytes < d.goal_bytes
+            && evicted_bytes < d.max_bytes
+            && scanned < max_scan
+        {
+            let Some((&since, &name)) = self.kept.first_key_value() else { break };
+            let Some(s) = self.by_name.get(&name) else {
+                self.kept.pop_first();
+                continue;
+            };
+            // `kept` is ordered oldest-first by `since` (monotonic with `kept_at_ms`
+            // except for protected textures passed over to the newest end).
+            if now_ms.saturating_sub(s.kept_at_ms) < d.idle_ms {
+                break;
+            }
+            scanned += 1;
+            if !d.bypass_protect && crate::keptagain::on() && self.pass_over(name, since, frame) {
+                continue;
+            }
+            let Some((_, name)) = self.kept.pop_first() else { break };
+            if let Some(bytes) = self.drop_named(frame, name) {
+                if crate::keptagain::on() {
+                    self.again.dropped((name.path, name.index, name.first), now_ms);
+                }
+                evicted_objects += 1;
+                evicted_bytes = evicted_bytes.saturating_add(bytes);
+            }
+        }
+        if evicted_objects > 0 {
+            crate::cardmem::trim::record_eviction(evicted_objects, evicted_bytes);
         }
     }
 
@@ -2290,8 +2337,12 @@ impl Store {
     /// moved to the newest end instead, `Some(0)`, so the caller goes on to
     /// the next.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        self.drop_oldest_inner(frame, false)
+    }
+
+    fn drop_oldest_inner(&mut self, frame: u64, bypass_protect: bool) -> Option<u64> {
         let (&since, &name) = self.kept.first_key_value()?;
-        if crate::keptagain::on() && self.pass_over(name, since, frame) {
+        if !bypass_protect && crate::keptagain::on() && self.pass_over(name, since, frame) {
             return Some(0);
         }
         let (_, name) = self.kept.pop_first()?;
@@ -2361,14 +2412,31 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
-fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
-    match (cap, target) {
-        (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
-        (None, None) => 0,
+/// WDDM budget thresholds for auto-scaling kept-mip retention:
+/// - `>= 14 GiB` budget (16 GB+ class cards, e.g. RTX 5070 Ti at ~14.5-15.2 GiB
+///   WDDM budget): **1536 MiB** to eliminate working-set texture re-ask churn.
+/// - `>= 10.25 GiB` budget (12-15 GB class cards, ~11.0-11.5 GiB WDDM budget):
+///   **1024 MiB**.
+/// - `< 10.25 GiB` budget (<= 10 GB cards: 6/8/10 GB): conservative `target / 24`
+///   clamped to `128..=512 MiB`.
+///
+/// Progressive VRAM trim (`crate::cardmem::trim`) and the `free < asked` reserve
+/// loop still release kept textures immediately if VRAM gets tight.
+const KEPT_BUDGET_16GB_CLASS: u64 = 14 << 30;
+const KEPT_BUDGET_12GB_CLASS: u64 = 10_500 << 20;
+const KEPT_CAP_16GB_CLASS: u64 = 1536 << 20;
+const KEPT_CAP_12GB_CLASS: u64 = 1024 << 20;
+
+/// An explicit launch limit (`LARP_KEPT_MIPS_MB`) takes precedence over the
+/// VRAM-scaled ceiling, with a budget for the card's memory or without one
+/// (then nothing is kept unless the limit asks for it).
+fn kept_limit(budget: Option<u64>, target: Option<u64>, cap: Option<u64>) -> u64 {
+    match (cap, budget, target) {
+        (Some(cap), _, _) => cap,
+        (None, Some(budget), _) if budget >= KEPT_BUDGET_16GB_CLASS => KEPT_CAP_16GB_CLASS,
+        (None, Some(budget), _) if budget >= KEPT_BUDGET_12GB_CLASS => KEPT_CAP_12GB_CLASS,
+        (None, Some(_), Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (None, _, _) => 0,
     }
 }
 
@@ -2415,20 +2483,29 @@ mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
-        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    fn the_mip_ceiling_scales_with_vram_budget_and_honours_explicit_limits() {
+        // <= 10 GB class cards stay conservative (target / 24, clamped 128..=512 MiB).
+        assert_eq!(kept_limit(Some(0), Some(0), None), 128 << 20);
+        assert_eq!(kept_limit(Some(8192 << 20), Some(7680 << 20), None), 320 << 20);
+        assert_eq!(kept_limit(Some(9500 << 20), Some(8900 << 20), None), (8900 << 20) / 24);
+        // 12-15 GB class cards (~11.0-13.9 GiB WDDM budget): 1024 MiB.
+        assert_eq!(kept_limit(Some(11_200 << 20), Some(10_500 << 20), None), 1024 << 20);
+        assert_eq!(kept_limit(Some(13 << 30), Some(12 << 30), None), 1024 << 20);
+        // >= 14 GiB WDDM budget (16 GB+ cards, e.g. RTX 5070 Ti at 15.2 GB): 1536 MiB.
+        assert_eq!(kept_limit(Some(14 << 30), Some(13 << 30), None), 1536 << 20);
+        assert_eq!(kept_limit(Some(15_565 << 20), Some(14_592 << 20), None), 1536 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), Some(u64::MAX), None), 1536 << 20);
+        // Explicit LARP_KEPT_MIPS_MB override always wins.
+        assert_eq!(kept_limit(Some(15_565 << 20), Some(14_592 << 20), Some(0)), 0);
+        assert_eq!(kept_limit(Some(8192 << 20), Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }
 
     #[test]
     fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
-        assert_eq!(kept_limit(None, None), 0);
+        assert_eq!(kept_limit(None, None, None), 0);
         // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
-        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
-        assert_eq!(kept_limit(None, Some(0)), 0);
+        assert_eq!(kept_limit(None, None, Some(256 << 20)), 256 << 20);
+        assert_eq!(kept_limit(None, None, Some(0)), 0);
     }
 
     #[test]
