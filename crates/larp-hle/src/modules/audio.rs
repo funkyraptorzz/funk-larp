@@ -1082,22 +1082,44 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     };
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
-    let n0 = take.min(s0.len());
-    let n1 = take - n0;
-    let dst = out.as_chunks_mut::<2>().0;
-    let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    let front = &s0[..take.min(s0.len())];
+    let back = &s1[..take - front.len()];
+    #[cfg(target_endian = "little")]
+    // SAFETY: `out` has length `BLOCK_BYTES = SAMPLES_PER_BLOCK * 2`, and
+    // `front.len() + back.len() == take <= SAMPLES_PER_BLOCK`. `front` and `back`
+    // live in `voice.pcm`, disjoint from the guest heap slice `out`.
+    unsafe {
+        let dst = out.as_mut_ptr();
+        let front_bytes = size_of_val(front);
+        std::ptr::copy_nonoverlapping(front.as_ptr().cast::<u8>(), dst, front_bytes);
+        if !back.is_empty() {
+            std::ptr::copy_nonoverlapping(
+                back.as_ptr().cast::<u8>(),
+                dst.add(front_bytes),
+                size_of_val(back),
+            );
+        }
+        if take < SAMPLES_PER_BLOCK {
+            dst.add(take * 2).write_bytes(0, BLOCK_BYTES - take * 2);
+        }
     }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    #[cfg(target_endian = "big")]
+    {
+        let dst = out.as_chunks_mut::<2>().0;
+        for (dst_pair, &sample) in dst[..take].iter_mut().zip(front.iter().chain(back)) {
+            *dst_pair = sample.to_le_bytes();
+        }
+        if take < SAMPLES_PER_BLOCK {
+            dst[take..].fill([0, 0]);
+        }
     }
-    if take < SAMPLES_PER_BLOCK {
-        dst[take..].fill([0, 0]);
+    if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+        let mut peak = voice.trace.peak;
+        for &sample in front.iter().chain(back) {
+            peak = peak.max(sample.saturating_abs());
+        }
+        voice.trace.peak = peak;
     }
-    voice.trace.peak = peak;
     voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);

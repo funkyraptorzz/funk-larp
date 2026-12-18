@@ -37,8 +37,8 @@ pub(super) struct FftPlan {
     bit_rev_9: [u16; CFFT_HALF],
     swap_pairs: [(u16, u16); SWAP_PAIR_COUNT],
     /// Entries `half..2 * half` hold `W_{2 * half}^k` for `stage in 2..CFFT_LOG2`.
-    fwd_twiddles: Spectrum,
-    inv_twiddles: Spectrum,
+    pub(super) fwd_twiddles: Spectrum,
+    pub(super) inv_twiddles: Spectrum,
     /// Unpack/pack twiddle `T_k = -i * W_{FFT_SIZE}^k` for `k in 0..CFFT_HALF`.
     r2c_re: [f32; CFFT_HALF],
     r2c_im: [f32; CFFT_HALF],
@@ -132,7 +132,7 @@ pub(super) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
 }
 
 #[inline(always)]
-fn butterfly_block(
+pub(super) fn butterfly_block(
     ur: &mut [f32],
     ui: &mut [f32],
     vr: &mut [f32],
