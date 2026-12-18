@@ -209,7 +209,7 @@ if ($opt['warm_mode'] -and $opt['warm_mode'] -ne 'default') {
     if ($opt['warm_mode'] -notin @('selective', 'all')) { throw "${ini}: warm_mode must be default, selective or all" }
     $env:LARP_WARM = $opt['warm_mode']
 }
-if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off' }
+if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off'; $env:LARP_PRELOAD_THREADS = 'medium' }
 if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
 foreach ($key in @('weather_fix', 'rain_fix')) {
     if ($opt[$key] -notin @('on', 'off')) { throw "${ini}: $key must be on or off" }
@@ -223,6 +223,7 @@ if ($preloadRun) {
     $env:LARP_PRELOAD = '1'
     $env:LARP_WARM = 'all'
     Remove-Item Env:LARP_PRELOAD_COLD -ErrorAction SilentlyContinue
+    if ($opt['shader_prep'] -eq 'fast') { Remove-Item Env:LARP_PRELOAD_THREADS -ErrorAction SilentlyContinue }
     if ($inheritedFlushS) { $env:LARP_PRELOAD_FLUSH_S = $inheritedFlushS.Trim() }
 }
 

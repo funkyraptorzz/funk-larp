@@ -237,22 +237,49 @@ pub fn use_console_timers() {
     ahead_of_other_programs();
 }
 
-/// Raises process priority to `ABOVE_NORMAL_PRIORITY_CLASS` so background
+/// Whether `LARP_PROCESS_PRIORITY` asks for `ABOVE_NORMAL_PRIORITY_CLASS`.
+/// The default is normal: above normal let the pipeline workers and the
+/// driver's compile threads starve Explorer during `preparing pipeline`
+/// (the whole PC froze), so it is opt-in with `above_normal` (or `1`).
+fn above_normal_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.to_string_lossy();
+        let v = v.trim();
+        v.eq_ignore_ascii_case("above_normal") || v.eq_ignore_ascii_case("above") || v == "1"
+    })
+}
+
+/// Raises process priority to `ABOVE_NORMAL_PRIORITY_CLASS` when asked
+/// (`LARP_PROCESS_PRIORITY=above_normal`, [`above_normal_asked`]) so background
 /// Windows apps cannot starve the title's below-normal streaming threads.
-/// Opt-out: `LARP_PROCESS_PRIORITY=normal` (or `0`).
+/// Normal priority otherwise.
 fn ahead_of_other_programs() {
     use windows_sys::Win32::System::Threading::{
         ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
     };
-    if std::env::var_os("LARP_PROCESS_PRIORITY")
-        .is_some_and(|v| v.eq_ignore_ascii_case("normal") || v == "0")
-    {
+    if !above_normal_asked(std::env::var_os("LARP_PROCESS_PRIORITY").as_deref()) {
+        tracing::info!("process priority normal (LARP_PROCESS_PRIORITY=above_normal to raise it)");
         return;
     }
     // SAFETY: plain process setting on our own process.
     let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    tracing::info!(
-        set,
-        "process priority raised to above normal (LARP_PROCESS_PRIORITY=normal to opt out)"
-    );
+    tracing::info!(set, "process priority raised to above normal (LARP_PROCESS_PRIORITY=above_normal)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::above_normal_asked;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn process_priority_is_normal_unless_above_normal_is_asked() {
+        // The default (unset) and the old opt-out values stay normal.
+        assert!(!above_normal_asked(None));
+        for v in ["", "normal", "Normal", "0", "other"] {
+            assert!(!above_normal_asked(Some(OsStr::new(v))), "{v:?}");
+        }
+        for v in ["above_normal", "ABOVE_NORMAL", " above_normal ", "above", "1"] {
+            assert!(above_normal_asked(Some(OsStr::new(v))), "{v:?}");
+        }
+    }
 }

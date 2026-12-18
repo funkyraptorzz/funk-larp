@@ -3307,11 +3307,13 @@ fn startup_raise(logical: usize, ram_gib: Option<u64>, headroom: Option<(u64, u6
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to `cap`
-/// ([`memory_cap`] or the startup [`startup_memory_cap`]). The title draws its
-/// menu and nothing else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): one for each logical processor but two, up to 24 and to
+/// `cap` ([`memory_cap`] or the startup [`startup_memory_cap`]). The title draws
+/// its menu and nothing else then, and the workers stay below its threads'
+/// priority; the two processors left free keep the desktop (Explorer, the
+/// driver's own compile threads) responsive during `preparing pipeline`.
 fn hold_workers_for(logical: usize, cap: usize) -> usize {
-    logical.clamp(2, 24).min(cap).max(default_workers_for(logical, cap))
+    logical.saturating_sub(2).clamp(2, 24).min(cap).max(default_workers_for(logical, cap))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -4913,15 +4915,22 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+    fn the_hold_leaves_two_processors_free_within_the_memory_and_the_extra_leave_after() {
         assert_eq!(hold_workers_for(12, 8), 8);
         assert_eq!(hold_workers_for(12, 4), 4);
         assert_eq!(hold_workers_for(12, 6), 6);
         assert_eq!(hold_workers_for(16, 8), 8);
-        assert_eq!(hold_workers_for(16, 16), 16);
+        // Two logical processors stay free for the desktop and the driver's threads.
+        assert_eq!(hold_workers_for(12, 24), 10);
+        assert_eq!(hold_workers_for(16, 16), 14);
+        assert_eq!(hold_workers_for(24, 24), 22);
         assert_eq!(hold_workers_for(32, 16), 16);
+        assert_eq!(hold_workers_for(32, 24), 24);
         assert_eq!(hold_workers_for(64, 24), 24);
         assert_eq!(hold_workers_for(1, 24), 2);
+        assert_eq!(hold_workers_for(2, 24), 2);
+        // Never below the steady count (3 of 4 processors).
+        assert_eq!(hold_workers_for(4, 24), 3);
         for (logical, cap) in [(1, 24), (4, 24), (12, 8), (32, 24), (128, 4), (16, 14)] {
             assert!(hold_workers_for(logical, cap) >= default_workers_for(logical, cap), "{logical} {cap}");
         }
