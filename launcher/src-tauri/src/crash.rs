@@ -185,7 +185,7 @@ fn known(code: i32) -> Option<(&'static str, &'static [&'static str], &'static [
     })
 }
 
-fn strip_ansi(line: &str) -> String {
+pub(crate) fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {

@@ -138,6 +138,18 @@ option{background:var(--field);color:var(--text)}
 .hardware .i.check,.hardware .i.ok,.hardware .i.warn,.entry>.i.ok,.checks .ok{color:var(--a)}
 .hardware .i.warn,.entry>.i.warn{color:var(--warn)}
 .hardware .i.bad,.entry>.i.bad{color:var(--bad)}
+/* Last session summary: one band above the home panes */
+.session{padding:clamp(12px,2vh,22px) var(--pad);border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(20,194,163,.08),transparent 60%)}
+.session h2 small,.session time{color:var(--muted);font-weight:400;font-size:13px}
+.session .row{gap:8px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:1px;margin-top:10px;background:var(--line);border:1px solid var(--line)}
+.stat{display:flex;flex-direction:column;gap:3px;padding:9px 12px;background:var(--panel);min-width:0}
+.stat span{font-size:12px;color:var(--muted)}
+.stat b{font:500 17px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat small{font-size:11px;color:var(--muted);font-weight:400}
+.stat.hi b{color:var(--a)}
+.stat.ok b{color:var(--a)}
+.stat.warn b{color:var(--warn)}
 .save{border-top:1px solid var(--line);padding:0 var(--pad);min-height:clamp(55px,7vh,82px);gap:12px;background:var(--bg)}
 .save .link{margin-left:auto}
 .save time{margin-left:4px}
