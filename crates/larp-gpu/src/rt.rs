@@ -4268,21 +4268,55 @@ fn record_jobs(
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
-    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
-        None
-    } else {
-        let Some(scratch) = transient(l, scratch_len, "ray tracing scratch") else {
-            // The structures stay mapped but unbuilt this time: they are taken out.
-            let mut m = map();
-            for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+    // Bottom levels before top levels, with one UAV barrier between them where the call has
+    // both: a top-level build reads the bottom levels its instances name, which may be built in
+    // this same call ([`build_order`]).
+    let levels: Vec<bool> = descs.iter().map(|(_, k, _)| jobs[*k].top).collect();
+    let (order, between) = build_order(&levels);
+    let builds: Vec<BatchBuild> = descs
+        .iter()
+        .zip(&scratch_at)
+        .map(|((desc, k, _), &(_, _, dest_size))| {
+            let d = desc.DestAccelerationStructureData;
+            BatchBuild {
+                top: jobs[*k].top,
+                dest: (d, d.saturating_add(dest_size)),
+                reads: build_reads(desc, &jobs[*k].geometries, dest_size),
             }
-            return passes;
-        };
-        Some(scratch)
-    };
+        })
+        .collect();
+    // Bottom levels the title handed one scratch to, with no other hazard between them, get
+    // disjoint ranges of the layer's scratch instead (scratch holds nothing across a build), so
+    // that they need no UAV barrier between them.
+    let sorted = crate::perf_flags::barriers_sorted_rt();
+    let title_scratch = (scratch_at.clone(), scratch_len);
+    let relocated = relocate_shared_scratch(
+        &order,
+        between,
+        &builds,
+        &mut scratch_at,
+        &mut scratch_len,
+        sorted,
+        RELOCATED_SCRATCH_MOST,
+    );
+    // The layer's scratch, for a rehydrate call's builds and relocated title scratch.
+    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
+    let mut scratch = (scratch_len > 0).then(|| transient(l, scratch_len, "ray tracing scratch")).flatten();
+    if scratch.is_none() && relocated > 0 {
+        // (no room for the relocated ranges: the title's scratch, with its barriers)
+        (scratch_at, scratch_len) = title_scratch;
+        scratch = (scratch_len > 0).then(|| transient(l, scratch_len, "ray tracing scratch")).flatten();
+    } else if relocated > 0 {
+        SCRATCH_RELOCATED.fetch_add(relocated as u64, Ordering::Relaxed);
+    }
+    if scratch.is_none() && scratch_len > 0 {
+        // The structures stay mapped but unbuilt this time: they are taken out.
+        let mut m = map();
+        for (_, k, _) in &descs {
+            m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+        }
+        return passes;
+    }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One global UAV barrier for the builds and position copies: both read what
@@ -4343,38 +4377,22 @@ fn record_jobs(
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Bottom levels before top levels, with one UAV barrier between them where the call
-        // has both: a top-level build reads the bottom levels its instances name, which may be
-        // built in this same call ([`build_order`]).
-        let levels: Vec<bool> = descs.iter().map(|(_, k, _)| jobs[*k].top).collect();
-        let (order, between) = build_order(&levels);
-        // The scratch and destination ranges written since the last UAV barrier: a build whose
-        // scratch or destination overlaps one of them (the title handing two builds of a call
-        // the same scratch, or building and updating one structure in it) waits behind a UAV
-        // barrier so the builds do not race on shared scratch or structure memory. Disjoint
-        // builds add no barrier.
-        let sorted = crate::perf_flags::barriers_sorted_rt();
-        let (mut active_scratch, mut active_dest) = (Ranges::new(sorted), Ranges::new(sorted));
+        // The ranges written (scratch, destination) and read (inputs, update source) since the
+        // last UAV barrier: a build that writes what one of them touches, or reads what one of
+        // them wrote (the title handing two builds of a call the same scratch, building and
+        // updating one structure in it, or scratch over another build's vertices), waits
+        // behind a UAV barrier. Disjoint builds add no barrier.
+        let waits = batch_barriers(&order, between, &builds, &scratch_at, base, sorted);
         for (n, &i) in order.iter().enumerate() {
-            let (at, need, dest_size) = scratch_at[i];
             let (desc, _, slot) = &mut descs[i];
-            let s_addr = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            let s_range = (s_addr, s_addr.saturating_add(need));
-            let d_addr = desc.DestAccelerationStructureData;
-            let d_range = (d_addr, d_addr.saturating_add(dest_size));
             if between == Some(n) {
                 // The bottom-to-top barrier: always kept, and it separates whatever ran before.
                 l4.ResourceBarrier(&[uav_barrier()]);
-                active_scratch.clear();
-                active_dest.clear();
             }
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
+            if waits[n] {
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
-            desc.ScratchAccelerationStructureData = s_addr;
+            desc.ScratchAccelerationStructureData = scratch_address(scratch_at[i].0, base);
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
@@ -4438,21 +4456,7 @@ fn touched_by<'a>(
         // (an update reads the structure it writes)
         t.written.add(bytes(desc.DestAccelerationStructureData, len));
         t.written.add(bytes(scratch.unwrap_or_else(|offset| base + offset), scratch_len));
-        for g in geometries(*k) {
-            // SAFETY: triangle descriptions (`geometry` makes only those).
-            let g = unsafe { g.Anonymous.Triangles };
-            if g.VertexBuffer.StartAddress != 0 {
-                // (a last vertex may be longer than the stride: 16 bytes is the longest format)
-                let len = u64::from(g.VertexCount).saturating_mul(g.VertexBuffer.StrideInBytes).saturating_add(16);
-                t.read.add(bytes(g.VertexBuffer.StartAddress, len));
-            }
-            if g.IndexBuffer != 0 {
-                t.read.add(bytes(g.IndexBuffer, u64::from(g.IndexCount) * 4));
-            }
-            if g.Transform3x4 != 0 {
-                t.read.add(bytes(g.Transform3x4, 48));
-            }
-        }
+        geometry_reads(geometries(*k), |r| t.read.add(r));
     }
     for (_, r) in writes {
         t.written.add(bytes(pool + r.at, r.len));
@@ -4815,23 +4819,184 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
-/// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
-/// destination interval written since the previous UAV barrier, resetting the active sets to this
-/// build so callers emit a `uav_barrier()` before recording it.
-fn batch_needs_barrier(
-    active_scratch: &mut Ranges,
-    active_dest: &mut Ranges,
-    scratch: (u64, u64),
-    dest: (u64, u64),
-) -> bool {
-    let overlaps = active_scratch.meet(scratch) || active_dest.meet(dest);
-    if overlaps {
-        active_scratch.clear();
-        active_dest.clear();
+/// The card ranges a bottom level's triangle geometries read: vertices, indices, transforms.
+fn geometry_reads(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], mut read: impl FnMut((u64, u64))) {
+    let bytes = |at: u64, len: u64| (at, at.saturating_add(len));
+    for g in geometries {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let g = unsafe { g.Anonymous.Triangles };
+        if g.VertexBuffer.StartAddress != 0 {
+            // (a last vertex may be longer than the stride: 16 bytes is the longest format)
+            let len = u64::from(g.VertexCount).saturating_mul(g.VertexBuffer.StrideInBytes).saturating_add(16);
+            read(bytes(g.VertexBuffer.StartAddress, len));
+        }
+        if g.IndexBuffer != 0 {
+            read(bytes(g.IndexBuffer, u64::from(g.IndexCount) * 4));
+        }
+        if g.Transform3x4 != 0 {
+            read(bytes(g.Transform3x4, 48));
+        }
     }
-    active_scratch.add(scratch);
-    active_dest.add(dest);
-    overlaps
+}
+
+/// What one build of a call reads besides its scratch: a bottom level's geometries, a top
+/// level's instance descriptions, and an update's source structure (`dest_size` bytes).
+fn build_reads(
+    desc: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    dest_size: u64,
+) -> Vec<(u64, u64)> {
+    let mut reads = Vec::new();
+    if desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
+        // SAFETY: a top level's inputs name instance descriptions (`host_inputs`).
+        let at = unsafe { desc.Inputs.Anonymous.InstanceDescs };
+        if at != 0 {
+            reads.push((at, at.saturating_add(u64::from(desc.Inputs.NumDescs) * 64)));
+        }
+    } else {
+        geometry_reads(geometries, |r| reads.push(r));
+    }
+    let source = desc.SourceAccelerationStructureData;
+    if source != 0 {
+        reads.push((source, source.saturating_add(dest_size)));
+    }
+    reads
+}
+
+/// What the builds recorded since the last UAV barrier of a call wrote and read.
+struct BatchHazards {
+    written: Ranges,
+    read: Ranges,
+}
+
+impl BatchHazards {
+    fn new(sorted: bool) -> BatchHazards {
+        BatchHazards { written: Ranges::new(sorted), read: Ranges::new(sorted) }
+    }
+
+    fn clear(&mut self) {
+        self.written.clear();
+        self.read.clear();
+    }
+
+    /// Whether a build writing `writes` (scratch, destination) and reading `reads` races one
+    /// since the last barrier: write after write, write after read, or read after write.
+    fn conflicts(&self, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> bool {
+        writes.iter().any(|&w| self.written.meet(w) || self.read.meet(w)) || reads.iter().any(|&r| self.written.meet(r))
+    }
+
+    fn add(&mut self, writes: &[(u64, u64)], reads: &[(u64, u64)]) {
+        writes.iter().for_each(|&w| self.written.add(w));
+        reads.iter().for_each(|&r| self.read.add(r));
+    }
+
+    /// Returns `true` when the next build of a batch races one since the previous UAV barrier,
+    /// resetting the sets to this build so the caller records a `uav_barrier()` before it.
+    fn needs_barrier(&mut self, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> bool {
+        let conflicts = self.conflicts(writes, reads);
+        if conflicts {
+            self.clear();
+        }
+        self.add(writes, reads);
+        conflicts
+    }
+}
+
+/// One build of a call as its barriers see it: its level, the destination range it writes, and
+/// what else it reads ([`build_reads`]).
+struct BatchBuild {
+    top: bool,
+    dest: (u64, u64),
+    reads: Vec<(u64, u64)>,
+}
+
+/// A build's scratch address: the title's, or an offset in the layer's scratch at `base`.
+fn scratch_address(at: Result<u64, u64>, base: u64) -> u64 {
+    at.unwrap_or_else(|offset| base + offset)
+}
+
+/// For each build of a call in `order`, whether a UAV barrier goes before it besides the
+/// bottom-to-top one at `between` (which is always kept and separates whatever ran before): the
+/// ranges written (scratch, destination) and read (inputs, update source) since the last
+/// barrier, and a build that writes what one of them touches or reads what one of them wrote
+/// (the title handing two builds of a call the same scratch, building and updating one
+/// structure in it, or scratch over another build's vertices) waits. Disjoint builds add none.
+fn batch_barriers(
+    order: &[usize],
+    between: Option<usize>,
+    builds: &[BatchBuild],
+    scratch_at: &[(Result<u64, u64>, u64, u64)],
+    base: u64,
+    sorted: bool,
+) -> Vec<bool> {
+    let mut active = BatchHazards::new(sorted);
+    order
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| {
+            if between == Some(n) {
+                active.clear();
+            }
+            let (at, need, _) = scratch_at[i];
+            let s = scratch_address(at, base);
+            active.needs_barrier(&[(s, s.saturating_add(need)), builds[i].dest], &builds[i].reads)
+        })
+        .collect()
+}
+
+/// Bytes of the layer's scratch a call takes at most for title scratch moved apart: within the
+/// transient pool's largest pooled buffer.
+const RELOCATED_SCRATCH_MOST: u64 = Spares::MOST_EACH;
+
+/// Bottom-level builds whose shared title scratch was moved to the layer's, since the last report.
+static SCRATCH_RELOCATED: AtomicU64 = AtomicU64::new(0);
+
+/// Moves the title scratch of a bottom-level build (`builds[i]` not a top level) to a fresh range of the
+/// layer's scratch (`Err(offset)` at the end of `scratch_len`) where that scratch alone would
+/// force a UAV barrier between it and a build before it in `order` since the last barrier, and
+/// the layer's scratch stays within `most` bytes. Scratch holds nothing across a build, so the
+/// build's result is the same. Overlapping destinations, inputs and update sources keep their
+/// barrier, as does the bottom-to-top one at `between`. Returns the builds moved.
+fn relocate_shared_scratch(
+    order: &[usize],
+    between: Option<usize>,
+    builds: &[BatchBuild],
+    scratch_at: &mut [(Result<u64, u64>, u64, u64)],
+    scratch_len: &mut u64,
+    sorted: bool,
+    most: u64,
+) -> usize {
+    // (the layer's scratch ranges are disjoint from each other and from all title memory: they
+    // are left out of the sets)
+    let mut active = BatchHazards::new(sorted);
+    let mut moved = 0;
+    for (n, &i) in order.iter().enumerate() {
+        if between == Some(n) {
+            active.clear();
+        }
+        let (at, need, _) = scratch_at[i];
+        let BatchBuild { top, dest, reads } = &builds[i];
+        let dest = *dest;
+        let Ok(title) = at else {
+            active.needs_barrier(&[dest], reads);
+            continue;
+        };
+        let s_range = (title, title.saturating_add(need));
+        let take = need.max(1).next_multiple_of(256);
+        if !top
+            && active.conflicts(&[s_range, dest], reads)
+            && !active.conflicts(&[dest], reads)
+            && scratch_len.saturating_add(take) <= most
+        {
+            scratch_at[i].0 = Err(*scratch_len);
+            *scratch_len += take;
+            moved += 1;
+            active.add(&[dest], reads);
+            continue;
+        }
+        active.needs_barrier(&[s_range, dest], reads);
+    }
+    moved
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -6587,28 +6752,154 @@ mod live_parts_tests {
 
     #[test]
     fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
-        use super::batch_needs_barrier;
+        use super::BatchHazards;
 
         for sorted in [false, true] {
-            let (mut scratch, mut dest) = (super::Ranges::new(sorted), super::Ranges::new(sorted));
+            let mut active = BatchHazards::new(sorted);
+            let mut wait = |s: (u64, u64), d: (u64, u64)| active.needs_barrier(&[s, d], &[]);
 
             // Disjoint scratch and destination ranges emit zero barriers.
-            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
-            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
-            assert!(scratch.meet((0x1000, 0x1001)) && scratch.meet((0x2fff, 0x3000)));
-            assert!(dest.meet((0x10000, 0x10001)) && dest.meet((0x11fff, 0x12000)));
-
+            assert!(!wait((0x1000, 0x2000), (0x10000, 0x11000)));
+            assert!(!wait((0x2000, 0x3000), (0x11000, 0x12000)));
             // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-            assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
-            assert!((scratch.len(), dest.len()) == (1, 1) && !scratch.meet((0x1000, 0x1800)));
-
+            assert!(wait((0x1800, 0x2800), (0x12000, 0x13000)));
             // Previous ranges before the barrier no longer collide.
-            assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
-
+            assert!(!wait((0x1000, 0x1800), (0x10000, 0x11000)));
             // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-            assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
-            assert!((scratch.len(), dest.len()) == (1, 1) && !dest.meet((0x12000, 0x12800)));
+            assert!(wait((0x4000, 0x5000), (0x12800, 0x13800)));
         }
+    }
+
+    #[test]
+    fn batch_barriers_cover_scratch_input_and_update_source_aliases() {
+        use super::BatchHazards;
+
+        for sorted in [false, true] {
+            // Two builds reading the same inputs: no barrier (read after read).
+            let mut a = BatchHazards::new(sorted);
+            assert!(!a.needs_barrier(&[(0x1000, 0x2000), (0x10000, 0x11000)], &[(0x50000, 0x51000)]));
+            assert!(!a.needs_barrier(&[(0x2000, 0x3000), (0x11000, 0x12000)], &[(0x50000, 0x51000)]));
+            // Scratch over vertices an earlier build read: write after read.
+            assert!(a.needs_barrier(&[(0x50800, 0x50900), (0x12000, 0x13000)], &[]));
+
+            // Vertices read from an earlier build's scratch: read after write.
+            let mut b = BatchHazards::new(sorted);
+            assert!(!b.needs_barrier(&[(0x1000, 0x2000), (0x10000, 0x11000)], &[]));
+            assert!(b.needs_barrier(&[(0x8000, 0x9000), (0x20000, 0x21000)], &[(0x1800, 0x1900)]));
+
+            // An update whose source is a structure built earlier in the call: read after write.
+            let mut c = BatchHazards::new(sorted);
+            assert!(!c.needs_barrier(&[(0x1000, 0x2000), (0x10000, 0x11000)], &[]));
+            assert!(c.needs_barrier(&[(0x2000, 0x3000), (0x30000, 0x31000)], &[(0x10000, 0x11000)]));
+
+            // Scratch over another build's destination: write after write across kinds.
+            let mut d = BatchHazards::new(sorted);
+            assert!(!d.needs_barrier(&[(0x1000, 0x2000), (0x10000, 0x11000)], &[]));
+            assert!(d.needs_barrier(&[(0x10800, 0x10900), (0x20000, 0x21000)], &[]));
+        }
+    }
+
+    /// A bottom (or top) level writing `dest` and reading `reads`.
+    fn batch_build(top: bool, dest: (u64, u64), reads: &[(u64, u64)]) -> super::BatchBuild {
+        super::BatchBuild { top, dest, reads: reads.to_vec() }
+    }
+
+    #[test]
+    fn independent_builds_on_shared_title_scratch_move_apart_and_skip_the_barrier() {
+        use super::{batch_barriers, build_order, relocate_shared_scratch};
+
+        for sorted in [false, true] {
+            // Three bottom levels the title handed one scratch, with disjoint structures/inputs.
+            let builds = [
+                batch_build(false, (0x10000, 0x11000), &[(0x50000, 0x51000)]),
+                batch_build(false, (0x11000, 0x12000), &[(0x52000, 0x53000)]),
+                batch_build(false, (0x12000, 0x13000), &[(0x50000, 0x51000)]),
+            ];
+            let title = [(Ok(0x1000), 0x800, 0x1000); 3];
+            let (order, between) = build_order(&[false, false, false]);
+            // As the title gave it: a barrier before each build after the first.
+            assert_eq!(batch_barriers(&order, between, &builds, &title, 0, sorted), [false, true, true]);
+
+            let (mut at, mut len) = (title, 0);
+            let moved = relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, sorted, 1 << 20);
+            assert_eq!(moved, 2);
+            assert_eq!(at[0].0, Ok(0x1000), "the first build keeps the title's scratch");
+            assert_eq!((at[1].0, at[2].0, len), (Err(0), Err(0x800), 0x1000), "disjoint layer ranges");
+            let base = 0x7000_0000;
+            assert_eq!(batch_barriers(&order, between, &builds, &at, base, sorted), [false, false, false]);
+        }
+    }
+
+    #[test]
+    fn overlapping_or_bottom_to_top_builds_keep_their_barrier() {
+        use super::{batch_barriers, build_order, relocate_shared_scratch};
+
+        for sorted in [false, true] {
+            // Shared scratch and the same destination (a build then an update in place): moving
+            // the scratch would not remove the hazard, so nothing moves.
+            let builds = [
+                batch_build(false, (0x10000, 0x11000), &[]),
+                batch_build(false, (0x10000, 0x11000), &[(0x10000, 0x11000)]),
+            ];
+            let title = [(Ok(0x1000), 0x800, 0x1000); 2];
+            let (order, between) = build_order(&[false, false]);
+            let (mut at, mut len) = (title, 0);
+            assert_eq!(relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, sorted, 1 << 20), 0);
+            assert_eq!((at, len), (title, 0));
+            assert_eq!(batch_barriers(&order, between, &builds, &at, 0, sorted), [false, true]);
+
+            // A bottom level reading vertices another build's scratch overlaps keeps its barrier.
+            let builds = [
+                batch_build(false, (0x10000, 0x11000), &[(0x1000, 0x1100)]),
+                batch_build(false, (0x11000, 0x12000), &[]),
+            ];
+            let title = [(Ok(0x8000), 0x800, 0x1000), (Ok(0x1000), 0x800, 0x1000)];
+            let (mut at, mut len) = (title, 0);
+            // (the second build's scratch alone collides: it moves, and the reads stay apart)
+            assert_eq!(relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, sorted, 1 << 20), 1);
+            assert_eq!(batch_barriers(&order, between, &builds, &at, 0x7000_0000, sorted), [false, false]);
+
+            // Bottom then top level on one shared scratch: the top level is never moved, and the
+            // bottom-to-top barrier stays where it is.
+            let levels = [true, false];
+            let builds = [batch_build(true, (0x20000, 0x21000), &[(0x60000, 0x60040)]), batch_build(false, (0x10000, 0x11000), &[])];
+            let title = [(Ok(0x1000), 0x800, 0x1000); 2];
+            let (order, between) = build_order(&levels);
+            assert_eq!((order.as_slice(), between), ([1, 0].as_slice(), Some(1)));
+            let (mut at, mut len) = (title, 0);
+            assert_eq!(relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, sorted, 1 << 20), 0);
+            assert_eq!(batch_barriers(&order, between, &builds, &at, 0, sorted), [false, false], "(barrier at `between`)");
+
+            // Two top levels on one scratch keep their barrier: top levels are never moved.
+            let builds = [batch_build(true, (0x20000, 0x21000), &[]), batch_build(true, (0x22000, 0x23000), &[])];
+            let (order, between) = build_order(&[true, true]);
+            let (mut at, mut len) = (title, 0);
+            assert_eq!(relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, sorted, 1 << 20), 0);
+            assert_eq!(batch_barriers(&order, between, &builds, &at, 0, sorted), [false, true]);
+        }
+    }
+
+    #[test]
+    fn scratch_moves_only_within_headroom() {
+        use super::{batch_barriers, build_order, relocate_shared_scratch};
+
+        let builds = [
+            batch_build(false, (0x10000, 0x11000), &[]),
+            batch_build(false, (0x11000, 0x12000), &[]),
+            batch_build(false, (0x12000, 0x13000), &[]),
+        ];
+        let title = [(Ok(0x1000), 0x800, 0x1000); 3];
+        let (order, between) = build_order(&[false, false, false]);
+        // Room for one 0x800 range past the layer's own 0x400 bytes.
+        let (mut at, mut len) = (title, 0x400);
+        assert_eq!(relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, true, 0xc00), 1);
+        assert_eq!((at[1].0, len), (Err(0x400), 0xc00));
+        // (the third build, out of room, keeps its barrier)
+        assert_eq!(batch_barriers(&order, between, &builds, &at, 0x7000_0000, true), [false, false, true]);
+        // No headroom: nothing moves.
+        let (mut at, mut len) = (title, 0);
+        assert_eq!(relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, true, 0), 0);
+        assert_eq!(at, title);
     }
 
     /// What a bottom level of one geometry, its vertices at `vb` and indices at `ib`, touches.
@@ -6825,6 +7116,7 @@ pub(crate) fn profile_report(frames: f64) {
     let scratch_short = take(C_SCRATCH_SHORT);
     let static_traced = STATIC_TRACED.swap(0, Ordering::Relaxed) as f64 / frames;
     let apart = BUILDS_APART.swap(0, Ordering::Relaxed) as f64 / frames;
+    let scratch_apart = SCRATCH_RELOCATED.swap(0, Ordering::Relaxed) as f64 / frames;
     let [compacted, from, to, let_go] = std::array::from_fn(|i| compact::DONE[i].load(Ordering::Relaxed));
     if compacted + let_go != 0 {
         tracing::info!(
@@ -6839,7 +7131,7 @@ pub(crate) fn profile_report(frames: f64) {
     tracing::info!(
         "rt builds/frame: TLAS={tops:.2}, BLAS_update={updates:.2}, BLAS_build={builds:.2}, rehydrate={rehydrates:.2} \
          (in_place={in_place:.2}, upd_no_struct={upd_no_struct:.2}, larger={larger:.2}, scratch_short={scratch_short:.2}, \
-         static_traced={static_traced:.2}, calls_apart={apart:.2}); \
+         static_traced={static_traced:.2}, calls_apart={apart:.2}, scratch_apart={scratch_apart:.2}); \
          flags seen: tlas={:#x} blas={:#x} rehydrate={:#x}",
         SEEN_FLAGS[0].load(Ordering::Relaxed),
         SEEN_FLAGS[1].load(Ordering::Relaxed),
