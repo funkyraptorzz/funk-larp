@@ -1,6 +1,8 @@
 //! LLVM 3.7 optimisation of emitted DXIL by Microsoft's `dxcompiler.dll`
 //! (`IDxcOptimizer`), each result checked by `dxil.dll`'s validator.
-//! Opt-in: `LARP_DXC_OPT=1`.
+//! Off by default on every host; opt-in with `LARP_DXC_OPT=1`. The native
+//! Rust D2 DXIL optimizer covers the default path, and external
+//! `dxcompiler.dll` builds crashed the process (Windows SDK / pre-1.8 copies).
 //!
 //! DXIL is LLVM 3.7 bitcode; `IDxcOptimizer::RunOptimizer` takes the
 //! `DXIL` part's program (24-byte program header, then the bitcode; a whole
@@ -33,10 +35,10 @@
 //! changes.
 //!
 //! `dxcompiler.dll` is looked for in `LARP_DXC_DIR` (a developer override),
-//! then beside the running executable, then in the newest Windows SDK's
-//! `bin\<version>\x64`, then where `LoadLibraryEx` finds it (the
-//! application and system folders; not the current folder or `PATH`).
-//! `dxil.dll` is taken from beside it, else as [`super::validator`] finds it.
+//! then beside the running executable; nowhere else at runtime. A copy under
+//! a `Windows Kits` folder, or one whose file version is older than DXC 1.8,
+//! is refused ([`refusal`]). `dxil.dll` is taken from strictly beside it (or
+//! `LARP_DXIL`); tests alone also fall back to the newest Windows SDK's.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -191,20 +193,73 @@ struct Dll {
 /// Where `dxcompiler.dll` is looked for, in order: `LARP_DXC_DIR`, then beside
 /// `larp.exe` (`bin\dxcompiler.dll`). Never falls back to random system /
 /// Windows 10 SDK copies at runtime (older Windows SDK `dxil.dll` builds crash
-/// with `0xC0000005` on SM 6.6 validation).
-fn candidates() -> Vec<Option<PathBuf>> {
+/// with `0xC0000005` on SM 6.6 validation); each is checked by [`refusal`].
+fn candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_DXC_DIR") {
-        out.push(Some(PathBuf::from(dir).join("dxcompiler.dll")));
+        out.push(PathBuf::from(dir).join("dxcompiler.dll"));
     }
     if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
-        out.push(Some(dir.join("dxcompiler.dll")));
-    }
-    #[cfg(test)]
-    if let Some(kit) = newest_kit("dxcompiler.dll") {
-        out.push(Some(kit));
+        out.push(dir.join("dxcompiler.dll"));
     }
     out
+}
+
+/// The oldest `dxcompiler.dll` file version taken (DXC 1.8).
+const MIN_DXC_VERSION: [u16; 4] = [1, 8, 0, 0];
+
+/// Why the `dxcompiler.dll` at `path` (file version `version`, if it has one)
+/// is not loaded: a copy under a `Windows Kits` folder (the SDK's builds crash
+/// in `dxcompiler.dll` on our SM 6.6 programs), or one older than
+/// [`MIN_DXC_VERSION`]. `None`: it may be loaded.
+fn refusal(path: &Path, version: Option<[u16; 4]>) -> Option<String> {
+    let text = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if text.contains("\\windows kits\\") {
+        return Some("a Windows Kits (SDK) copy".to_owned());
+    }
+    match version {
+        Some(v) if v < MIN_DXC_VERSION => Some(format!(
+            "version {}.{}.{}.{} is older than DXC {}.{}",
+            v[0], v[1], v[2], v[3], MIN_DXC_VERSION[0], MIN_DXC_VERSION[1]
+        )),
+        _ => None,
+    }
+}
+
+/// The file version of `path` from its version resource, if it has one.
+fn file_version(path: &Path) -> Option<[u16; 4]> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    let name = wide(path.as_os_str());
+    // SAFETY: NUL-terminated names, a buffer of the size asked for, and a
+    // fixed-info pointer into that buffer checked for its length.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        if GetFileVersionInfoW(name.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let root = wide("\\".as_ref());
+        if VerQueryValueW(block.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) == 0
+            || info.is_null()
+            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let fixed = info.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        Some([
+            (fixed.dwFileVersionMS >> 16) as u16,
+            fixed.dwFileVersionMS as u16,
+            (fixed.dwFileVersionLS >> 16) as u16,
+            fixed.dwFileVersionLS as u16,
+        ])
+    }
 }
 
 /// `file` in the newest Windows SDK's `bin\<version>\x64` that has it (tests only).
@@ -224,14 +279,25 @@ fn newest_kit(file: &str) -> Option<PathBuf> {
     found.pop().map(|(_, p)| p)
 }
 
-fn load_dll(path: Option<&Path>) -> Option<Dll> {
+/// `dxcompiler.dll` at `path`, unless it is missing or [`refusal`] refuses it.
+fn load_dll(path: &Path) -> Option<Dll> {
+    if !path.exists() {
+        return None;
+    }
+    if let Some(why) = refusal(path, file_version(path)) {
+        tracing::warn!(path = %path.display(), "dxcompiler.dll refused: {why}; DXIL not optimised by it");
+        return None;
+    }
+    let dll = open_dll(path)?;
+    tracing::info!(path = %dll.path.display(), version = ?file_version(&dll.path), "dxcompiler.dll loaded");
+    Some(dll)
+}
+
+/// `dxcompiler.dll` at `path`, unchecked.
+fn open_dll(path: &Path) -> Option<Dll> {
     // SAFETY: plain Win32 calls with NUL-terminated names.
     unsafe {
-        let module = match path {
-            Some(p) if p.exists() => LoadLibraryExW(wide(p.as_os_str()).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH),
-            Some(_) => return None,
-            None => LoadLibraryExW(wide("dxcompiler.dll".as_ref()).as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DEFAULT_DIRS),
-        };
+        let module = LoadLibraryExW(wide(path.as_os_str()).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
         if module.is_null() {
             return None;
         }
@@ -254,7 +320,14 @@ pub(crate) fn on_wine() -> bool {
 
 fn dll() -> Option<&'static Dll> {
     static DLL: OnceLock<Option<Dll>> = OnceLock::new();
-    DLL.get_or_init(|| candidates().iter().find_map(|p| load_dll(p.as_deref()))).as_ref()
+    DLL.get_or_init(|| {
+        let found = candidates().iter().find_map(|p| load_dll(p));
+        // Tests alone may take the newest Windows SDK's copy, for the probes.
+        #[cfg(test)]
+        let found = found.or_else(|| newest_kit("dxcompiler.dll").and_then(|p| open_dll(&p)));
+        found
+    })
+    .as_ref()
 }
 
 /// The `dxil.dll` that validates results: strictly beside `dxcompiler.dll`
@@ -465,16 +538,18 @@ pub fn rewrap(container: &[u8], bitcode: &[u8]) -> Option<Vec<u8>> {
     Some(super::container::build(&parts))
 }
 
-/// `LARP_DXC_OPT`: on by default on NVIDIA when `dxcompiler.dll` and `dxil.dll`
-/// are available; off by default on Windows AMD/Intel hosts so LLVM's `-early-cse`
-/// does not undo `#1723` `heap_index_kinds` guards in `amdxc64.dll`. Set to `1`
-/// or `0` to force on/off explicitly.
+/// `LARP_DXC_OPT`: off by default on every host (the native Rust D2 DXIL
+/// optimizer runs instead; external `dxcompiler.dll` builds crashed the
+/// process, and on AMD LLVM's `-early-cse` undid `#1723` `heap_index_kinds`
+/// guards). `1` opts in when `dxcompiler.dll` and `dxil.dll` are available.
 pub fn enabled() -> bool {
     static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
-    match *EXPLICIT.get_or_init(|| parse_explicit(std::env::var("LARP_DXC_OPT").ok().as_deref())) {
-        Some(on) => on,
-        None => !super::lower::host_is_amd() && !super::lower::host_is_intel(),
-    }
+    enabled_for(*EXPLICIT.get_or_init(|| parse_explicit(std::env::var("LARP_DXC_OPT").ok().as_deref())))
+}
+
+/// [`enabled`] for an explicit `LARP_DXC_OPT` value (`None`: unset).
+fn enabled_for(explicit: Option<bool>) -> bool {
+    explicit.unwrap_or(false)
 }
 
 fn parse_explicit(value: Option<&str>) -> Option<bool> {
@@ -552,7 +627,7 @@ pub fn stats() -> [u64; 3] {
 /// Whether [`optimise`] runs in this process, and why not if it does not.
 pub fn status() -> Result<&'static Path, &'static str> {
     if !enabled() {
-        return Err("LARP_DXC_OPT=0");
+        return Err("LARP_DXC_OPT unset or 0 (opt-in)");
     }
     if on_wine() {
         return Err("under Wine");
@@ -577,8 +652,8 @@ pub(crate) fn optimise(container: Vec<u8>) -> Vec<u8> {
     static ANNOUNCED: OnceLock<()> = OnceLock::new();
     let status = status();
     ANNOUNCED.get_or_init(|| match &status {
-        Ok(path) => eprintln!("larp-shader: DXIL optimised by {} ({} passes)", path.display(), PASSES.len()),
-        Err(why) => eprintln!("larp-shader: DXIL not optimised ({why})"),
+        Ok(path) => tracing::info!(path = %path.display(), passes = PASSES.len(), "DXIL optimised by dxcompiler.dll"),
+        Err(why) => tracing::info!("DXIL not optimised by dxcompiler.dll ({why})"),
     });
     if status.is_err() {
         return container;
@@ -633,6 +708,37 @@ mod tests {
         std::fs::write(dir.join("dxil.dll"), b"validator").unwrap();
         assert_ne!(touched, dir_fingerprint(&dir), "the validator beside it counts too");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn external_optimizer_is_off_unless_opted_in() {
+        // Literals, so flipping the default back fails here.
+        assert!(!enabled_for(parse_explicit(None)));
+        assert!(!enabled_for(parse_explicit(Some(""))));
+        assert!(!enabled_for(parse_explicit(Some(" "))));
+        assert!(!enabled_for(parse_explicit(Some("0"))));
+        assert!(enabled_for(parse_explicit(Some("1"))));
+        assert!(enabled_for(parse_explicit(Some("on"))));
+    }
+
+    #[test]
+    fn windows_kits_and_pre_1_8_dlls_are_refused() {
+        let kit = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\dxcompiler.dll";
+        assert!(refusal(Path::new(kit), None).is_some());
+        assert!(refusal(Path::new(kit), Some([1, 8, 2407, 10])).is_some(), "the folder alone refuses it");
+        assert!(refusal(Path::new(&kit.to_ascii_uppercase()), None).is_some(), "case-insensitive");
+        assert!(refusal(Path::new(&kit.replace('\\', "/")), None).is_some(), "forward slashes");
+
+        let beside = Path::new(r"D:\Games\larp\bin\dxcompiler.dll");
+        assert!(refusal(beside, Some([1, 7, 2308, 12])).is_some());
+        assert!(refusal(beside, Some([1, 6, 0, 0])).is_some());
+        assert!(refusal(beside, Some([0, 0, 0, 0])).is_some());
+        assert!(refusal(beside, Some([1, 8, 0, 0])).is_none());
+        assert!(refusal(beside, Some([1, 8, 2407, 10])).is_none());
+        assert!(refusal(beside, Some([1, 9, 0, 0])).is_none());
+        assert!(refusal(beside, None).is_none(), "no version resource: the path alone decides");
+        // A folder merely named like the SDK's, not a `Windows Kits` folder.
+        assert!(refusal(Path::new(r"D:\WindowsKitsBackup\dxcompiler.dll"), None).is_none());
     }
 
     #[test]

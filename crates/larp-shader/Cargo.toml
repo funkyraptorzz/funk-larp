@@ -13,7 +13,9 @@ zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
+# `emit::dxc_opt` logs the external `dxcompiler.dll` it loads or refuses.
+tracing.workspace = true
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
