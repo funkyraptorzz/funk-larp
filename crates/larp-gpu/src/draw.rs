@@ -606,7 +606,7 @@ const MEMO_SLOTS: usize = 64;
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
-/// (`crate::descriptor::stage::seq`: every change of what `find` answers
+/// (`crate::descriptor::stage::buffer_seq`: every change of what `find` answers
 /// for an address is told, `crate::shadow`), in the frame it was given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
@@ -663,7 +663,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -3617,7 +3617,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
