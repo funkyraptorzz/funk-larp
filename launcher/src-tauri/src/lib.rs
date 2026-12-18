@@ -19,6 +19,7 @@ mod profiles;
 mod release;
 mod runtimes;
 mod saves;
+mod session;
 mod shaders;
 mod shortcut;
 #[cfg(test)]
@@ -54,6 +55,9 @@ struct Prefs {
     motion_paused: bool,
     bench_kit: Option<PathBuf>,
     bench_cmd: Option<PathBuf>,
+    /// Close the launcher once Play has started the game (frees WebView2's RAM
+    /// and CPU while playing); on unless turned off.
+    close_on_play: session::On,
 }
 
 impl Prefs {
@@ -90,6 +94,8 @@ struct App {
     quick_play: AtomicBool,
     /// The window's last normal place, written when it closes.
     placement: window::Tracker,
+    /// The FPS summary of the last finished session, until the page dismisses it.
+    last_session: Mutex<Option<session::Summary>>,
 }
 
 impl App {
@@ -289,6 +295,9 @@ struct Snapshot {
     preparing: bool,
     /// This build's launch script has Prepare Shaders (`-Preload`).
     preload: bool,
+    close_on_play: bool,
+    /// The last finished session's summary, until dismissed.
+    last_session: Option<session::Summary>,
 }
 
 fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String>) {
@@ -404,6 +413,8 @@ fn snapshot(app: State<'_, App>) -> Snapshot {
             .as_ref()
             .and_then(|i| fs::read_to_string(i.bin().join("launch-funk.ps1")).ok())
             .is_some_and(|s| launch::script_has_preload(&s)),
+        close_on_play: app.prefs().close_on_play.get(),
+        last_session: app.last_session.lock().ok().and_then(|s| s.clone()),
     }
 }
 
@@ -774,13 +785,17 @@ fn record_exit(app: &App, code: i32) {
 }
 
 /// Waits for a started script and tells the page how it ended.
-fn watch_child(handle: AppHandle, mut child: Child) {
+fn watch_child(handle: AppHandle, mut child: Child, build: String, started: std::time::SystemTime) {
     std::thread::spawn(move || {
         let exit_code = child.wait().ok().and_then(|s| s.code());
         let app = handle.state::<App>();
         app.launched.store(false, Ordering::SeqCst);
         if let Some(code) = exit_code {
             record_exit(&app, code);
+        }
+        let summary = session::summarize_file(&app.env.log_file(), &build, Some(session::millis(started)));
+        if summary.is_some() {
+            *app.last_session.lock().unwrap_or_else(|e| e.into_inner()) = summary;
         }
         let _ = handle.emit(
             "game-state",
@@ -814,8 +829,16 @@ fn launch_game(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
         &config_backups(&install, FileKind::Settings),
     )?;
     let values = files.values(&defaults)?;
+    let started = std::time::SystemTime::now();
     let child = launch::start(&install, &values)?;
     app.launched.store(true, Ordering::SeqCst);
+    // A session left over by an earlier close-on-play is out of date now.
+    session::clear(&app.env.funk_local());
+    *app.last_session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let build = install.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if app.prefs().close_on_play.get() {
+        close_when_game_runs(handle.clone(), session::Pending::new(&build, started));
+    }
     let _ = handle.emit(
         "game-state",
         GameState {
@@ -823,8 +846,83 @@ fn launch_game(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
             exit_code: None,
         },
     );
-    watch_child(handle.clone(), child);
+    watch_child(handle.clone(), child, build, started);
     Ok(())
+}
+
+/// Close-on-play (after Victory Bogdy Launcher 2.1.0): once a second, for up
+/// to five minutes, asks whether the game runs. When it does, the session is
+/// saved to disk and the launcher exits; the game, in its own console, goes
+/// on. A start that ends first (it failed) keeps the launcher open with its
+/// usual crash help.
+fn close_when_game_runs(handle: AppHandle, pending: session::Pending) {
+    std::thread::spawn(move || {
+        let app = handle.state::<App>();
+        let ended = || !app.launched.load(Ordering::SeqCst);
+        let found = session::watch_for_game(
+            process::game_running,
+            ended,
+            session::DETECT_EVERY,
+            session::DETECT_FOR,
+            std::thread::sleep,
+        );
+        // Turned off in the meantime: stay open.
+        if found != session::Watch::Started || !app.prefs().close_on_play.get() {
+            return;
+        }
+        let dir = app.env.funk_local();
+        // Without the saved session its summary would be lost: then stay open.
+        if session::save(&dir, &pending).is_err() {
+            return;
+        }
+        if ended() {
+            // The game closed in that very moment: watch_child keeps its summary.
+            session::clear(&dir);
+            return;
+        }
+        // Closed like the user would (the window's place is saved on close);
+        // the last window closing ends the launcher.
+        let windows = handle.webview_windows();
+        if windows.is_empty() {
+            handle.exit(0);
+        }
+        for window in windows.values() {
+            if window.close().is_err() {
+                handle.exit(0);
+            }
+        }
+    });
+}
+
+/// At startup: the session of a game the launcher closed over, summarized
+/// once the game has closed (asked every 3 s while it still runs).
+fn pick_up_session(handle: AppHandle) {
+    std::thread::spawn(move || {
+        let app = handle.state::<App>();
+        let dir = app.env.funk_local();
+        let Some(pending) = session::load(&dir) else { return };
+        session::wait_until_closed(process::game_running, session::CLOSED_EVERY, std::thread::sleep);
+        // A new Play from this launcher replaced the session meanwhile.
+        if session::load(&dir).as_ref() != Some(&pending) {
+            return;
+        }
+        session::clear(&dir);
+        let summary = session::summarize_file(&app.env.log_file(), &pending.build, Some(pending.started));
+        if summary.is_some() {
+            *app.last_session.lock().unwrap_or_else(|e| e.into_inner()) = summary;
+            let _ = handle.emit("session-summary", ());
+        }
+    });
+}
+
+#[tauri::command(async)]
+fn dismiss_session(app: State<'_, App>) {
+    *app.last_session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[tauri::command(async)]
+fn set_close_on_play(app: State<'_, App>, on: bool) -> Result<(), String> {
+    app.update_prefs(|p| p.close_on_play = session::On::new(on))
 }
 
 /// Runs a `.cmd` of the install: a classic launcher, setup or a fix.
@@ -1841,6 +1939,7 @@ pub fn run() {
             vendor: OnceLock::new(),
             quick_play: AtomicBool::new(shortcut::quick_play_requested(std::env::args())),
             placement: window::Tracker::default(),
+            last_session: Mutex::new(None),
         })
         .on_window_event(|window, event| {
             let app = window.state::<App>();
@@ -1871,6 +1970,7 @@ pub fn run() {
                 window::restore(&window, &app.state::<App>().env.funk_local(), min);
             }
             watch_processes(app.handle().clone());
+            pick_up_session(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1908,6 +2008,8 @@ pub fn run() {
             set_motion_paused,
             choose_setting_folder,
             dismiss_exit,
+            dismiss_session,
+            set_close_on_play,
             controls_state,
             controls_apply,
             controls_preset,
@@ -1954,5 +2056,14 @@ mod tests {
         assert_eq!(LINKS[0], ("discord", "https://discord.gg/dvuUxj8F7"));
         assert_eq!(LINKS[1], ("kofi", "https://ko-fi.com/funkyraptorz"));
         assert!(open_link("https://evil.example".into()).is_err());
+    }
+
+    #[test]
+    fn close_on_play_is_on_unless_the_saved_preferences_say_otherwise() {
+        assert!(serde_json::from_str::<Prefs>("{}").unwrap().close_on_play.get(), "an older launcher.json");
+        assert!(Prefs::default().close_on_play.get());
+        assert!(!serde_json::from_str::<Prefs>(r#"{"close_on_play":false}"#).unwrap().close_on_play.get());
+        let saved = serde_json::to_value(Prefs::default()).unwrap();
+        assert_eq!(saved["close_on_play"], serde_json::Value::Bool(true), "a plain boolean");
     }
 }

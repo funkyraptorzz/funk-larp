@@ -189,6 +189,7 @@ function advancedRows(){
   return `<details class="fold" ${open||q?'open':''}><summary><b>${title}</b> <small>${fs.length}</small></summary><p class="sub">${note}</p><div class="settings">${fs.map(one).join('')}</div></details>`
  };
  return `<div class="tools"><input class="find" data-find type="search" placeholder="Search advanced settings" aria-label="Search advanced settings" value="${esc(S.q||'')}"></div>
+ ${row('Close launcher when playing','Closes the launcher once the game has started, so its window uses no RAM or CPU while you play. Open it again afterwards for the last session’s FPS summary.',`<label class="switch"><input type="checkbox" role="switch" data-pref="close_on_play" aria-label="Close launcher when playing" ${S.snap.close_on_play?'checked':''}></label>`,'play')}
  ${row('Quick Play desktop shortcut','Put a “Funk 2 Quick Play” shortcut on the desktop that starts FUNK with your current settings.',btn('shortcut','Create shortcut','enter','',false,'',S.snap.running||!S.snap.root),'enter')}
  ${vodka(set.fields.filter(f=>vodkaKeys.includes(f.key)&&hit(f)),one)}
  <div class="settings">${set.fields.filter(f=>f.group===4&&!vodkaKeys.includes(f.key)&&hit(f)).map(one).join('')}</div>

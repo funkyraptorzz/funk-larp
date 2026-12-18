@@ -127,7 +127,7 @@ async function play(){
  if(!s.game_ok){S.busy=false;render();return chooseFolder('choose_game_dir')}
  const r=await call('launch_game');
  S.busy=false;
- if(r.ok)toast('Launching. The console window shows progress.');
+ if(r.ok)toast(s.close_on_play?'Launching. The launcher closes once the game is up; open it again for the session summary.':'Launching. The console window shows progress.');
  await refresh()
 }
 async function runFile(name,message){
@@ -172,6 +172,7 @@ document.addEventListener('click',async e=>{
  case 'close':dlg.close();break;
  case 'pause':paused=!paused;motion();call('set_motion_paused',{paused});break;
  case 'about':about();break;
+ case 'dismisssession':S.snap.last_session=null;render();call('dismiss_session');break;
  case 'play':play();break;
  case 'root':chooseFolder('choose_root');break;
  case 'game':chooseFolder('choose_game_dir');break;
@@ -254,6 +255,10 @@ document.addEventListener('input',e=>{
  const f=document.querySelector('[data-find]');f?.focus();f?.setSelectionRange(at,at)
 });
 document.addEventListener('change',e=>{
+ if(e.target.dataset.pref==='close_on_play'){
+  const on=e.target.checked;
+  return void change('set_close_on_play',{on},on?'The launcher closes once the game has started':'The launcher stays open while you play')
+ }
  if(e.target.dataset.ctl){
   const o=S.controls.options.find(x=>x.key===e.target.dataset.ctl),v=Number(e.target.value);
   if(!Number.isFinite(v)||v<o.min||v>o.max){toast(`${o.label}: use ${o.min} to ${o.max}`);e.target.value=o.value;return}
@@ -316,6 +321,7 @@ reduced.addEventListener('change',e=>{
  await on('runtime-progress',p=>{S.rprog=p;if(S.page==='updates')render()});
  await on('release-progress',p=>{S.relprog=p;if(S.page==='updates')render()});
  await on('vise-progress',p=>{S.viseprog=p;if(S.page==='mods')render()});
+ await window.__TAURI__.event.listen('session-summary',()=>refresh());
  await window.__TAURI__.event.listen('checks-changed',async()=>{await refresh();recheck()});
  await on('prepare-state',p=>{
   const title={done:'Shaders prepared',failed:'Prepare Shaders failed',incomplete:'Prepare Shaders incomplete',stopped:'Prepare Shaders stopped'}[p.outcome]||'Prepare Shaders';

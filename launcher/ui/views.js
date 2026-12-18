@@ -144,9 +144,21 @@ function launchInfo(){
  <div class="row actions"><button class="primary play" data-do="play" title="Play (Enter)" ${s.running||S.busy?'disabled':''}>${icon('play')}${s.preparing?'PREPARING':s.running?'PLAYING':'PLAY'}</button><button class="prepare" data-do="prepare" title="${esc(s.preload?`Compiles the GPU pipelines for this GPU and driver now (launch-funk.ps1 -Preload${set.console==='series-s'?' -SeriesS':''}), then exits, so Play does not stall on them. One time after a new build or driver.`:'This build\'s launch script has no Prepare Shaders mode (-Preload). Use Translate shaders (CPU only) under Updates & Cache, or update the build.')}" ${s.running||S.busy||!s.root||!s.game_ok||!s.preload?'disabled':''}>${icon('layers')}Prepare Shaders</button>${select('preset','Active preset',presets,set.preset,x=>names[x]||'Custom','preset',s.running||!s.root)}${modes.map(modeSwitch).join('')}</div>
  ${modeNote()}`
 }
+// The last finished session's summary (close-on-play, after Victory Bogdy Launcher 2.1.0).
+const lasted=s=>s>=3600?`${Math.floor(s/3600)} h ${Math.floor(s%3600/60)} min`:s>=60?`${Math.floor(s/60)} min ${s%60} s`:`${s} s`;
+const fpsOf=v=>v==null?'—':v.toFixed(v<10?1:0);
+function sessionCard(){
+ const x=S.snap.last_session;if(!x)return'';
+ const stat=(label,value,cls='')=>`<div class="stat ${cls}"><span>${esc(label)}</span><b>${value}</b></div>`;
+ const vram=x.peak_vram_gb!=null?`${x.peak_vram_gb.toFixed(1)}<small> / ${x.vram_budget_gb.toFixed(1)} GB</small>`:'—';
+ const freezes=x.freezes?`${x.freezes}<small> · up to ${x.longest_freeze_s} s</small>`:'None';
+ const waits=x.pipeline_waits?`${x.pipeline_waits}<small> · ${(x.pipeline_wait_ms/1000).toFixed(1)} s, max ${x.longest_wait_ms} ms</small>`:'None';
+ return `<section class="session" aria-label="Last session summary"><div class="spread"><h2>Last session${x.build?` <small>· ${esc(x.build)}</small>`:''}</h2><span class="row">${x.started?`<time>${date(x.started)}</time>`:''}${btn('dismisssession','Dismiss','close','ghost',true)}</span></div>
+ <div class="stats">${stat('Played',esc(lasted(x.duration_s)))}${stat('Average',fpsOf(x.avg_fps)+'<small> fps</small>','hi')}${stat('10% low',fpsOf(x.low10_fps)+'<small> fps</small>')}${stat('Minimum',fpsOf(x.min_fps)+'<small> fps</small>')}${stat('Peak VRAM',vram)}${stat('Freezes',freezes,x.freezes?'warn':'ok')}${stat('Pipeline waits',waits,x.longest_wait_ms>=250?'warn':'')}</div></section>`
+}
 function home(){
  const s=S.snap,save=s.last_save;
- return `<div class="home"><section>
+ return `${sessionCard()}<div class="home"><section>
  <div class="spread"><h2>Quick settings</h2>${link('settings','All settings','arrow')}</div>
  <div class="quick">${['resolution','frame_rate','hdr','upscaler','upscaler_mode','frame_generation'].map(k=>`<label title="${esc(lockReason(k))}">${esc(fieldOf(k).name)}${control(k)}</label>`).join('')}</div>
  </section><section class="system"><div class="spread"><h2>System check</h2>${link('benchmarks','Diagnostics','arrow')}</div>
