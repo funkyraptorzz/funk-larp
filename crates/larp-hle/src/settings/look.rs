@@ -121,7 +121,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.hud",
         &[
-            ("look.section.indicators", &["+advisor"]),
+            ("look.section.indicators", &["+advisor", "hud_placement", "hud_scale"]),
             (
                 "look.section.panels",
                 &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
@@ -136,7 +136,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "ray_reconstruction"]),
+            (
+                "look.section.upscaler",
+                &[
+                    "upscaler",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "upscaler_sharpening",
+                    "ray_reconstruction",
+                    "neural_rendering",
+                    "neural_rendering_scale",
+                ],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -145,7 +156,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex", "antilag2", "frame_cap", "frame_pacing"]),
+            ("look.section.latency", &["reflex", "frame_warp", "frame_warp_reach", "antilag2", "frame_cap", "frame_pacing"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
