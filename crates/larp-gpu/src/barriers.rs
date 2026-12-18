@@ -1970,6 +1970,66 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     record_now(&list.list, EXPOSURE_WAIT);
 }
 
+/// The title's compute program `CS_DistanceWindowEmissivesCulling`: it culls the lit
+/// building windows (the night emissives) seen from far, writing what is kept through
+/// unordered access for the draws and dispatches that follow.
+pub(crate) const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
+
+/// The wait behind a dispatch of [`WINDOW_CULLING`]: its unordered-access stores are done
+/// and visible before any later shading reads or stores them, or reads them as indirect
+/// arguments. Held ([`pend`]) and folded into the title's next barrier where there is one.
+pub(crate) const NIGHT_BARRIER: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT],
+};
+
+/// `LARP_AMD_NIGHT_BARRIER` as asked: `1` on, `0` off, unset by the host ([`night_barriers`]).
+fn night_barrier_asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::word("LARP_AMD_NIGHT_BARRIER", &["0", "1"]).map(|w| w == "1"))
+}
+
+/// Whether [`NIGHT_BARRIER`] follows dispatches of [`WINDOW_CULLING`] at all: on an AMD
+/// adapter (`amd`: `crate::host::is_amd_vendor`) unless `LARP_AMD_NIGHT_BARRIER` (`asked`)
+/// says otherwise; on any other host with the variable unset, never.
+pub(crate) fn night_barriers(asked: Option<bool>, amd: bool) -> bool {
+    asked.unwrap_or(amd)
+}
+
+/// [`night_barriers`] on this host: one relaxed load and one cached switch read, so a
+/// pipeline bind on NVIDIA or Intel looks no further.
+pub(crate) fn night_barriers_on() -> bool {
+    night_barriers(night_barrier_asked(), crate::host::is_amd_vendor())
+}
+
+/// Whether the shader `hash` is [`WINDOW_CULLING`]: a pipeline running it arms
+/// [`night_barrier`] on the list that binds it (where [`night_barriers_on`]).
+pub(crate) fn is_window_culling(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(WINDOW_CULLING)
+}
+
+/// Behind a dispatch of [`WINDOW_CULLING`] on `list` (armed when its pipeline was bound,
+/// [`night_barriers_on`] and [`is_window_culling`]): [`NIGHT_BARRIER`], held for what follows.
+///
+/// On AMD Radeon (seen on an RX 9060 XT) lit building windows and lights flicker at night
+/// (Victory Bogdy issues #49, #50, #51, #62, #135). The title records no barrier between
+/// this culling pass and the work that reads what it keeps; Victory Bogdy V2.6.0 (GPL-3.0,
+/// `BOGDY_AMD_NIGHT_BARRIER`, on by default on AMD only) records one after the dispatch
+/// and saw the flicker gone in game. That the missing order is the cause is still its
+/// community author's hypothesis. Its engine source is not published; this is written
+/// from its release notes (a barrier after the window culling dispatch), on the program
+/// the V2.5.0 source names. At most one global barrier per culling dispatch, folded into
+/// the title's next barrier call where one comes first.
+pub(crate) fn night_barrier(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, after the window culling): global {}", NIGHT_BARRIER.text()));
+        other_barrier(list);
+    }
+    pend(&list.list, NIGHT_BARRIER);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is. On
 /// a compute list (`crate::queues::async_compute`) each is first made legal
@@ -3108,6 +3168,37 @@ mod tests {
         // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
         assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    /// The night barrier is AMD's alone unless asked: unset, an NVIDIA or Intel host gets none.
+    #[test]
+    fn night_barrier_is_on_amd_only_unless_asked() {
+        assert!(night_barriers(None, true));
+        assert!(!night_barriers(None, false));
+        assert!(night_barriers(Some(true), false));
+        assert!(!night_barriers(Some(false), true));
+        assert!(is_window_culling(WINDOW_CULLING));
+        assert!(is_window_culling("A1F6CDF8874960A9"));
+        for hash in [EXPOSURE_SUMS, EXPOSURE_CLEARS, "", "a1f6cdf8874960a", "a1f6cdf8874960a90"] {
+            assert!(!is_window_culling(hash), "{hash:?}");
+        }
+    }
+
+    /// The night barrier is one D3D12 takes as a global barrier, waits on the compute
+    /// stage's unordered-access stores alone, orders what reads them as indirect arguments,
+    /// and folds with the title's full barrier and the exposure wait.
+    #[test]
+    fn night_barrier_is_a_legal_global_after_compute_stores() {
+        assert!(NIGHT_BARRIER.global_takes());
+        assert!(NIGHT_BARRIER.known());
+        assert!(NIGHT_BARRIER.orders_indirect());
+        assert_eq!(NIGHT_BARRIER.sync[0], SYNC_COMPUTE_SHADING);
+        assert_eq!(NIGHT_BARRIER.access[0], ACCESS_UNORDERED_ACCESS);
+        assert_ne!(NIGHT_BARRIER, FULL);
+        assert_eq!(NIGHT_BARRIER.union(&FULL), Some(FULL));
+        let both = NIGHT_BARRIER.union(&EXPOSURE_WAIT).expect("folds with the exposure wait");
+        assert_eq!(both.sync[0], SYNC_COMPUTE_SHADING);
+        assert!(both.orders_indirect());
     }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
