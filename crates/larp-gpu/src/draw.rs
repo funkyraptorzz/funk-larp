@@ -533,6 +533,94 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// What the host list's input assembler holds as last set here
+    /// ([`IaMirror`]): a recording that resolves to the views already there
+    /// skips the `IASet*` call.
+    ia_mirror: IaMirror,
+}
+
+/// Whether input assembler sets that change nothing on the host list are
+/// skipped ([`IaMirror::vertex_needs_set`]): on unless `LARP_IA_DEDUP` says
+/// `0`, `off`, `false` or `no` (every recording sets them, as before).
+/// Ported from recompdev/tequila v0.3.0 (GPL-3.0; commit 64ef212).
+fn ia_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_IA_DEDUP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// The slot bits of `0..count` (`count` within `0..=32`).
+fn slots_below(count: usize) -> u32 {
+    if count >= 32 { u32::MAX } else { (1u32 << count) - 1 }
+}
+
+fn vertex_view_eq(a: &D3D12_VERTEX_BUFFER_VIEW, b: &D3D12_VERTEX_BUFFER_VIEW) -> bool {
+    (a.BufferLocation, a.SizeInBytes, a.StrideInBytes) == (b.BufferLocation, b.SizeInBytes, b.StrideInBytes)
+}
+
+/// What the host list's input assembler holds, as last set by
+/// [`State::input_buffers`]: a draw that records its inputs again (a new
+/// [`InputKey`], which the list's refresh epoch, the frame and the buffer
+/// change count move many times a frame) but resolves them to the views
+/// already there skips `IASetVertexBuffers` / `IASetIndexBuffer`. Kept for
+/// one host list (`HostList::id`, fresh at every reset), and forgotten
+/// ([`Self::forget`]) wherever something else may have set the list's
+/// inputs: a foreign recording, our rectangle expansion, a state clear, the
+/// list's tables done. Ported from recompdev/tequila v0.3.0 (GPL-3.0;
+/// `VertexInput`'s host mirror, commit 64ef212).
+#[derive(Default)]
+struct IaMirror {
+    host_list: u64,
+    /// Slots whose view on the host list is known (`views`).
+    known: u32,
+    views: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    /// The index buffer view on the host list (address, size, format).
+    index: Option<(u64, u32, i32)>,
+}
+
+impl IaMirror {
+    /// Nothing is known of the host list's input assembler.
+    fn forget(&mut self) {
+        self.host_list = 0;
+        self.known = 0;
+        self.index = None;
+    }
+
+    /// The mirror describes host list `list` (another list: nothing known).
+    fn host_on(&mut self, list: u64) {
+        if self.host_list != list {
+            self.forget();
+            self.host_list = list;
+        }
+    }
+
+    /// Whether `views` (slots `0..views.len()`) must be set on host list
+    /// `list`: false when every one is known there with the same view. When
+    /// true, the mirror takes them as set (the caller sets them).
+    fn vertex_needs_set(&mut self, list: u64, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+        self.host_on(list);
+        let bits = slots_below(views.len());
+        if self.known & bits == bits && self.views.iter().zip(views).all(|(a, b)| vertex_view_eq(a, b)) {
+            return false;
+        }
+        self.views[..views.len()].copy_from_slice(views);
+        self.known |= bits;
+        true
+    }
+
+    /// Whether index buffer `view` must be set on host list `list`; when
+    /// true, the mirror takes it as set (the caller sets it).
+    fn index_needs_set(&mut self, list: u64, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
+        self.host_on(list);
+        let key = (view.BufferLocation, view.SizeInBytes, view.Format.0);
+        if self.index == Some(key) {
+            return false;
+        }
+        self.index = Some(key);
+        true
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -864,6 +952,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.ia_mirror.forget();
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -2752,6 +2841,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            ia_mirror,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2826,6 +2916,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
+        ia_mirror.forget();
         input_copies.reuse();
     }
 
@@ -3376,6 +3467,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.ia_mirror.forget();
         // A compute list (`crate::queues::async_compute`) has no graphics
         // fixed-function state: setting any (targets, topology, viewports,
         // scissors, blend factor, stencil reference, depth bounds) is a
@@ -3677,7 +3769,7 @@ impl State {
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
-                if count > 0 {
+                if count > 0 && (!ia_dedup() || self.ia_mirror.vertex_needs_set(list.id(), &views[..count])) {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
@@ -3710,8 +3802,10 @@ impl State {
                 SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !ia_dedup() || self.ia_mirror.index_needs_set(list.id(), &view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
@@ -7216,6 +7310,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.ia_mirror.forget();
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -10146,5 +10241,105 @@ mod omm_view_tests {
             inspect_buffer_view(&raw_view),
             Some((base + 32, 1024, DXGI_FORMAT_R32_TYPELESS.0 as u32, 4, true))
         );
+    }
+}
+
+/// `LARP_IA_DEDUP`'s host input assembler mirror. Ported from
+/// recompdev/tequila v0.3.0 (GPL-3.0; commit 64ef212).
+#[cfg(test)]
+mod ia_dedup_tests {
+    use super::{IaMirror, State, ia_dedup, slots_below};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    fn vb(at: u64, size: u32, stride: u32) -> D3D12_VERTEX_BUFFER_VIEW {
+        D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: size, StrideInBytes: stride }
+    }
+
+    fn ib(at: u64, size: u32, format: i32) -> D3D12_INDEX_BUFFER_VIEW {
+        D3D12_INDEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: size, Format: DXGI_FORMAT(format) }
+    }
+
+    #[test]
+    fn slots_below_covers_exactly_the_count() {
+        assert_eq!(slots_below(0), 0);
+        assert_eq!(slots_below(1), 1);
+        assert_eq!(slots_below(4), 0xf);
+        assert_eq!(slots_below(31), u32::MAX >> 1);
+        assert_eq!(slots_below(32), u32::MAX);
+    }
+
+    #[test]
+    fn vertex_sets_are_skipped_only_when_every_slot_is_known_and_identical() {
+        let mut m = IaMirror::default();
+        let mut views = [vb(0x1000, 256, 16), vb(0x2000, 512, 32), vb(0x3000, 64, 8)];
+        // Nothing known: set, and then known.
+        assert!(m.vertex_needs_set(7, &views[..2]));
+        assert!(!m.vertex_needs_set(7, &views[..2]), "the same views again on the same list");
+        assert!(!m.vertex_needs_set(7, &views[..1]), "a known prefix");
+        // Any field of any slot differing sets the views again.
+        for changed in [vb(0x2010, 512, 32), vb(0x2000, 500, 32), vb(0x2000, 512, 16)] {
+            views[1] = changed;
+            assert!(m.vertex_needs_set(7, &views[..2]), "{changed:?}");
+            assert!(!m.vertex_needs_set(7, &views[..2]));
+        }
+        // Views reaching a slot never set here are set.
+        assert!(m.vertex_needs_set(7, &views));
+        assert!(!m.vertex_needs_set(7, &views));
+        // Zero views (holes) are views like any other.
+        views[2] = D3D12_VERTEX_BUFFER_VIEW::default();
+        assert!(m.vertex_needs_set(7, &views));
+        assert!(!m.vertex_needs_set(7, &views));
+    }
+
+    #[test]
+    fn index_sets_are_skipped_only_for_the_identical_view_on_the_same_list() {
+        let mut m = IaMirror::default();
+        assert!(m.index_needs_set(3, &ib(0x4000, 1024, 57)));
+        assert!(!m.index_needs_set(3, &ib(0x4000, 1024, 57)));
+        assert!(m.index_needs_set(3, &ib(0x4000, 1024, 42)), "another format");
+        assert!(m.index_needs_set(3, &ib(0x4000, 2048, 42)), "another size");
+        assert!(m.index_needs_set(3, &ib(0x8000, 2048, 42)), "another address");
+        assert!(!m.index_needs_set(3, &ib(0x8000, 2048, 42)));
+    }
+
+    /// No stale input assembler state: another host list (a reset gives the
+    /// list a fresh id), a forget (foreign recording, rectangle expansion)
+    /// and a state clear or tables done each make the next draw set its
+    /// inputs.
+    #[test]
+    fn input_assembler_mirror_is_forgotten_at_every_list_boundary() {
+        let views = [vb(0x1000, 256, 16)];
+        let fill = |m: &mut IaMirror, list: u64| {
+            m.vertex_needs_set(list, &views);
+            m.index_needs_set(list, &ib(0x4000, 1024, 57));
+            assert!(!m.vertex_needs_set(list, &views));
+            assert!(!m.index_needs_set(list, &ib(0x4000, 1024, 57)));
+        };
+        let mut m = IaMirror::default();
+        fill(&mut m, 1);
+        assert!(m.vertex_needs_set(2, &views));
+        assert!(m.index_needs_set(2, &ib(0x4000, 1024, 57)));
+
+        fill(&mut m, 1);
+        m.forget();
+        assert!(m.vertex_needs_set(1, &views));
+        assert!(m.index_needs_set(1, &ib(0x4000, 1024, 57)));
+
+        // Through the draw state: a state clear and tables done forget it.
+        let mut s = State::default();
+        fill(&mut s.ia_mirror, 9);
+        s.clear();
+        assert_eq!((s.ia_mirror.host_list, s.ia_mirror.known, s.ia_mirror.index), (0, 0, None));
+        fill(&mut s.ia_mirror, 9);
+        s.tables_done();
+        assert_eq!((s.ia_mirror.host_list, s.ia_mirror.known, s.ia_mirror.index), (0, 0, None));
+    }
+
+    #[test]
+    fn ia_dedup_follows_its_variable() {
+        let off = std::env::var("LARP_IA_DEDUP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        assert_eq!(ia_dedup(), !off);
     }
 }
