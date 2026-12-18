@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 128] = [
+const RUNTIME_ONLY: [&str; 129] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -252,6 +252,7 @@ const RUNTIME_ONLY: [&str; 128] = [
     "LARP_BUFFER_SEQ_ISOLATE",
     "LARP_IA_DEDUP",
     "LARP_AMD_NIGHT_BARRIER",
+    "LARP_COMPILE_SOUND",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),

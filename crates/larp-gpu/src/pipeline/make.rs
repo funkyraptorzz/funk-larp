@@ -2601,6 +2601,7 @@ fn progress() {
     let (hide_banner, startup_only) = parse_pipeline_banner_flags(hide_pipeline_banner(), banner_env.as_deref());
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         crate::host::background_thread();
+        let started_at = Instant::now();
         // The listing worker can already have finished work when this thread starts.
         let mut batch_from = 0;
         let mut previous = CacheCounts::default();
@@ -2678,9 +2679,13 @@ fn progress() {
                     // the warm manifest now, so a crash soon after does not
                     // lose them.
                     super::blobs::checkpoint();
+                    let hold_elapsed = started_at.elapsed();
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
-                        preload_done(made);
+                        preload_done(made, hold_elapsed);
                     } else {
+                        if should_play_ready_chime(made, hold_elapsed, false) {
+                            play_ready_chime(false);
+                        }
                         start_bg_prewarm();
                     }
                 }
@@ -4274,7 +4279,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// deferred; otherwise it says what is missing and leaves with
 /// [`PRELOAD_PARTIAL`] or [`PRELOAD_FAILED`], so a launcher's
 /// "Prepare Shaders" does not report a cache it did not finish.
-fn preload_done(made: u64) {
+fn preload_done(made: u64, elapsed: Duration) {
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
     let checkpoint = super::blobs::checkpoint_acknowledged(limit);
@@ -4304,8 +4309,98 @@ fn preload_done(made: u64) {
             "pipelines: preload NOT complete, check compiler faults and blob writer status"
         ),
     }
+    if should_play_ready_chime(made, elapsed, true) {
+        play_ready_chime(true);
+    }
     larp_core::logging::flush();
     std::process::exit(preload_exit_code(outcome));
+}
+
+fn compile_sound_enabled_for(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+fn should_play_ready_chime(made: u64, elapsed: Duration, preload: bool) -> bool {
+    preload || (made > 0 && elapsed >= Duration::from_secs(5))
+}
+
+/// Synthesizes a soft two-note ascending chime (E5 -> B5) as an in-memory
+/// 16-bit mono 22050 Hz PCM WAV so compilation completion can alert the user
+/// without shipping external audio assets.
+fn build_ready_chime_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    const TOTAL_SAMPLES: usize = 14_332; // ~0.65 s
+    const DATA_BYTES: u32 = (TOTAL_SAMPLES * 2) as u32;
+    let mut out = Vec::with_capacity(44 + DATA_BYTES as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + DATA_BYTES).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&DATA_BYTES.to_le_bytes());
+
+    let tau = std::f32::consts::TAU;
+    let note = |t: f32, freq: f32, decay: f32| -> f32 {
+        if t < 0.0 {
+            return 0.0;
+        }
+        let attack = (t / 0.008).min(1.0);
+        let env = attack * (-t * decay).exp();
+        let wave = (tau * freq * t).sin() + 0.18 * (tau * freq * 2.0 * t).sin();
+        env * wave
+    };
+
+    for i in 0..TOTAL_SAMPLES {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let sample = note(t, 659.25, 9.0) + note(t - 0.13, 987.77, 7.5);
+        let pcm = (sample * 0.22 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        out.extend_from_slice(&pcm.to_le_bytes());
+    }
+    out
+}
+
+fn play_ready_chime(sync: bool) {
+    if !compile_sound_enabled_for(std::env::var("LARP_COMPILE_SOUND").ok().as_deref()) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let play = || {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+            const SND_SYNC: u32 = 0x0000;
+            const SND_MEMORY: u32 = 0x0004;
+            const SND_NODEFAULT: u32 = 0x0002;
+            type PlaySoundWFn = unsafe extern "system" fn(*const u16, isize, u32) -> i32;
+            let wav = build_ready_chime_wav();
+            unsafe {
+                let hmod = LoadLibraryA(b"winmm.dll\0".as_ptr());
+                if hmod.is_null() {
+                    return;
+                }
+                let Some(proc) = GetProcAddress(hmod, b"PlaySoundW\0".as_ptr()) else {
+                    return;
+                };
+                let play_sound_w: PlaySoundWFn = std::mem::transmute(proc);
+                let _ = play_sound_w(wav.as_ptr().cast(), 0, SND_MEMORY | SND_NODEFAULT | SND_SYNC);
+            }
+        };
+        if sync {
+            play();
+        } else {
+            let _ = std::thread::Builder::new().name("larp-ready-chime".into()).spawn(play);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = sync;
 }
 
 /// How a preload run ended ([`preload_outcome`]).
@@ -5809,5 +5904,23 @@ mod compiler_guard_tests {
         assert!(marks_prior_draw(false, true));
         assert!(!marks_prior_draw(false, false));
         assert!(!marks_prior_draw(true, true), "compute pipelines are always kept");
+    }
+
+    #[test]
+    fn ready_chime_policy_and_wav_header() {
+        use std::time::Duration;
+        assert!(super::compile_sound_enabled_for(None));
+        assert!(super::compile_sound_enabled_for(Some("1")));
+        assert!(!super::compile_sound_enabled_for(Some("0")));
+        assert!(!super::compile_sound_enabled_for(Some("off")));
+        assert!(super::should_play_ready_chime(0, Duration::from_secs(1), true));
+        assert!(!super::should_play_ready_chime(0, Duration::from_secs(20), false));
+        assert!(!super::should_play_ready_chime(50, Duration::from_secs(2), false));
+        assert!(super::should_play_ready_chime(50, Duration::from_secs(6), false));
+        let wav = super::build_ready_chime_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert!(wav.len() > 20_000);
     }
 }
