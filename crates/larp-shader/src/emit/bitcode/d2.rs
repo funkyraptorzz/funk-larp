@@ -1915,10 +1915,135 @@ impl Module {
     }
 
     // =========================================================================
-    // Pass D2-4: DESCHOIST
+    // Pass D2-4: DESCHOIST + Bounded Dominating Descriptor/CBV CSE
     // =========================================================================
     pub(super) fn pass_deschoist(&mut self, ctx: &OptContext) -> bool {
-        !self.blocks.is_empty() && self.deschoist_loops(ctx)
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let mut changed = self.deschoist_loops(ctx);
+        if self.desccse_dominating() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Eliminates redundant dominating pure descriptor handle creations
+    /// (`createHandleFromBinding`, `createHandleFromHeap`, `annotateHandle`),
+    /// `getDimensions`, and `cbufferLoadLegacy` calls within a bounded live
+    /// range so straight-line G-buffer/material pixel shaders avoid repeated
+    /// handle construction without inflating register pressure.
+    fn desccse_dominating(&mut self) -> bool {
+        /// Maximum instruction gap within the same block (protects VGPR/UR pressure).
+        const MAX_DESCCSE_DISTANCE: usize = 96;
+        /// Maximum dominator-tree depth gap for cross-block reuse.
+        const MAX_DESCCSE_DOM_DEPTH: usize = 2;
+
+        let tree = self.dominator_tree();
+        if tree.order.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+
+        // Build dominator-tree children lists for scoped DFS pre-order walk.
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
+        for &b in &tree.order {
+            let p = tree.idom[b];
+            if p != b && p < self.blocks.len() {
+                children[p].push(b);
+            }
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct DescKey {
+            func: u32,
+            args: Vec<V>,
+        }
+
+        // Map key -> (defining inst, defining block, block body pos, dom depth).
+        let mut active: FxHashMap<DescKey, (u32, usize, usize, usize)> = FxHashMap::default();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+
+        let is_eligible_call = |m: &Self, f: u32, args: &[V]| -> bool {
+            if effects[f as usize] != Effect::Pure {
+                return false;
+            }
+            let name = m.dx_name(f);
+            let opcode = m.call_opcode(args);
+            (name == "createHandleFromBinding" && opcode == Some(DXOP_CREATE_HANDLE_BINDING))
+                || (name == "createHandleFromHeap" && opcode == Some(DXOP_CREATE_HANDLE_HEAP))
+                || (name == "annotateHandle" && opcode == Some(DXOP_ANNOTATE_HANDLE))
+                || (name == "getDimensions" && opcode == Some(DXOP_GET_DIMENSIONS))
+                || (name.starts_with("cbufferLoadLegacy")
+                    && args.len() == 3
+                    && opcode == Some(DXOP_CBUFFER_LOAD_LEGACY))
+        };
+
+        // Explicit DFS stack: (block, dom_depth, enter/exit).
+        enum Step {
+            Enter(usize, usize),
+            Exit(Vec<(DescKey, Option<(u32, usize, usize, usize)>)>),
+        }
+        let mut stack = vec![Step::Enter(tree.order[0], 0)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Exit(undo) => {
+                    for (k, prev) in undo.into_iter().rev() {
+                        match prev {
+                            Some(entry) => {
+                                active.insert(k, entry);
+                            }
+                            None => {
+                                active.remove(&k);
+                            }
+                        }
+                    }
+                }
+                Step::Enter(b, depth) => {
+                    let mut undo: Vec<(DescKey, Option<(u32, usize, usize, usize)>)> = Vec::new();
+                    for (pos, &i) in self.blocks[b].body.iter().enumerate() {
+                        let inst = &self.insts[i as usize];
+                        if self.types[inst.ty.0 as usize] == TypeDef::Void {
+                            continue;
+                        }
+                        let Op::Call(f, ref args) = inst.op else {
+                            continue;
+                        };
+                        if !is_eligible_call(self, f, args) {
+                            continue;
+                        }
+                        let resolved_args: Vec<V> = args.iter().map(|&a| resolve(&repl, a)).collect();
+                        let key = DescKey { func: f, args: resolved_args };
+                        if let Some(&(prev_i, prev_b, prev_pos, prev_depth)) = active.get(&key) {
+                            let within_bound = if prev_b == b {
+                                pos.saturating_sub(prev_pos) <= MAX_DESCCSE_DISTANCE
+                            } else {
+                                depth.saturating_sub(prev_depth) <= MAX_DESCCSE_DOM_DEPTH
+                                    && pos <= MAX_DESCCSE_DISTANCE
+                            };
+                            if within_bound {
+                                repl[i as usize] = Some(V::Inst(prev_i));
+                                changed = true;
+                                continue;
+                            }
+                        }
+                        let old = active.insert(key.clone(), (i, b, pos, depth));
+                        undo.push((key, old));
+                    }
+                    stack.push(Step::Exit(undo));
+                    for &c in children[b].iter().rev() {
+                        stack.push(Step::Enter(c, depth + 1));
+                    }
+                }
+            }
+        }
+
+        if changed {
+            let removed = vec![false; self.insts.len()];
+            self.apply_rewrites(&repl, &removed);
+        }
+        changed
     }
 
     fn deschoist_loops(&mut self, ctx: &OptContext) -> bool {
@@ -3211,6 +3336,77 @@ mod tests {
         assert!(m.pass_barrier(&ctx));
         let V::Inst(bi) = bar else { unreachable!() };
         assert_eq!(m.fixed_barrier_mode(bi), Some(BARRIER_SYNC | BARRIER_TGSM));
+        m.write();
+    }
+
+    #[test]
+    fn desccse_deduplicates_dominating_handle_pairs_and_keeps_distinct_nonuniform_and_props() {
+        let (mut m, entry) = base_module();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let voidt = m.void();
+        let i8t = m.int(8);
+        let i8p = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let then_b = m.new_block();
+
+        let heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(heap_ty);
+        let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(ann_ty);
+        let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(voidt, vec![handle_ty]);
+        m.ptr(sink_ty);
+        let sink_fn = m.function("sink", sink_ty, None, false);
+
+        let k216 = m.i32(216);
+        let k218 = m.i32(218);
+        let idx = m.i32(42);
+        let f_false = m.bool(false);
+        let f_true = m.bool(true);
+        let (k0, k2, k11) = (m.i32(0), m.i32(2), m.i32(11));
+        let props_a = m.aggregate(props_ty, &[k2, k0]);
+        let props_b = m.aggregate(props_ty, &[k11, k0]);
+
+        // First pair in entry: uniform index 42, props_a.
+        let h1 = m.call(entry, heap_fn, vec![k218, idx, f_false, f_false]);
+        let a1 = m.call(entry, ann_fn, vec![k216, h1, props_a]);
+        m.call(entry, sink_fn, vec![a1]);
+        // Duplicate pair in same block -> MUST be deduplicated to (h1, a1).
+        let h2 = m.call(entry, heap_fn, vec![k218, idx, f_false, f_false]);
+        let a2 = m.call(entry, ann_fn, vec![k216, h2, props_a]);
+        m.call(entry, sink_fn, vec![a2]);
+        // Same index but nonuniform=true -> MUST NOT merge with h1.
+        let h_nu = m.call(entry, heap_fn, vec![k218, idx, f_false, f_true]);
+        let a_nu = m.call(entry, ann_fn, vec![k216, h_nu, props_a]);
+        m.call(entry, sink_fn, vec![a_nu]);
+        // Same h1 but different props_b -> MUST NOT merge annotateHandle.
+        let a_diff_props = m.call(entry, ann_fn, vec![k216, h1, props_b]);
+        m.call(entry, sink_fn, vec![a_diff_props]);
+        m.terminate(entry, Term::Br(then_b));
+
+        // Dominated child block repeats (h1, a1) -> MUST deduplicate across immediate dominator.
+        let h3 = m.call(then_b, heap_fn, vec![k218, idx, f_false, f_false]);
+        let a3 = m.call(then_b, ann_fn, vec![k216, h3, props_a]);
+        m.call(then_b, sink_fn, vec![a3]);
+        m.terminate(then_b, Term::Ret);
+
+        let ctx = OptContext::default();
+        assert!(m.pass_deschoist(&ctx));
+
+        let count_calls = |name: &str| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if m.dx_name(f) == name))
+                .count()
+        };
+        // Only h1 + h_nu should remain (h2 and h3 eliminated).
+        assert_eq!(count_calls("createHandleFromHeap"), 2);
+        // Only a1 + a_nu + a_diff_props should remain (a2 and a3 eliminated).
+        assert_eq!(count_calls("annotateHandle"), 3);
         m.write();
     }
 }
