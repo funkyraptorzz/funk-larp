@@ -1635,12 +1635,15 @@ const ELASTIC_SHRINK_EVERY: u64 = 15;
 /// The elastic budget's next value: `budget` now, `base` and `most` its
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target.
+/// If growth cannot fit under target, being over target takes precedence
+/// over continued refusals so pressure-driven shrink reduces refusal spin.
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(budget: u64, base: u64, most: u64, used: u64, refused: u64, calm: u64, card: u64, target: u64) -> u64 {
-    if refused > 0 && card + ELASTIC_STEP <= target && budget < most {
-        return (budget + ELASTIC_STEP).min(most);
+    // Hold at the ceiling while a step still fits.
+    if refused > 0 && card.saturating_add(ELASTIC_STEP) <= target && budget <= most {
+        return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -1930,6 +1933,30 @@ mod tests {
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
+    }
+
+    #[test]
+    fn elastic_shrinks_past_target_despite_refusals_and_stops_at_the_floor() {
+        let step = ELASTIC_STEP;
+        let base = 2 * step;
+        let most = 6 * step;
+        let target = 10 * step;
+        let next = |budget, used, card| elastic_next(budget, base, most, used, 1, 0, card, target);
+        let used = base + 1;
+        let raised = 5 * step;
+        let over = target + 1;
+        // Over target with active refusals: shrink down to the step-rounded floor.
+        assert_eq!(next(raised, used, over), 4 * step);
+        assert_eq!(next(4 * step, used, over), 3 * step);
+        assert_eq!(next(3 * step, used, over), 3 * step);
+        assert_eq!(next(base, 0, over), base);
+        // At target (not over): no shrink, no growth.
+        assert_eq!(next(raised, used, target), raised);
+        // Room for a step under target: growth still takes precedence and holds at ceiling.
+        let ceiling = next(raised, used, target - step);
+        assert_eq!(ceiling, most);
+        assert_eq!(next(ceiling, used, target - step), ceiling);
+        assert_eq!(next(ceiling, used, over), raised);
     }
 
     #[test]
