@@ -196,13 +196,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     uint cbTileBase = 0u;
     uint cbTileWord = 0u;
-    ByteAddressBuffer cbTile;
     bool doClear = (depth == 0.0f);
     if (!doClear)
     {
         cbTileWord = table_word_at(t0Base, 3936u);
-        cbTile = open_cbv_word(cbTileWord, cbTileBase);
-        uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
+        ByteAddressBuffer cbTileCheck = open_cbv_word(cbTileWord, cbTileBase);
+        uint2 tileEnable = cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
             Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
@@ -225,6 +224,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         return;
     }
+
+    ByteAddressBuffer cbTile = open_cbv_word(cbTileWord, cbTileBase);
 
     // 3. Load G-buffer, camera basis, blue noise, and heightfield tint.
     uint4 tab1_320 = t_tables.Load4(t1Base + 40u); // +320 gbufSpecNorm, +352 outMeta, +384 outSpec1, +416 outSpec2
