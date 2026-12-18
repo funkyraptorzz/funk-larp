@@ -216,12 +216,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     uint cbTileBase = 0u;
     uint cbTileWord = 0u;
+    ByteAddressBuffer cbTile;
     bool doClear = (depth == 0.0f);
     if (!doClear)
     {
         cbTileWord = table_word_at(t0Base, 3936u);
-        ByteAddressBuffer cbTileCheck = open_cbv_word(cbTileWord, cbTileBase);
-        uint2 tileEnable = cbTileCheck.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
+        cbTile = open_cbv_word(cbTileWord, cbTileBase);
+        uint2 tileEnable = cbTile.Load2(min(cbTileBase + 2520u, RAW_MAX_OFFSET)); // +2512 .zw
         if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
         {
             Texture2D<float4> tileMaskTex = ResourceDescriptorHeap[min(table_word_at(t0Base, 1792u), NULL_VIEW_SLOT)];
@@ -245,8 +246,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         return;
     }
 
-    ByteAddressBuffer cbTile = open_cbv_word(cbTileWord, cbTileBase);
-
     // 3. Reconstruct camera ray, full-res depth, world position, and G-buffer flags.
     uint2 tab1_128 = t_tables.Load2(t1Base + 16u); // +128 transProbeBuf, +160 gbufNormRoughTex
     uint4 tab1_320 = t_tables.Load4(t1Base + 40u); // +320 gbufSpecNorm, +352 outMeta, +384 outSpec1, +416 outSpec2
@@ -266,10 +265,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     uint3 tab0_2944 = t_tables.Load4(t0Base + 368u).xzw; // +2944 skyMapTex, +3008 altDepthTex, +3040 gbufETex
     bool useAltDepth = (cbMain.Load(min(cbMainBase + 324u, RAW_MAX_OFFSET)) & 1u) != 0u;
-    Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(tab0_2944.y, NULL_VIEW_SLOT)];
-    float fullDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
-        : depthTex.Load(int3(fullPix, 0)).x;
+    float fullDepth;
+    [branch]
+    if (useAltDepth)
+    {
+        Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(tab0_2944.y, NULL_VIEW_SLOT)];
+        fullDepth = abs(altDepthTex.Load(int3(fullPix, 0)).x);
+    }
+    else
+    {
+        fullDepth = depthTex.Load(int3(fullPix, 0)).x;
+    }
 
     float linearZ    = cam8.x / ((cam8.y + 1.0f) - fullDepth);
     float invLinearZ = 1.0f / linearZ;
@@ -335,6 +341,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (hasTrans)
             {
                 bool doScalar = (matId == 5u) | (matId == 27u) | (gbufDw > 0.0f);
+                [branch]
                 if (doScalar)
                 {
                     Texture2D<float4> gbufETex = ResourceDescriptorHeap[min(tab0_2944.z, NULL_VIEW_SLOT)];
@@ -359,30 +366,55 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 5. Decode G-buffer normal/roughness, heightfield tint, blue noise, and jittered probe grid pos.
+    // Issue independent G-buffer, blue-noise, and heightfield fetches together to hide Long Scoreboard latency.
     Texture2D<float4> gbufNormRoughTex = ResourceDescriptorHeap[min(tab1_128.y, NULL_VIEW_SLOT)];
     float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
-    float3 N = decode_oct24(normRough.xyz);
-    float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
-    float  roughSq  = max(0.00100000005f, roughLin * roughLin);
+
+    uint3 tab0_1472 = t_tables.Load3(t0Base + 184u); // +1472 probeAgeBuf, +1536 noiseBuf
+    Buffer<float4> noiseBuf = ResourceDescriptorHeap[min(tab0_1472.z, NULL_VIEW_SLOT)];
+    uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
+    uint noiseWord = asuint(noiseBuf[noiseIdx].x);
 
     float  hfMinZ = asfloat(envBuf.Load(raw_off(envBase, 1744u)));
     float3 hfP0   = asfloat(envBuf.Load3(raw_off(envBase, 1756u))); // maxZ, scaleX, scaleY
     float2 hfBias = asfloat(envBuf.Load2(raw_off(envBase, 1772u)));
-
-    uint3 gridMeta = giBuf.Load3(raw_off(giBase, 1796u)); // gridW, gridH, cellSize
-    const uint  gridW     = gridMeta.x;
-    const uint  gridH     = gridMeta.y;
-    const float cellSizeF = (float)gridMeta.z;
-
-    float4 gi1944 = asfloat(giBuf.Load4(raw_off(giBase, 1944u))); // fogSlope, fogBias, hfFadeRange, hfStrength
-    float4 gi1960 = asfloat(giBuf.Load4(raw_off(giBase, 1960u))); // tintA.rgb, tintB.r
-    float4 gi1976 = asfloat(giBuf.Load4(raw_off(giBase, 1976u))); // tintB.g, tintB.b, unused, hfHeightBias
 
     float2 hfUV = mad(hfP0.yz, worldPos.xy, hfBias);
     Texture2D<float4> hfTexA = ResourceDescriptorHeap[min(table_word_at(t0Base, 1664u), NULL_VIEW_SLOT)];
     Texture2D<float4> hfTexB = ResourceDescriptorHeap[min(table_word_at(t0Base, 3424u), NULL_VIEW_SLOT)];
     float hfTex0 = hfTexA.SampleLevel(s0, hfUV, 0.0f).x;
     float hfTex1 = hfTexB.SampleLevel(s0, hfUV, 0.0f).x;
+
+    uint3 gridMeta = giBuf.Load3(raw_off(giBase, 1796u)); // gridW, gridH, cellSize
+    const uint  gridW     = gridMeta.x;
+    const uint  gridH     = gridMeta.y;
+    const float cellSizeF = (float)gridMeta.z;
+
+    float2 bnXY    = ((float2(noiseWord & 255u, (noiseWord >> 8u) & 255u) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
+    uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
+
+    float  jitterScale = asfloat(cbMain.Load(min(cbMainBase + 104u, RAW_MAX_OFFSET))); // +96 .z
+    float2 jitterDir   = bnXY * jitterScale;
+    uint2  jitPix      = uint2(mad(cellSizeF, jitterDir, fullPixF));
+    float  jitDepth;
+    [branch]
+    if (useAltDepth)
+    {
+        Texture2D<float4> altDepthTex = ResourceDescriptorHeap[min(tab0_2944.y, NULL_VIEW_SLOT)];
+        jitDepth = abs(altDepthTex.Load(int3(jitPix, 0)).x);
+    }
+    else
+    {
+        jitDepth = depthTex.Load(int3(jitPix, 0)).x;
+    }
+
+    float3 N        = decode_oct24(normRough.xyz);
+    float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
+    float  roughSq  = max(0.00100000005f, roughLin * roughLin);
+
+    float4 gi1944 = asfloat(giBuf.Load4(raw_off(giBase, 1944u))); // fogSlope, fogBias, hfFadeRange, hfStrength
+    float4 gi1960 = asfloat(giBuf.Load4(raw_off(giBase, 1960u))); // tintA.rgb, tintB.r
+    float4 gi1976 = asfloat(giBuf.Load4(raw_off(giBase, 1976u))); // tintB.g, tintB.b, unused, hfHeightBias
 
     float invHfRange = 1.0f / gi1944.z;
     invHfRange = select(isinf(invHfRange), abs(invHfRange), invHfRange);
@@ -393,23 +425,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  tMask  = saturate(hfTex1 * gi1944.w);
     float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
-    uint3 tab0_1472 = t_tables.Load3(t0Base + 184u); // +1472 probeAgeBuf, +1536 noiseBuf
-    Buffer<float4> noiseBuf = ResourceDescriptorHeap[min(tab0_1472.z, NULL_VIEW_SLOT)];
-    uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
-    uint noiseWord = asuint(noiseBuf[noiseIdx].x);
-    float2 bnXY    = ((float2(noiseWord & 255u, (noiseWord >> 8u) & 255u) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
-    uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
-
-    float  jitterScale = asfloat(cbMain.Load(min(cbMainBase + 104u, RAW_MAX_OFFSET))); // +96 .z
-    float2 jitterDir   = bnXY * jitterScale;
-    uint2  jitPix      = uint2(mad(cellSizeF, jitterDir, fullPixF));
-    float2 jitNdc      = float2(
+    float2 jitNdc   = float2(
         mad(cam68.z + cam68.z, (float)jitPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)jitPix.y + 0.5f, 1.0f));
     float3 jitRay   = reconstruct_ray(jitNdc, cam8, cam24, cam40);
-    float  jitDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
-        : depthTex.Load(int3(jitPix, 0)).x;
     float  jitZ     = cam8.x / ((cam8.y + 1.0f) - jitDepth);
     float3 jitPos   = jitRay * jitZ;
 
@@ -444,6 +463,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float2 cellDiff = (0.5f - gridPos) + floor(gridPos);
         const int    stepX    = select(cellDiff.x < 0.0f, -1, select(cellDiff.x > 0.0f, 1, 0));
         const int    stepY    = select(cellDiff.y < 0.0f, -1, select(cellDiff.y > 0.0f, 1, 0));
+        // Pre-dot camera basis columns with surface normal N once per pixel so
+        // dot(pPos, N) inside the 6-pass loop costs 3 MADs + 1 MUL instead of 15 ops.
+        const float3 nDotCam  = float3(
+            dot(float3(cam8.z,  cam24.y, cam40.x), N),
+            dot(float3(cam8.w,  cam24.z, cam40.y), N),
+            dot(float3(cam24.x, cam24.w, cam40.z), N));
 
         [loop]
         for (uint pass = 0u; pass < 6u; ++pass)
@@ -469,23 +494,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                // Prefetch the next layer's probe record so its raw-buffer load
-                // overlaps this iteration's weight math; the value is unused when
-                // this record ends the cell's probe list.
-                uint3 pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
+                const bool hasNext = (pWord0 & 0x80000000u) != 0u;
+                // Only prefetch the next layer's probe record when this cell has
+                // another layer; avoids wasted cold-cache raw loads on 1-layer cells.
+                uint3 pRawNext = 0u;
+                if (hasNext)
+                {
+                    pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
+                }
                 float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
                 float3 pN   = decode_norm8x3(pRaw.z);
 
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float absDz    = abs(pZ - linearZ);
-                float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                float2 dGrid   = mad(gridSizeF, pUV, -gridPos);
+                float  ndot    = max(0.0f, dot(pN, N));
+                float  pDotN   = mad(nDotCam.x, pNdc.x, mad(nDotCam.y, pNdc.y, nDotCam.z)) * pZ;
+                float  pPlaneD = abs(pDotN + negPlaneD) * invLinearZ;
+                // Merge wSpatial * wPlane (both exponents <= 0) into one SFU exp2.
+                float  wGauss  = exp2(mad(-500000.0f, pPlaneD * pPlaneD, -2.88539004f * dot(dGrid, dGrid)));
+                float  absDz   = abs(pZ - linearZ);
+                float  wDepth  = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
+                float  w       = ((ndot * ndot) * wGauss) * wDepth;
 
                 float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
                 if (fbScore > bestFallbackScore)
@@ -517,7 +546,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     }
                 }
 
-                if ((pWord0 & 0x80000000u) == 0u)
+                if (!hasNext)
                 {
                     break;
                 }
@@ -741,10 +770,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         outDiffU[pix] = float4(diffFinal, 0.0f);
     }
 
-    // 11. Store GI roughness/probe-age metadata.
+    // 11. Store GI roughness/probe-age metadata (issue giFlagsTex load early to overlap with ageVal SFU ops).
     const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
     Buffer<float4> probeAgeBuf = ResourceDescriptorHeap[min(tab0_1472.x, NULL_VIEW_SLOT)];
+    Texture2D<float4> giFlagsTex = ResourceDescriptorHeap[min(table_word_at(t1Base, 256u), NULL_VIEW_SLOT)];
     uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
+    uint  giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
     float agePow  = asfloat(cbMain.Load(min(cbMainBase + 128u, RAW_MAX_OFFSET)));
     float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
 
@@ -754,8 +785,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     outMetaTex[pix] = float4(asfloat(metaWord), 0.0f, 0.0f, 0.0f);
 
     // 12. Specular octahedral probe atlas lookups (unified [loop] sharing tangent basis & probe header).
-    Texture2D<float4> giFlagsTex = ResourceDescriptorHeap[min(table_word_at(t1Base, 256u), NULL_VIEW_SLOT)];
-    uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
     const bool doSpec1   = (giFlags & 4u) != 0u;
     const bool doSpec2   = ((giFlags >> 3u) & 1u) != 0u;
     const bool isEvenPix = ((pixX | pixY) & 1u) == 0u;
@@ -834,31 +863,36 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float mip1    = min(3.0f, mip0 + 1.0f);
             float mipFrac = frac(mipF);
 
-            float res0 = (float)(8u >> ((uint)mip0 & 31u));
-            float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
+            uint  mip0u  = (uint)mip0 & 31u;
+            uint  mip1u  = (uint)mip1 & 31u;
+            float res0   = (float)(8u >> mip0u);
+            float res1   = (float)(8u >> mip1u);
+            // 8.0 / res == (1u << mip) exactly for mip in 0..3; issue both atlas taps back-to-back
+            // so their Long Scoreboard latency overlaps with the specular AO math below.
+            float2 uv0   = mad(clamp(octUV * res0, 0.5f, res0 - 0.5f), (float)(1u << mip0u), tileXY) * invAtlasSize;
+            float2 uv1   = mad(clamp(octUV * res1, 0.5f, res1 - 0.5f), (float)(1u << mip1u), tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
-
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
-            float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
             if (sp == 0u)
             {
-                float x   = min(10.0f, 0.0199999996f * linearZ);
-                float exP = exp2(1.44269502f * x);
-                float exN = exp2(-1.44269502f * x);
-                float th  = saturate((exP - exN) / (exP + exN));
-                float2 specAo = isSub3
-                    ? asfloat(cbMain.Load2(min(cbMainBase + 240u, RAW_MAX_OFFSET)))
-                    : cbMain224.zw;
+                float x      = min(10.0f, 0.0199999996f * linearZ);
+                float th     = saturate(1.0f - 2.0f * rcp(exp2(2.88539004f * x) + 1.0f));
+                float2 specAo = cbMain224.zw;
+                [branch]
+                if (isSub3)
+                {
+                    specAo = asfloat(cbMain.Load2(min(cbMainBase + 240u, RAW_MAX_OFFSET)));
+                }
                 float aoExp   = max(specAo.x, specAo.y * (th * th));
                 float aoScale = exp2(log2(saturate(bentDotN)) * aoExp);
+                float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
                 outSpec1Tex[pix] = float4(specRGB * aoScale, 0.0f);
             }
             else
             {
                 RWTexture2D<float4> outSpec2Tex = ResourceDescriptorHeap[min(tab1_320.w, NULL_VIEW_SLOT)];
+                float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
                 outSpec2Tex[pix] = float4(specRGB, 0.0f);
             }
         }
