@@ -326,8 +326,8 @@ pub const FIELDS: &[Field] = &[
     hint(opt(0, "hdr", "HDR output", "Auto and On both use HDR10 when Windows HDR is active.", &["auto", "on", "off"], "off"), "Auto and On follow Windows HDR."),
     hint(opt(0, "hdr_paper_white", "Paper white", "Set HDR menu brightness in nits. Default is 150.", &["default", "80", "100", "120", "150", "200", "250", "300", "350", "400", "450", "500"], "default"), "Brightness in nits. Default is 150."),
     hint(opt(0, "vsync", "V-Sync", "Sync presentation to the display. Streamline ignores it.", TOGGLE, "off"), "Requires NGX under Performance & Scaling."),
-    opt(0, "virtual_hud", "Ultrawide HUD", "Extend the HUD to the full native ultrawide output.", TOGGLE, "off"),
-    set(0, "hud_placement", "HUD placement", "Anchor the radar to the center area or the screen edges.", &["default", "centered", "screen edges"], "picture"),
+    opt(0, "virtual_hud", "Ultrawide HUD", "Extend the HUD to the full native ultrawide output. Series X only; Series S falls back to the normal HUD.", TOGGLE, "off"),
+    set(0, "hud_placement", "HUD placement", "Anchor the radar to the center area or the screen edges. Screen edges moves only the radar; use Ultrawide HUD for a full-width HUD.", &["default", "centered", "screen edges"], "picture"),
     set(0, "hud_scale", "HUD scale", "Resize the radar around its bottom-left corner.", &["default", "50%", "75%", "100%", "125%", "150%"], "picture"),
 
     hint(opt(1, "frame_rate", "FPS cap", "Limit game frames before generation. Default follows F10.", &["default", "30", "40", "60"], "default"), "Applies before frame generation."),

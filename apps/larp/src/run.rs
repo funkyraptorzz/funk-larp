@@ -208,13 +208,22 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The experimental virtual HUD needs Series X: on Series S fall back to the
+    // normal HUD for the whole run instead of refusing to start.
+    if virtual_hud_falls_back(matches!(console, Console::SeriesS), larp_hle::modules::d3d12x::virtual_hud()) {
+        larp_hle::modules::d3d12x::refuse_virtual_hud();
+        tracing::warn!(
+            "virtual_hud = on (LARP_EXPERIMENTAL_VIRTUAL_HUD=1) needs the series-x profile; \
+             using the normal HUD on series-s"
+        );
+        println!("hud            virtual HUD needs Series X; normal HUD on Series S");
+    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         // Before anything is patched for it.
         larp_game::settings::validate_output_size(res.0, res.1).map_err(anyhow::Error::msg)?;
         if needs_native_output(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
@@ -372,9 +381,23 @@ fn needs_native_output(res: (u32, u32)) -> bool {
     !larp_game::settings::TITLE_OUTPUT_SIZES.contains(&res)
 }
 
+/// Whether the asked-for virtual HUD falls back to the normal HUD: it needs
+/// Series X, and Series S warns and runs without it instead of aborting.
+fn virtual_hud_falls_back(series_s: bool, virtual_hud: bool) -> bool {
+    series_s && virtual_hud
+}
+
 #[cfg(test)]
 mod output_route_tests {
-    use super::needs_native_output;
+    use super::{needs_native_output, virtual_hud_falls_back};
+
+    #[test]
+    fn series_s_with_the_virtual_hud_falls_back_instead_of_aborting() {
+        assert!(virtual_hud_falls_back(true, true));
+        assert!(!virtual_hud_falls_back(true, false));
+        assert!(!virtual_hud_falls_back(false, true));
+        assert!(!virtual_hud_falls_back(false, false));
+    }
 
     #[test]
     fn every_size_outside_the_titles_list_takes_the_native_output_hook() {

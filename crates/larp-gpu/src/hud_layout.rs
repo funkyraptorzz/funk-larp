@@ -33,14 +33,26 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
+/// Set once the run turned the virtual HUD down ([`refuse_virtual_hud`]).
+static VIRTUAL_REFUSED: AtomicBool = AtomicBool::new(false);
+
 /// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
-/// once for the run. Every reader of the switch asks here, so all agree.
+/// once for the run, unless [`refuse_virtual_hud`] turned it down. Every
+/// reader of the switch asks here, so all agree.
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VIRTUAL.get_or_init(|| {
-        let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
-        virtual_hud_said(value.as_deref())
-    })
+    !VIRTUAL_REFUSED.load(Ordering::Acquire)
+        && *VIRTUAL.get_or_init(|| {
+            let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
+            virtual_hud_said(value.as_deref())
+        })
+}
+
+/// Turns the virtual HUD off for the rest of the run (it needs Series X), so
+/// every reader of [`virtual_hud`] falls back to the normal HUD. Call before
+/// anything is patched for it.
+pub fn refuse_virtual_hud() {
+    VIRTUAL_REFUSED.store(true, Ordering::Release);
 }
 
 fn virtual_hud_said(value: Option<&str>) -> bool {
@@ -112,7 +124,15 @@ pub(crate) fn viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
+    use super::{refuse_virtual_hud, virtual_hud, virtual_hud_said, virtual_size};
+
+    /// Series S falls back to the normal HUD: once refused, the switch reads off
+    /// whatever the variable says.
+    #[test]
+    fn a_refused_virtual_hud_reads_off() {
+        refuse_virtual_hud();
+        assert!(!virtual_hud());
+    }
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]

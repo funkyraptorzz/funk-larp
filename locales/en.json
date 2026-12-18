@@ -304,7 +304,7 @@
         "setting.hair_gpu_memory_budget.label": "Hair memory budget",
         "setting.hair_simulation_quality.about": "Quality of the hair simulation.",
         "setting.hair_simulation_quality.label": "Hair simulation quality",
-        "setting.hud_placement.about": "Experimental radar placement on native ultrawide output.",
+        "setting.hud_placement.about": "Experimental radar placement on native ultrawide output. Screen edges moves the radar/minimap to the screen's corner; for a full-width HUD use virtual_hud = on (Series X).",
         "setting.hud_placement.label": "HUD placement",
         "setting.hud_scale.about": "Experimental radar size, anchored at the bottom left.",
         "setting.hud_scale.label": "HUD scale",

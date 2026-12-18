@@ -98,6 +98,8 @@ $opt = @{
     rt_struct_cache     = 'off'
     rt_fast_build       = 'off'
     virtual_hud         = 'off'
+    hud_placement       = 'default'
+    hud_scale           = 'default'
     f16_native          = 'off'
     interp_high_half    = 'off'
     trainer             = 'off'
@@ -283,6 +285,16 @@ if ($opt['rt_struct_cache'] -eq 'on') {
 }
 if ($opt['rt_fast_build'] -and $opt['rt_fast_build'] -ne 'off') { $env:LARP_RT_FAST_BUILD = $opt['rt_fast_build'] }
 if ($opt['virtual_hud'] -eq 'on') { $env:LARP_EXPERIMENTAL_VIRTUAL_HUD = '1' }
+# Radar placement / scale on native ultrawide (F10 -> Picture). default leaves F10's own choice;
+# any other value fixes it for the run. An unknown value warns and stays default.
+$hudPlacement = @{ 'default' = $null; 'centered' = 'centered'; 'screen edges' = 'screen edges'; 'edges' = 'screen edges' }
+if (-not $hudPlacement.ContainsKey($opt['hud_placement'])) {
+    Write-Warning "${ini}: hud_placement must be default, centered or screen edges; default is used"
+} elseif ($hudPlacement[$opt['hud_placement']]) { $env:LARP_HUD_PLACEMENT = $hudPlacement[$opt['hud_placement']] }
+$hudScale = @{ 'default' = $null; '50%' = '50%'; '0.5' = '50%'; '75%' = '75%'; '0.75' = '75%'; '100%' = '100%'; '1' = '100%'; '1.0' = '100%'; '125%' = '125%'; '1.25' = '125%'; '150%' = '150%'; '1.5' = '150%' }
+if (-not $hudScale.ContainsKey($opt['hud_scale'])) {
+    Write-Warning "${ini}: hud_scale must be default, 50%, 75%, 100%, 125% or 150%; default is used"
+} elseif ($hudScale[$opt['hud_scale']]) { $env:LARP_HUD_SCALE = $hudScale[$opt['hud_scale']] }
 if ($opt['f16_native'] -eq 'on') { $env:LARP_F16_NATIVE = '1' }
 if ($opt['interp_high_half'] -eq 'on') { $env:LARP_INTERP_HIGH_HALF = '1' }
 if ($opt['trainer'] -eq 'on') { $env:LARP_TRAINER = '1' }

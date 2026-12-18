@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 123] = [
+const RUNTIME_ONLY: [&str; 125] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -195,6 +195,9 @@ const RUNTIME_ONLY: [&str; 123] = [
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
+    // The radar's placement and scale (`crate::hud_layout`), applied at HUD composition.
+    "LARP_HUD_PLACEMENT",
+    "LARP_HUD_SCALE",
     // Frontier-ported runtime-only knobs (sampler LOD bias, D3D12 background
     // processing, tile/shadow/allocator/pacing/RT/water/hair/jobpool/letterbox/files):
     // none alters a pipeline description or shader translation.
@@ -1135,6 +1138,8 @@ mod tests {
             ("LARP_NO_SCREEN_OVERLAY", "1"),
             ("LARP_NO_LENS_FLARE", "1"),
             ("LARP_NO_DOF", "1"),
+            ("LARP_HUD_PLACEMENT", "screen edges"),
+            ("LARP_HUD_SCALE", "75%"),
             ("LARP_SKIP_PIPELINES", "456f02b52910aabc,03c01507703d7449"),
         ] {
             let mut recording = base.clone();

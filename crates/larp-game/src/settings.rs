@@ -788,7 +788,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "Experimental radar placement on native ultrawide output. Screen edges moves the radar/minimap to the screen's corner; for a full-width HUD use virtual_hud = on (Series X).",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
