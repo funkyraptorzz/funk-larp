@@ -1039,7 +1039,9 @@ pub(crate) fn prepare(frame: u64, size: [u32; 2]) -> Option<Prepared> {
     }
     let sl = SL.get()?;
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    // Pause Streamline FG while the F10 settings menu (middle overlay) is open
+    // so menu text stays crisp without frame-gen interpolation ghosting.
+    let wanted = if crate::overlay::menu_shown() { 0 } else { crate::dlssfg::asked_count() };
     // With generation off the inputs stay for `take_for_framewarp`;
     // [`before_present`] drops what it leaves.
     let inputs = if wanted != 0 { crate::dlssfg::for_streamline(frame != 0) } else { None };

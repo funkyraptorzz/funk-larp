@@ -3647,10 +3647,13 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        // From bandaid (`LARP_D3D12_BACKGROUND=0`; after Darner's `DARNER_D3D12_BACKGROUND`): the runtime's
-        // background work (the driver compiling shaders again on its "D3D Background Thread"s, 30 to 150 ms of
-        // processor a frame in bandaid's traces under deferred lists) switched off for this run.
-        if std::env::var_os("LARP_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        // Disable D3D12 driver background shader re-optimization threads by default
+        // when Windows Developer Mode is enabled (reduces mid-gameplay CPU spikes).
+        // Returns E_ACCESSDENIED harmlessly when Developer Mode is off; opt-out via
+        // `LARP_D3D12_BACKGROUND=1`.
+        let allow_bg = std::env::var_os("LARP_D3D12_BACKGROUND")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        if !allow_bg
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -3659,7 +3662,16 @@ fn create() -> windows::core::Result<Host> {
                 None,
                 None,
             );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LARP_D3D12_BACKGROUND=0)");
+            if set.is_ok() {
+                tracing::info!(
+                    "host device: D3D12 background shader work disabled (Windows Developer Mode active; LARP_D3D12_BACKGROUND=1 to allow)"
+                );
+            } else {
+                tracing::debug!(
+                    error = ?set.err(),
+                    "host device: D3D12 background processing disable skipped (enable Windows Developer Mode to activate)"
+                );
+            }
         }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were

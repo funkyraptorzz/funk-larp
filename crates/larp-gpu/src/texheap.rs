@@ -85,12 +85,12 @@ pub(crate) const BLOCK_STREAMING: u64 = 128 << 20;
 const STREAMING_MIN_BUDGET: u64 = 6 << 30;
 const STREAMING_MIN_HEADROOM: u64 = 4 << 30;
 /// The least dedicated memory for [`BLOCK_STREAMING`]. The block is chosen
-/// once, at the first texture, when a 10 GB card (RTX 3080) still shows
-/// 4 GiB of headroom; minutes into a drive the same card sits at its target,
-/// and a heap of 128 MiB goes back only when its last texture does, so
-/// twice the stranded free space of [`BLOCK`] is held against the budget
-/// (the 10 GB degradation reports). 10..12 GiB cards keep [`BLOCK`].
-const STREAMING_MIN_DEDICATED: u64 = 12 << 30;
+/// once, at the first texture, when a 12-16 GB card still shows plenty of
+/// headroom; 45+ minutes into a drive with FG + Frame Warp the same card sits
+/// near its budget, and a heap of 128 MiB goes back only when its last texture
+/// does, stranding 1.5-2.1 GiB of free space against the budget. 10..20 GiB
+/// cards keep [`BLOCK`] (64 MiB); 20+ GiB cards use [`BLOCK_STREAMING`].
+const STREAMING_MIN_DEDICATED: u64 = 20 << 30;
 /// The size of a heap on a smaller card. A heap goes back only when it is
 /// empty, and the title's streamed textures come and go in pieces of a few
 /// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
@@ -423,12 +423,15 @@ mod tests {
         let tight_headroom = card(7 << 30, 4 << 30);
         let capped_small = card(5 << 30, 0);
 
-        // Roomy >= 10 GiB cards (and unknown dedicated) upgrade to 128 MiB streaming blocks.
-        assert_eq!(select_block_size(None, 16 << 30, UHD, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, 12 << 30, FHD, card(10 << 30, 2 << 30)), BLOCK_STREAMING);
+        // Roomy >= 20 GiB cards (and unknown dedicated) upgrade to 128 MiB streaming blocks;
+        // 12-16 GiB cards stay on 64 MiB BLOCK to avoid multi-GiB stranded heap fragmentation.
+        assert_eq!(select_block_size(None, 24 << 30, UHD, roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, 20 << 30, FHD, card(10 << 30, 2 << 30)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, 16 << 30, UHD, roomy), BLOCK);
+        assert_eq!(select_block_size(None, 12 << 30, FHD, card(10 << 30, 2 << 30)), BLOCK);
         assert_eq!(select_block_size(None, 0, FHD, roomy), BLOCK_STREAMING);
         // Insufficient headroom stays at 64 MiB; low --card-budget (< 6 GiB) drops to 32 MiB.
-        assert_eq!(select_block_size(None, 16 << 30, FHD, tight_headroom), BLOCK);
+        assert_eq!(select_block_size(None, 24 << 30, FHD, tight_headroom), BLOCK);
         assert_eq!(select_block_size(None, 16 << 30, FHD, capped_small), SMALL_CARD_BLOCK);
         // Existing < 9 GiB 4K (8 MiB) and < 10 GiB (32 MiB) tiers are preserved even with headroom.
         assert_eq!(select_block_size(None, 8 << 30, UHD, card(7 << 30, 1 << 30)), SMALL_CARD_4K_BLOCK);
@@ -438,18 +441,19 @@ mod tests {
         assert_eq!(select_block_size(Some(" 8 "), 16 << 30, FHD, roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), 8 << 30, FHD, capped_small), 256 << 20);
         assert_eq!(select_block_size(Some("7"), 8 << 30, FHD, roomy), SMALL_CARD_BLOCK);
-        assert_eq!(select_block_size(Some("257"), 16 << 30, FHD, roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("257"), 24 << 30, FHD, roomy), BLOCK_STREAMING);
     }
 
-    /// A 10 GB card (RTX 3080) shows streaming headroom at its first texture
-    /// but sits at its target minutes later: it keeps 64 MiB heaps.
+    /// 10-16 GB cards show streaming headroom at their first texture
+    /// but sit near their budget later: they keep 64 MiB heaps.
     #[test]
     fn ten_gb_cards_keep_the_default_block_despite_early_headroom() {
         const FHD: u64 = 1920 * 1080;
         let early = Some(crate::cardmem::Figures { budget: 9 << 30, used: 1 << 30, system: 9 << 30 });
         assert_eq!(select_block_size(None, 10 << 30, FHD, early), BLOCK);
-        assert_eq!(select_block_size(None, (12 << 30) - 1, FHD, early), BLOCK);
-        assert_eq!(select_block_size(None, 12 << 30, FHD, early), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, 16 << 30, FHD, early), BLOCK);
+        assert_eq!(select_block_size(None, (20 << 30) - 1, FHD, early), BLOCK);
+        assert_eq!(select_block_size(None, 20 << 30, FHD, early), BLOCK_STREAMING);
         // The override still wins.
         assert_eq!(select_block_size(Some("128"), 10 << 30, FHD, early), BLOCK_STREAMING);
     }

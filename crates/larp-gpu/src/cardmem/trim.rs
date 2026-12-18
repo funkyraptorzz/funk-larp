@@ -59,8 +59,8 @@ impl Tier {
             Tier::Calm => Pass { idle_ms: 300_000, most: 0, most_bytes: 0 },
             Tier::Steady => Pass { idle_ms: 60_000, most: 8, most_bytes: 64 * MB },
             Tier::Warm => Pass { idle_ms: 20_000, most: 16, most_bytes: 128 * MB },
-            Tier::Critical => Pass { idle_ms: 5_000, most: 32, most_bytes: 256 * MB },
-            Tier::Over => Pass { idle_ms: 2_000, most: 64, most_bytes: 512 * MB },
+            Tier::Critical => Pass { idle_ms: 5_000, most: 256, most_bytes: 256 * MB },
+            Tier::Over => Pass { idle_ms: 2_000, most: 512, most_bytes: 512 * MB },
         }
     }
 }

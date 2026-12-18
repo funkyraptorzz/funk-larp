@@ -727,10 +727,52 @@ fn spill_guard_on() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_SPILL_GUARD", "sustained WDDM VRAM spill guard")
 }
 
+/// Proactive tight-VRAM trim threshold: percentage of the OS budget (`92%`) at
+/// which idle card spares are released before WDDM starts PCIe demotion (e.g.
+/// `~13.2 GiB` of `14.4 GiB` on a 16 GB card running FG + Frame Warp).
+const SPILL_TIGHT_PCT: u64 = 92;
+/// Cooldown (frames) between proactive tight-VRAM spare trims (`~4 s` at 30 fps).
+const SPILL_TIGHT_COOLDOWN_FRAMES: u32 = 120;
+
+#[derive(Debug, Default)]
+struct TightTrimGuard {
+    streak: u32,
+    cooldown: u32,
+}
+
+impl TightTrimGuard {
+    const NEW: TightTrimGuard = TightTrimGuard { streak: 0, cooldown: 0 };
+
+    fn observe(&mut self, dedicated: u64, system: u64, used: u64) -> bool {
+        if !spill_guard_eligible(dedicated) || system == 0 {
+            self.streak = 0;
+            return false;
+        }
+        let threshold = system.saturating_mul(SPILL_TIGHT_PCT) / 100;
+        if used < threshold {
+            self.streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+            return false;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak < SPILL_SUSTAINED_FRAMES {
+            return false;
+        }
+        if self.cooldown == 0 {
+            self.cooldown = SPILL_TIGHT_COOLDOWN_FRAMES;
+            true
+        } else {
+            self.cooldown -= 1;
+            false
+        }
+    }
+}
+
 /// Once a frame ([`pressure_tick`], outside every lock of this module): the
 /// guard's look, and its trim when it asks.
 fn spill_guard() {
     static GUARD: Mutex<SpillGuard> = Mutex::new(SpillGuard::NEW);
+    static TIGHT: Mutex<TightTrimGuard> = Mutex::new(TightTrimGuard::NEW);
     if !spill_guard_on() {
         return;
     }
@@ -738,6 +780,11 @@ fn spill_guard() {
     let Some(f) = figures() else { return };
     let dedicated = host.adapter_memory();
     let action = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, f.system, f.used);
+    let tight_trim = !action.trim
+        && TIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(dedicated, f.system, f.used);
     if action.warn {
         tracing::warn!(
             used_mb = f.used >> 20,
@@ -749,15 +796,18 @@ fn spill_guard() {
              (said once)"
         );
     }
-    if action.trim {
+    if action.trim || tight_trim {
         let heaps = crate::heaps::trim_card_spares_now();
         crate::detile_gpu::trim_idle();
-        tracing::info!(
-            used_mb = f.used >> 20,
-            budget_mb = f.system >> 20,
-            heaps_mb = heaps >> 20,
-            "card memory: sustained spill: idle card heaps and detile scratch given back"
-        );
+        if action.trim || heaps > 0 {
+            tracing::info!(
+                used_mb = f.used >> 20,
+                budget_mb = f.system >> 20,
+                heaps_mb = heaps >> 20,
+                proactive = tight_trim,
+                "card memory: sustained spill: idle card heaps and detile scratch given back"
+            );
+        }
     }
 }
 
