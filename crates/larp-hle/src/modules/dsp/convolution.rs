@@ -1,9 +1,12 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
 
+use std::sync::OnceLock;
+
 use super::fft::{
-    CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_zero_padded_input, r2c_unpack,
+    CFFT_HALF, CFFT_LOG2, CFFT_SIZE, FFT_SIZE, FftPlan, HALF_BINS, IFFT_SCALE, Spectrum,
+    bit_reverse_swap, butterfly_block, c2r_pack, fft_plan, fft1024, pack_zero_padded_input,
+    r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
@@ -26,11 +29,195 @@ fn ring_next(head: usize, len: usize) -> usize {
     if head + 1 == len { 0 } else { head + 1 }
 }
 
+#[derive(Clone, Copy)]
+struct DspKernels {
+    #[cfg(target_arch = "x86_64")]
+    avx2_fma: bool,
+}
+
+impl DspKernels {
+    fn configured() -> Self {
+        static KERNELS: OnceLock<DspKernels> = OnceLock::new();
+        *KERNELS.get_or_init(|| Self::select(std::env::var("LARP_DSP_SIMD").ok().as_deref()))
+    }
+
+    fn select(_setting: Option<&str>) -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            avx2_fma: _setting.map(str::trim) != Some("0")
+                && is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma"),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn fft1024_avx2_fma<const INVERSE: bool, const SKIP_STAGE0: bool>(
+        buf: &mut Spectrum,
+        plan: &FftPlan,
+    ) {
+        if !SKIP_STAGE0 {
+            for (rc, ic) in buf.re.chunks_exact_mut(2).zip(buf.im.chunks_exact_mut(2)) {
+                let (ur, tr) = (rc[0], rc[1]);
+                let (ui, ti) = (ic[0], ic[1]);
+                rc[0] = ur + tr;
+                ic[0] = ui + ti;
+                rc[1] = ur - tr;
+                ic[1] = ui - ti;
+            }
+        }
+
+        // Stage 1: half = 2, twiddles = [1, ∓i].
+        for (rc, ic) in buf.re.chunks_exact_mut(4).zip(buf.im.chunks_exact_mut(4)) {
+            let (u0r, u0i) = (rc[0], ic[0]);
+            let (t0r, t0i) = (rc[2], ic[2]);
+            rc[0] = u0r + t0r;
+            ic[0] = u0i + t0i;
+            rc[2] = u0r - t0r;
+            ic[2] = u0i - t0i;
+
+            let (u1r, u1i) = (rc[1], ic[1]);
+            let (v1r, v1i) = (rc[3], ic[3]);
+            let (t1r, t1i) = if INVERSE { (-v1i, v1r) } else { (v1i, -v1r) };
+            rc[1] = u1r + t1r;
+            ic[1] = u1i + t1i;
+            rc[3] = u1r - t1r;
+            ic[3] = u1i - t1i;
+        }
+
+        let tw = if INVERSE {
+            &plan.inv_twiddles
+        } else {
+            &plan.fwd_twiddles
+        };
+
+        // Stage 2: half = 4.
+        {
+            let wr = &tw.re[4..8];
+            let wi = &tw.im[4..8];
+            for (rc, ic) in buf.re.chunks_exact_mut(8).zip(buf.im.chunks_exact_mut(8)) {
+                let (ur, vr) = rc.split_at_mut(4);
+                let (ui, vi) = ic.split_at_mut(4);
+                butterfly_block(ur, ui, vr, vi, wr, wi);
+            }
+        }
+
+        // Stages 3..CFFT_LOG2: half >= 8, multiple of 8.
+        for stage in 3..CFFT_LOG2 {
+            let half = 1usize << stage;
+            let step = half << 1;
+            let wr = &tw.re[half..step];
+            let wi = &tw.im[half..step];
+            for start in (0..CFFT_SIZE).step_by(step) {
+                for k in (0..half).step_by(8) {
+                    let a = start + k;
+                    let b = a + half;
+                    // SAFETY: half is a multiple of 8, step divides CFFT_SIZE,
+                    // and both twiddle slices have length half.
+                    unsafe {
+                        let ar = _mm256_loadu_ps(buf.re.as_ptr().add(a));
+                        let ai = _mm256_loadu_ps(buf.im.as_ptr().add(a));
+                        let br = _mm256_loadu_ps(buf.re.as_ptr().add(b));
+                        let bi = _mm256_loadu_ps(buf.im.as_ptr().add(b));
+                        let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
+                        let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
+                        let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                        let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                        _mm256_storeu_ps(buf.re.as_mut_ptr().add(a), _mm256_add_ps(ar, tr));
+                        _mm256_storeu_ps(buf.im.as_mut_ptr().add(a), _mm256_add_ps(ai, ti));
+                        _mm256_storeu_ps(buf.re.as_mut_ptr().add(b), _mm256_sub_ps(ar, tr));
+                        _mm256_storeu_ps(buf.im.as_mut_ptr().add(b), _mm256_sub_ps(ai, ti));
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn group<const P: usize>(acc: &mut Spectrum, pairs: [(&Spectrum, &Spectrum); P]) {
+        for b in (0..HALF_BINS).step_by(8) {
+            // SAFETY: each Spectrum holds HALF_BINS (1024, a multiple of 8) floats per plane.
+            unsafe {
+                let mut ar = _mm256_loadu_ps(acc.re.as_ptr().add(b));
+                let mut ai = _mm256_loadu_ps(acc.im.as_ptr().add(b));
+                for &(x, h) in &pairs {
+                    let xr = _mm256_loadu_ps(x.re.as_ptr().add(b));
+                    let xi = _mm256_loadu_ps(x.im.as_ptr().add(b));
+                    let hr = _mm256_loadu_ps(h.re.as_ptr().add(b));
+                    let hi = _mm256_loadu_ps(h.im.as_ptr().add(b));
+                    ar = _mm256_fmadd_ps(xr, hr, ar);
+                    ar = _mm256_fnmadd_ps(xi, hi, ar);
+                    ai = _mm256_fmadd_ps(xr, hi, ai);
+                    ai = _mm256_fmadd_ps(xi, hr, ai);
+                }
+                _mm256_storeu_ps(acc.re.as_mut_ptr().add(b), ar);
+                _mm256_storeu_ps(acc.im.as_mut_ptr().add(b), ai);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn accumulate(c: &mut ConvolutionState) {
+        // Walk four contiguous streams together, keeping both sums in
+        // registers. Do not stride across the entire ring for each bin.
+        let (groups, tail) = c.active.as_chunks::<4>();
+        for group_indices in groups {
+            let pairs = group_indices.map(|(r, p)| (&c.ring[r], &c.ir_partitions[p]));
+            group(&mut c.fft_buf, pairs);
+        }
+        for &(r, p) in tail {
+            group(&mut c.fft_buf, [(&c.ring[r], &c.ir_partitions[p])]);
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn ramp_interleave(
+        buf: &Spectrum,
+        output: &mut [f32; BLOCK_SIZE],
+        start: f32,
+        step: f32,
+    ) {
+        let even_lanes = _mm256_setr_ps(0., 2., 4., 6., 8., 10., 12., 14.);
+        let odd_lanes = _mm256_setr_ps(1., 3., 5., 7., 9., 11., 13., 15.);
+        let v_step = _mm256_set1_ps(step);
+        let v_start = _mm256_set1_ps(start);
+        let v_scale = _mm256_set1_ps(IFFT_SCALE);
+        for j in (0..CFFT_HALF).step_by(8) {
+            let base = _mm256_set1_ps((2 * j) as f32);
+            let g_even = _mm256_fmadd_ps(_mm256_add_ps(base, even_lanes), v_step, v_start);
+            let g_odd = _mm256_fmadd_ps(_mm256_add_ps(base, odd_lanes), v_step, v_start);
+            // SAFETY: j + 8 <= CFFT_HALF (512), so CFFT_HALF + j + 8 <= HALF_BINS (1024),
+            // and 2 * j + 16 <= BLOCK_SIZE (1024).
+            unsafe {
+                let re = _mm256_loadu_ps(buf.re.as_ptr().add(CFFT_HALF + j));
+                let im = _mm256_loadu_ps(buf.im.as_ptr().add(CFFT_HALF + j));
+                let e = _mm256_mul_ps(_mm256_mul_ps(re, v_scale), g_even);
+                let o = _mm256_mul_ps(_mm256_mul_ps(im, v_scale), g_odd);
+                let lo = _mm256_unpacklo_ps(e, o);
+                let hi = _mm256_unpackhi_ps(e, o);
+                let out0 = _mm256_permute2f128_ps::<0x20>(lo, hi);
+                let out1 = _mm256_permute2f128_ps::<0x31>(lo, hi);
+                _mm256_storeu_ps(output.as_mut_ptr().add(2 * j), out0);
+                _mm256_storeu_ps(output.as_mut_ptr().add(2 * j + 8), out1);
+            }
+        }
+    }
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
+    ir_nonzero: Vec<bool>,
     num_partitions: usize,
     ring: Vec<Spectrum>,
+    ring_nonzero: Vec<bool>,
     ring_head: usize,
+    active: Vec<(usize, usize)>,
+    kernels: DspKernels,
     fft_buf: Box<Spectrum>,
 }
 
@@ -62,59 +249,117 @@ impl ConvolutionState {
             return None;
         }
         let mut ir_partitions = Vec::with_capacity(num_partitions);
+        let mut ir_nonzero = Vec::with_capacity(num_partitions);
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
+            let mut nz = false;
             for b in 0..HALF_BINS {
-                spec.re[b] = part[2 * b];
-                spec.im[b] = part[2 * b + 1];
+                let re = part[2 * b];
+                let im = part[2 * b + 1];
+                spec.re[b] = re;
+                spec.im[b] = im;
+                nz |= re != 0.0 || im != 0.0;
             }
             ir_partitions.push(spec);
+            ir_nonzero.push(nz);
         }
         Some(Self {
             ir_partitions,
+            ir_nonzero,
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
+            ring_nonzero: vec![false; num_partitions],
             ring_head: 0,
+            active: Vec::with_capacity(num_partitions),
+            kernels: DspKernels::configured(),
             fft_buf: Box::new(Spectrum::ZERO),
         })
+    }
+
+    #[inline(always)]
+    fn run_fft<const INVERSE: bool, const SKIP_STAGE0: bool>(&mut self, plan: &FftPlan) {
+        #[cfg(target_arch = "x86_64")]
+        if self.kernels.avx2_fma {
+            // SAFETY: DspKernels::select checked both CPU features.
+            return unsafe { simd::fft1024_avx2_fma::<INVERSE, SKIP_STAGE0>(&mut self.fft_buf, plan) };
+        }
+        fft1024::<INVERSE, SKIP_STAGE0>(&mut self.fft_buf, plan);
+    }
+
+    fn accumulate(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if self.kernels.avx2_fma {
+            // SAFETY: DspKernels::select checked both CPU features.
+            return unsafe { simd::accumulate(self) };
+        }
+        for &(r, p) in &self.active {
+            let (x, h) = (&self.ring[r], &self.ir_partitions[p]);
+            for b in 0..HALF_BINS {
+                self.fft_buf.re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+                self.fft_buf.im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+            }
+        }
     }
 
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
 
-        let plan = fft_plan();
-        pack_zero_padded_input(input, &mut self.fft_buf, plan);
-        fft1024::<false, true>(&mut self.fft_buf, plan);
-        r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
+        // A single NaN or infinity would contaminate every bin and stay
+        // in the ring for the entire response.
+        let mut clean = [0.0f32; BLOCK_SIZE];
+        let mut nonzero = false;
+        for (dst, &sample) in clean.iter_mut().zip(input) {
+            let v = if sample.is_finite() { sample } else { 0.0 };
+            *dst = v;
+            nonzero |= v != 0.0;
+        }
 
+        let plan = fft_plan();
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
-            }
+        self.ring_nonzero[head] = nonzero;
+        if nonzero {
+            pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
+            self.run_fft::<false, true>(plan);
+            r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
+        } else {
+            self.ring[head].re.fill(0.0);
+            self.ring[head].im.fill(0.0);
         }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+
+        // Even a silent block advances the ring. Older spectra may
+        // still contribute a tail, including after silent IR partitions.
+        self.active.clear();
+        for p in 0..n {
+            let r = ring_slot(head, n, p);
+            if self.ir_nonzero[p] && self.ring_nonzero[r] {
+                self.active.push((r, p));
             }
         }
         self.ring_head = ring_next(head, n);
 
+        if self.active.is_empty() {
+            output.fill(0.0);
+            return;
+        }
+
+        self.fft_buf.re.fill(0.0);
+        self.fft_buf.im.fill(0.0);
+        self.accumulate();
+
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
-        fft1024::<true, false>(&mut self.fft_buf, plan);
+        self.run_fft::<true, false>(plan);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+        #[cfg(target_arch = "x86_64")]
+        if self.kernels.avx2_fma {
+            // SAFETY: DspKernels::select checked both CPU features.
+            return unsafe { simd::ramp_interleave(&self.fft_buf, output, gain_start, gain_step) };
+        }
         for j in 0..CFFT_HALF {
             let i0 = 2 * j;
             let i1 = i0 + 1;
@@ -750,6 +995,95 @@ mod tests {
                 "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, scalar_r2c={scalar_med:6.2} us/blk (speedup={:.2}x)",
                 ref_med / scalar_med
             );
+        }
+    }
+
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed as i32) as f32 / 2147483648.0
+    }
+
+    #[test]
+    fn silent_partitions_preserve_delayed_tail_and_clear_reused_slots() {
+        let mut ir = vec![-0.0; 5 * FFT_SIZE];
+        ir[0] = 0.5;
+        ir[3 * FFT_SIZE] = -0.25;
+        ir[4 * FFT_SIZE + 3] = f32::MIN_POSITIVE;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        for setting in [Some("0"), None] {
+            let mut c = ConvolutionState::from_desc(&desc).unwrap();
+            c.kernels = DspKernels::select(setting);
+            let mut output = [17.0; BLOCK_SIZE + 1];
+            let mut silence = [-0.0; BLOCK_SIZE];
+            silence[..3].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+            for i in 0..=5 {
+                let input = if i == 0 { &[1.0; BLOCK_SIZE] } else { &silence };
+                c.process(input, &mut output, [1.0; 2]);
+                let expected = match i {
+                    0 => 0.5,
+                    3 => -0.25,
+                    _ => 0.0,
+                };
+                assert!(output[..BLOCK_SIZE].iter().all(|&v| (v - expected).abs() < 1e-5));
+                assert_eq!(output[BLOCK_SIZE], 17.0);
+                if matches!(i, 0 | 3 | 4) {
+                    assert_eq!(c.active, [(0, i)]);
+                } else {
+                    assert!(c.active.is_empty());
+                    assert!(output[..BLOCK_SIZE].iter().all(|&v| v == 0.0));
+                }
+            }
+            assert!(c.ring[0].re.iter().chain(&c.ring[0].im).all(|&v| v == 0.0));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_matches_scalar_reverb() {
+        let fast = DspKernels::select(None);
+        if !fast.avx2_fma {
+            return;
+        }
+        let mut seed = 17;
+        for count in [1, 2, 3, 4, 5, 7, 16, 64] {
+            let mut ir: Vec<_> = (0..FFT_SIZE * count).map(|_| noise(&mut seed) * 0.25).collect();
+            for sparse in [false, true] {
+                if sparse {
+                    for part in ir.chunks_exact_mut(FFT_SIZE).skip(1).step_by(3) {
+                        part.fill(0.0);
+                    }
+                    ir[(count - 1) * FFT_SIZE..].fill(0.0);
+                }
+                let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+                let mut reference = ConvolutionState::from_desc(&desc).unwrap();
+                reference.kernels = DspKernels::select(Some("0"));
+                assert!(!reference.kernels.avx2_fma);
+                let mut candidate = ConvolutionState::from_desc(&desc).unwrap();
+                candidate.kernels = fast;
+                for i in 0..(3 * count + 5) {
+                    let mut input = [0.0; BLOCK_SIZE];
+                    if i == 0 {
+                        input[BLOCK_SIZE - 1] = 1.0;
+                    } else if i <= 2 * count && i % 7 != 0 {
+                        input.fill_with(|| noise(&mut seed));
+                    }
+                    if i % 5 == 2 {
+                        input[..3].copy_from_slice(&[f32::NAN, f32::NEG_INFINITY, f32::INFINITY]);
+                    }
+                    let gains = [noise(&mut seed), noise(&mut seed)];
+                    let mut a = [0.0; BLOCK_SIZE];
+                    let mut b = [0.0; BLOCK_SIZE];
+                    reference.process(&input, &mut a, gains);
+                    candidate.process(&input, &mut b, gains);
+                    for (j, (x, y)) in a.into_iter().zip(b).enumerate() {
+                        let err = (x - y).abs();
+                        assert!(
+                            err < 1e-5,
+                            "{count} partitions, block {i}, sample {j}: {x} vs {y}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
