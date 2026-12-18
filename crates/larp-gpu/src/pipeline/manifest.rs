@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 129] = [
+const RUNTIME_ONLY: [&str; 141] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -253,6 +253,19 @@ const RUNTIME_ONLY: [&str; 129] = [
     "LARP_IA_DEDUP",
     "LARP_AMD_NIGHT_BARRIER",
     "LARP_COMPILE_SOUND",
+    // v1.7.0 Zero-Ceiling Overhaul (submit-ahead, WC off-lock, mip I/O, VRAM trim, VODKA v0.7.7 slabs/barriers/memo):
+    "LARP_VRAM_TRIM",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_SUBMIT_AHEAD_UNTHROTTLE",
+    "LARP_SUBMIT_AHEAD_SEND_AS_PREPARED",
+    "LARP_WCDEMAND_FAST",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
+    "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+    "LARP_COPY_SLAB_REUSE",
+    "LARP_COPY_SLAB_BUDGET",
+    "LARP_SHADOW_SLABS",
+    "LARP_COALESCE_MIXED_BARRIERS",
+    "LARP_STAGED_MEMO",
 ];
 /// Nor do those with these prefixes: logging and preload, the DualSense
 /// controller's haptics, triggers, lightbar and touchpad (`gameinput`),
