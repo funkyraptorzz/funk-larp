@@ -54,6 +54,7 @@ use crate::hostmem::Pool;
 pub(crate) mod lifeboat;
 pub(crate) mod placeline;
 pub(crate) mod reserve;
+pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -1033,11 +1034,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(moved_bytes)
         )
     });
+    let trim_summary = trim::summary_line();
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{trim_summary}",
         mb(f.target()),
         mb(f.budget),
         match (f.budget < f.system, lifeboat::mode()) {

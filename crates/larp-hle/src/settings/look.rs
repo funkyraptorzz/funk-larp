@@ -148,7 +148,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "neural_rendering_scale",
                 ],
             ),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+            ("look.section.detail", &["taa", "texture_detail", "object_detail_distance", "+graphics_preset"]),
         ],
     ),
     (
@@ -242,7 +242,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*console" {
                                 return Some(Item::Console);
                             }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                            let o = find(k)?;
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -259,7 +259,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
+        if !placed[o] && opt.def.page == Page::Untested {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
@@ -1838,6 +1838,7 @@ mod tests {
         };
         assert!(has("look.tab.display", "look.section.image", "heat_haze"));
         assert!(has("look.tab.frames", "look.section.latency", "antilag2"));
+        assert!(has("look.tab.upscaling", "look.section.detail", "object_detail_distance"));
     }
 
     fn sample(ask_reset: bool) -> View {

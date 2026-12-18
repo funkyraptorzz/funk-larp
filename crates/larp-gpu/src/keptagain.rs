@@ -95,6 +95,7 @@ impl Guard {
             return;
         }
         add(AGAIN_SOON, 1);
+        crate::cardmem::trim::note_reask_soon();
         if self.protected.len() >= limit {
             self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
         }
