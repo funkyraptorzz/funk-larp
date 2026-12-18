@@ -316,19 +316,37 @@ pub(crate) fn use_region(
 }
 
 /// Whether `heap` is the view heap that holds the staged views.
+#[allow(dead_code)]
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
-    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+    region_bounds(heap).is_some()
+}
+
+/// The staging region `(base, slots)` when `heap` holds the staged views, so
+/// hot descriptor loops can map slots with [`numbered_in`] without touching
+/// `REGION` on every entry.
+pub(crate) fn region_bounds(heap: &ID3D12DescriptorHeap) -> Option<(u32, u32)> {
+    REGION
+        .get()
+        .filter(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+        .map(|r| (r.base, r.slots))
 }
 
 fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
 
+/// The staging slot heap slot `index` is inside `(base, slots)`, numbered from
+/// 0; none outside the region.
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
+}
+
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
 /// bits per slot); none outside the region.
 pub(crate) fn numbered(index: u32) -> Option<usize> {
     let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+    numbered_in(heap.base, heap.slots, index)
 }
 
 /// Where staging slot `slot` is.
@@ -3182,5 +3200,16 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn numbered_in_checks_both_ends_without_overflow() {
+        for (base, slots) in [(10u32, 7u32), (10, 0), (u32::MAX - 5, 6)] {
+            for index in [0, base - 1, base, base + 1, 16, 17, 18, u32::MAX] {
+                let expected = (index >= base && u64::from(index) < u64::from(base) + u64::from(slots))
+                    .then(|| (index - base) as usize);
+                assert_eq!(numbered_in(base, slots, index), expected, "base={base} slots={slots} index={index}");
+            }
+        }
     }
 }
