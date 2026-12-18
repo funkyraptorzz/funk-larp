@@ -387,10 +387,8 @@ fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
     }
 }
 
-/// A closed host list on no allocator, for a title list of type `kind`
-/// whose host side a submission takes: the title's next call on its list is
-/// a reset, which opens it on the thread that records ([`reset`]). One that
-/// has run, or a new one.
+/// Closed, on no allocator. Only a [`reset`] or a repeated submission needs
+/// one, of type `kind`: one that has run, or a new one.
 fn spare_list(kind: u32) -> Option<crate::host::HostList> {
     idle_list(kind).or_else(|| {
         crate::host::host().and_then(|h| {
@@ -720,8 +718,8 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// leaving each list hostless until its next [`reset`] or repeated submission,
+/// as [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -753,13 +751,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list(kind_of(this)) else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = take_host(list, spare_list) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -829,9 +824,24 @@ fn taking(list: &List, host: &crate::host::HostList) {
     });
 }
 
+/// Takes the recording's host list, leaving `list.host` empty until its next
+/// [`reset`]. A setup list resubmitted without a reset (`taken` is already
+/// set) requests a closed placeholder via `spare` so its pipeline syncs still
+/// run without re-running its commands.
+fn take_host(
+    list: &mut List,
+    spare: impl FnOnce(u32) -> Option<crate::host::HostList>,
+) -> Option<crate::host::HostList> {
+    match list.host.take() {
+        Some(host) => Some(host),
+        None if list.taken.load(std::sync::atomic::Ordering::Relaxed) => spare(list.kind),
+        None => None,
+    }
+}
+
 /// Takes the host sides of submitted lists without waits for memory values
-/// (each once, however often the submission names it) and leaves each list
-/// a closed host list for its next reset ([`spare_list`]): what was taken,
+/// (each once, however often the submission names it), leaving each list
+/// hostless until its next [`reset`] or repeated submission: what was taken,
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
@@ -848,13 +858,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list(kind_of(this)) else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = take_host(list, spare_list) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -1038,6 +1045,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.is_none() {
+            list.host = spare_list(list.kind);
+        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -3522,5 +3532,33 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn first_detach_leaves_host_empty_and_only_repeats_request_spares() {
+        let (first, _) = mock_host_list();
+        let mut list = test_list(first);
+        list.kind = 2;
+
+        // First detach takes the recorded host without requesting an eager spare.
+        let taken = super::take_host(&mut list, |_| panic!("eager spare on first detach")).unwrap();
+        super::taking(&list, &taken);
+        assert!(list.host.is_none());
+        assert!(list.taken.load(std::sync::atomic::Ordering::Relaxed));
+
+        // A repeat submission without reset requests a spare of the same kind.
+        let mut requested_kind = None;
+        let repeat = super::take_host(&mut list, |kind| {
+            requested_kind = Some(kind);
+            let (spare, _) = mock_host_list();
+            Some(spare)
+        });
+        assert!(repeat.is_some());
+        assert_eq!(requested_kind, Some(2));
+        assert!(list.host.is_none());
+
+        // A hostless list that was never taken does not request a spare.
+        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::take_host(&mut list, |_| panic!("spare for hostless list")).is_none());
     }
 }
