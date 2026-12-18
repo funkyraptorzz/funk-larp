@@ -9,7 +9,7 @@
 // - ResourceDescriptorHeap: CBVs, raw SRVs, Texture2D<float4>, RWTexture2D<float4> via tab0 / tab1
 //
 // Optimizations vs translated DXIL (2,110 IR insts, 83 raw loads, 155 selects, 98 branches):
-// - Native [WaveSize(32)] [numthreads(8, 4, 1)] (1 exact Ampere wave per thread group).
+// - Native [WaveSize(32)] [numthreads(8, 8, 1)]: two 8x4 waves per host group (see "Group shape").
 // - Coalesces tab1 descriptor table fetches into Load3/Load4 batches (28 scalar loads -> 9).
 // - Vectorizes all 4 bilateral reprojection taps into branchless float4 SIMD + single uniform normal check.
 // - Skips 5 history/AO texture gathers + HDR blend when disoccluded (wSum <= 0).
@@ -18,8 +18,21 @@
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
 // - Issues loads before the branches that would otherwise serialize them (load placement only): the table
-//   words and tile-mask constants first; the GI flags and tonemap constants with the G-buffer; the previous
-//   exposure with the history gathers (its chain is shift, then data).
+//   words and tile-mask constants right after the screen-bounds early-out; the GI flags and tonemap constants
+//   with the G-buffer; the previous exposure with the history gathers (its chain is shift, then data).
+//
+// Group shape. The console group is 8x4 (one wave), and the host dispatches one group per console group
+// (crates/larp-gpu/src/draw.rs `groups_of`, from the console's size). Ada/Blackwell keeps at most 24
+// resident thread groups per SM, so one-wave groups cap the SM at 24 of its 48 warps whatever the
+// register count. Each host group here is 8x8 (two independent Wave32 waves, each the same 8x4 footprint
+// a console group had; also one full Wave64 wave on 64-lane AMD), and a pixel is SV_DispatchThreadID.xy
+// as before, so host group (x, y) does the work of console groups (x, 2y) and (x, 2y + 1). The program
+// reads no other lane (no wave operations, group-shared memory or implicit derivatives) and every output
+// it writes is its own pixel's (or, for even pixels, its half-res pixel's), so each pixel is computed by
+// one thread exactly as before. Host groups with 8y >= 4 * (console groups in y) see only rows past the
+// screen and return at the bounds test below (placed before the descriptor-table batch loads so out-of-bounds
+// groups exit after 2 loads): the program has no group base, runs once a frame and its full-screen outputs
+// are read whole, so its one dispatch covers the screen even at odd viewport sizes.
 
 #include "view_heap_layout.hlsli"
 
@@ -118,7 +131,7 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 }
 
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;
@@ -126,7 +139,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint t0Base = (ud[1].x >> 5u) << 2u;
     const uint t1Base = (ud[1].y >> 5u) << 2u;
 
-    // 1. Batch-load tab1 descriptor slots (6 Load4 + 1 Load3 replaces 27 scalar table loads).
+    // 1. Load main CBV and screen-bounds early-out first so out-of-bounds 8x8 host groups exit immediately.
+    uint cbMainBase;
+    ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 896u), cbMainBase);
+    float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
+    float2 maxCoord = screenParams.xy - 1.0f;
+    if ((pixF.x > maxCoord.x) | (pixF.y > maxCoord.y))
+    {
+        return;
+    }
+
+    // 2. Batch-load tab1 descriptor slots (6 Load4 + 1 Load3 replaces 27 scalar table loads).
     uint3 tab1_032 = t_tables.Load3(t1Base + 4u);  // +32 prevDepth, +64 gbufNorm, +96 curTrans
     uint4 tab1_128 = t_tables.Load4(t1Base + 16u); // +128 prevMeta, +160 prevSpec, +192 gbufRough, +224 halfDepthAo
     uint4 tab1_256 = t_tables.Load4(t1Base + 32u); // +256 giFlags,  +288 prevDiff, +320 prevHalf,  +352 curSpec
@@ -144,16 +167,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint wPrevExp    = table_word_at(t0Base, 1216u);
     const uint wCbTonemap  = table_word_at(t0Base, 3840u);
     const uint wExpLut     = table_word_at(t0Base, 2560u);
-
-    // 2. Load main CBV and screen-bounds early-out.
-    uint cbMainBase;
-    ByteAddressBuffer cbMain = open_cbv_word(table_word_at(t1Base, 896u), cbMainBase);
-    float4 screenParams = asfloat(cbMain.Load4(min(cbMainBase + 16u, RAW_MAX_OFFSET)));
-    float2 maxCoord = screenParams.xy - 1.0f;
-    if ((pixF.x > maxCoord.x) | (pixF.y > maxCoord.y))
-    {
-        return;
-    }
 
     uint4 cbMain32 = cbMain.Load4(min(cbMainBase + 32u, RAW_MAX_OFFSET));
     const uint enableReproj = cbMain32.x;
