@@ -1806,6 +1806,31 @@ mod sidecar_tests {
         assert_eq!(f.samplers, [([0x92, 0x00c0_0000, 0x1450_0000, 0], false)]);
     }
 
+    /// The water's volumetrics (CS_TransmissionVolumetrics, ..._Submerged, ..._VolumePortalsOnly):
+    /// without their `.interface` the replacements were passed over on 64-lane AMD hosts (NaN bloom
+    /// under water). Each declares its header's six samplers, s4 the comparison sampler.
+    #[test]
+    fn the_underwater_volumetrics_interfaces_declare_six_samplers_with_s4_compare() {
+        for hash in ["6871d6e4b3ac9a10", "926c46bab3b86bd6", "a10179ab7eda0dc3"] {
+            let f = read_interface(&sources().join(format!("{hash}.compute.interface")))
+                .unwrap_or_else(|e| panic!("{hash}: {e}"));
+            assert_eq!(f.group_base, None, "{hash}");
+            assert!(!f.strides, "{hash}");
+            assert_eq!(
+                f.samplers,
+                [
+                    ([0x92, 0x00c0_0000, 0x1400_0000, 0], false),
+                    ([0x92, 0x00c0_0000, 0x1450_0000, 0], false),
+                    ([0, 0x00c0_0000, 0x1850_0000, 0], false),
+                    ([0x1b6, 0x00c0_0000, 0x1850_0000, 0], false),
+                    ([0x3092, 0x00c0_0000, 0x1850_0000, 0], true),
+                    ([0x92, 0x00c0_0000, 0x1850_0000, 0], false),
+                ],
+                "{hash}"
+            );
+        }
+    }
+
     /// The same container with and without the committed `.interface`, through the folder's reader.
     #[test]
     fn the_decal_replacement_is_used_without_a_translation_only_with_its_interface() {
