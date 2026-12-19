@@ -156,6 +156,8 @@ pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
+/// Variable rate shading (VRS), Tier 1 per-draw (`LARP_VRS=off|1x2|2x1|2x2`).
+mod vrs;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
