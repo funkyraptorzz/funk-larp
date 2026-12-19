@@ -386,8 +386,8 @@ pub const FIELDS: &[Field] = &[
     hint(opt(4, "rt_ultra", "RT Ultra presets", "Opt-in ray-tracing tuning presets (LARP_RT_ULTRA). Off keeps the game's own values.", &["off", "auto", "crisp", "max", "raw"], "off"), "Opt-in. Applies at the next start."),
     opt(4, "texture_bias", "Texture LOD bias", "Texture LOD softening under upscalers (LARP_TEXTURE_BIAS). Off (default) keeps the title's sharp mip bias; auto softens to curb moire.", &["off", "auto", "0", "0.25", "0.5", "1", "1.5", "2"], "off"),
     opt(4, "aniso_16", "16x anisotropic filtering", "Raise plain anisotropic texture filtering to 16x (LARP_ANISO_16). Shadow and min/max samplers keep the title's own.", TOGGLE, "on"),
-    opt(4, "f16_native", "Native half floats", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
-    opt(4, "interp_high_half", "Interpolant high half", "Opt-in shader experiment. Turning it on recompiles shaders.", TOGGLE, "off"),
+    opt(4, "f16_native", "Native half floats", "Bit-exact native half-float shader conversion (LARP_F16_NATIVE). Replaces 43-op emulation; toggling recompiles shaders.", TOGGLE, "on"),
+    opt(4, "interp_high_half", "Interpolant high half", "Fixes opaque smoke/fire/vortex rectangles (LARP_INTERP_HIGH_HALF). Toggling recompiles shaders.", TOGGLE, "on"),
     opt(4, "trainer", "Trainer controller hold", "Pause pad input while a Z-ROX trainer menu is open.", TOGGLE, "off"),
     opt(2, "no_aim_vignette", "Remove aim vignette", "Disable the darkening around the picture while aiming.", TOGGLE, "off"),
     // Overrides: where the launch script keeps data and cache.
