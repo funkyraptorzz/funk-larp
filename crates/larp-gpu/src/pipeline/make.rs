@@ -3072,7 +3072,7 @@ fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMO
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(super) fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ullTotalPhys > 0).map(|m| m.ullTotalPhys >> 30)
 }
 

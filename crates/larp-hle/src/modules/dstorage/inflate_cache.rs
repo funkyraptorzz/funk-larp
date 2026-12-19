@@ -73,7 +73,8 @@ fn budget_mb(ram: Option<u64>) -> usize {
         // auto-scale the decoded ZLIB working set to 1024 MiB.
         Some(31..) => 1024,
         Some(24..) => 512,
-        Some(15..) => 192,
+        Some(17..) => 192,
+        Some(15..) => 64,
         _ => 0,
     }
 }
@@ -238,8 +239,9 @@ mod tests {
     fn budget_auto_scales_on_32gb_plus_ram() {
         assert_eq!(budget_mb(None), 0);
         assert_eq!(budget_mb(Some(8)), 0);
-        assert_eq!(budget_mb(Some(15)), 192);
-        assert_eq!(budget_mb(Some(16)), 192);
+        assert_eq!(budget_mb(Some(15)), 64);
+        assert_eq!(budget_mb(Some(16)), 64);
+        assert_eq!(budget_mb(Some(17)), 192);
         assert_eq!(budget_mb(Some(24)), 512);
         assert_eq!(budget_mb(Some(30)), 512);
         assert_eq!(budget_mb(Some(31)), 1024);

@@ -33,6 +33,7 @@ pub struct Profile {
     traffic: &'static str,
     post: Post,
     ray_reconstruction_off: bool,
+    extra: &'static [(&'static str, &'static str)],
 }
 
 pub const PROFILES: &[Profile] = &[
@@ -49,6 +50,7 @@ pub const PROFILES: &[Profile] = &[
         traffic: "65%",
         post: Post::AllOff,
         ray_reconstruction_off: false,
+        extra: &[],
     },
     Profile {
         id: "smooth_60",
@@ -63,6 +65,7 @@ pub const PROFILES: &[Profile] = &[
         traffic: "100%",
         post: Post::BlurOff,
         ray_reconstruction_off: false,
+        extra: &[],
     },
     Profile {
         id: "balanced_plus",
@@ -77,6 +80,7 @@ pub const PROFILES: &[Profile] = &[
         traffic: "100%",
         post: Post::Default,
         ray_reconstruction_off: false,
+        extra: &[],
     },
     Profile {
         id: "visual",
@@ -91,6 +95,7 @@ pub const PROFILES: &[Profile] = &[
         traffic: "100%",
         post: Post::Default,
         ray_reconstruction_off: false,
+        extra: &[],
     },
     Profile {
         id: "vram_8gb",
@@ -105,6 +110,73 @@ pub const PROFILES: &[Profile] = &[
         traffic: "75%",
         post: Post::Default,
         ray_reconstruction_off: true,
+        extra: &[],
+    },
+    Profile {
+        id: "pc_high_plus",
+        label: "PC High+",
+        tag: "1440p / 4K",
+        console: "series-x",
+        mode: "quality",
+        frame_gen: false,
+        texture: "full",
+        draw: "125%",
+        crowds: "100%",
+        traffic: "100%",
+        post: Post::Default,
+        ray_reconstruction_off: false,
+        extra: &[
+            ("aniso_16", "on"),
+            ("rt_local_shadows", "full"),
+            ("rt_directional_shadows", "full"),
+            ("rt_ultra", "crisp"),
+            ("stream_budget", "4096"),
+            ("kept_mips_mb", "1024"),
+        ],
+    },
+    Profile {
+        id: "pc_ultra",
+        label: "PC Ultra",
+        tag: "Enthusiast",
+        console: "series-x",
+        mode: "quality",
+        frame_gen: false,
+        texture: "full",
+        draw: "125%",
+        crowds: "100%",
+        traffic: "100%",
+        post: Post::Default,
+        ray_reconstruction_off: false,
+        extra: &[
+            ("aniso_16", "on"),
+            ("rt_local_shadows", "full"),
+            ("rt_directional_shadows", "full"),
+            ("rt_ultra", "crisp"),
+            ("stream_budget", "5000"),
+            ("kept_mips_mb", "1024"),
+        ],
+    },
+    Profile {
+        id: "pc_extreme",
+        label: "PC Extreme",
+        tag: "24 GB+ VRAM",
+        console: "series-x",
+        mode: "native",
+        frame_gen: false,
+        texture: "full",
+        draw: "125%",
+        crowds: "100%",
+        traffic: "100%",
+        post: Post::Default,
+        ray_reconstruction_off: false,
+        extra: &[
+            ("aniso_16", "on"),
+            ("rt_local_shadows", "full"),
+            ("rt_directional_shadows", "full"),
+            ("rt_ultra", "max"),
+            ("stream_budget", "6236"),
+            ("kept_mips_mb", "2048"),
+        ],
     },
 ];
 
@@ -146,6 +218,15 @@ impl Profile {
         out.push(("no_vignette", if rest { "on" } else { "off" }));
         out.push(("no_aim_vignette", if rest { "on" } else { "off" }));
         out.push(("heat_haze", if rest { "off" } else { "default" }));
+        // Reset the tunables used by the PC tiers when switching to any other
+        // profile, so applying a profile always replaces the previous tier.
+        out.extend([
+            ("aniso_16", "on"),
+            ("rt_ultra", "off"),
+            ("stream_budget", "default"),
+            ("kept_mips_mb", "default"),
+        ].into_iter().filter(|(key, _)| !self.extra.iter().any(|(extra_key, _)| extra_key == key)));
+        out.extend_from_slice(self.extra);
         out
     }
 
@@ -205,13 +286,14 @@ fn same(key: &str, want: &str, now: Option<&str>) -> bool {
 pub fn detect(values: &BTreeMap<String, String>, console: &str, nvidia: bool, skip: &[&str]) -> &'static str {
     PROFILES
         .iter()
-        .find(|p| {
+        .filter(|p| {
             p.console == console
                 && p.changes(nvidia)
                     .iter()
                     .filter(|(k, _)| !skip.contains(k))
                     .all(|(k, v)| same(k, v, values.get(*k).map(String::as_str)))
         })
+        .max_by_key(|p| p.extra.len())
         .map_or("custom", |p| p.id)
 }
 
@@ -297,7 +379,10 @@ mod tests {
 
     /// Profile keys the engine reads only from the launch script's
     /// environment: they have no `settings.ini` entry and no F10 control.
-    const ENV_ONLY: [&str; 4] = ["mfg_dll", "no_dof", "no_vignette", "no_aim_vignette"];
+    const ENV_ONLY: [&str; 8] = [
+        "mfg_dll", "no_dof", "no_vignette", "no_aim_vignette", "aniso_16", "rt_ultra",
+        "stream_budget", "kept_mips_mb",
+    ];
 
     #[test]
     fn profiles_leave_every_f10_setting_editable_in_game() {

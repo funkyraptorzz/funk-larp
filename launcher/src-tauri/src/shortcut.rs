@@ -1,83 +1,82 @@
-//! Quick Play: a desktop shortcut that starts this launcher with `--play`,
-//! which launches the game through the same checks as the Play button.
+//! Quick Play: a desktop shortcut that starts this launcher with `--play`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
 
-/// The argument a Quick Play shortcut passes.
 pub const ARG: &str = "--play";
-/// The shortcut's file name on the desktop.
 pub const NAME: &str = "Funk 2 Quick Play.lnk";
 
-/// Whether this start was asked to launch the game at once.
 pub fn quick_play_requested(args: impl IntoIterator<Item = String>) -> bool {
     args.into_iter().skip(1).any(|a| a.eq_ignore_ascii_case(ARG))
 }
 
-/// The PowerShell that writes the shortcut. Every path arrives through an
-/// environment variable, so no file name is ever parsed as script.
-const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
-$desktop = [Environment]::GetFolderPath('Desktop'); \
-if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) { throw 'The desktop folder could not be found.' }; \
-$path = Join-Path $desktop $env:FUNK_LNK_NAME; \
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut($path); \
-$s.TargetPath = $env:FUNK_LNK_TARGET; \
-$s.Arguments = $env:FUNK_LNK_ARGS; \
-$s.WorkingDirectory = $env:FUNK_LNK_DIR; \
-$s.IconLocation = $env:FUNK_LNK_TARGET + ',0'; \
-$s.Description = 'Start FUNK with your Funk 2 settings'; \
-$s.Save(); \
-$path";
-
-/// Creates (or refreshes) the Quick Play shortcut for `exe`. Returns its path.
+#[cfg(windows)]
 pub fn create(exe: &Path) -> Result<PathBuf, String> {
-    if !exe.is_absolute() || !exe.is_file() {
-        return Err("Could not locate the launcher program.".into());
-    }
+    use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::{
+        System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, IPersistFile},
+        UI::Shell::{IShellLinkW, ShellLink, SHGetKnownFolderPath, FOLDERID_Desktop},
+    };
+
+    if !exe.is_absolute() || !exe.is_file() { return Err("Could not locate the launcher program.".into()); }
     let dir = exe.parent().ok_or("The launcher has no folder")?;
-    let mut command = Command::new("powershell.exe");
-    command
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
-        .env("FUNK_LNK_NAME", NAME)
-        .env("FUNK_LNK_TARGET", exe)
-        .env("FUNK_LNK_ARGS", ARG)
-        .env("FUNK_LNK_DIR", dir);
-    let out = crate::process::capture(&mut command, Duration::from_secs(30))
-        .map_err(|e| format!("Windows could not create the shortcut: {e}"))?;
-    let path = PathBuf::from(out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default());
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) && path.is_file() {
+    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let target = wide(exe.as_os_str());
+    let working = wide(dir.as_os_str());
+    let args = wide(OsStr::new(ARG));
+    let description = wide(OsStr::new("Start FUNK with your Funk 2 settings"));
+    let mut initialized = false;
+    // S_FALSE means COM was initialized successfully and still needs balancing.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if init.is_ok() { initialized = true; }
+    else if init.0 != 0x80010106u32 as i32 { return Err(format!("Windows could not create the shortcut: {init}")); }
+    let result = (|| unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Windows could not create the shortcut: {e}"))?;
+        link.SetPath(PCWSTR(target.as_ptr())).map_err(|e| e.to_string())?;
+        link.SetArguments(PCWSTR(args.as_ptr())).map_err(|e| e.to_string())?;
+        link.SetWorkingDirectory(PCWSTR(working.as_ptr())).map_err(|e| e.to_string())?;
+        link.SetIconLocation(PCWSTR(target.as_ptr()), 0).map_err(|e| e.to_string())?;
+        link.SetDescription(PCWSTR(description.as_ptr())).map_err(|e| e.to_string())?;
+        let desktop = SHGetKnownFolderPath(&FOLDERID_Desktop, windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0), None)
+            .map_err(|e| format!("Windows could not find the desktop folder: {e}"))?;
+        let desktop_path = PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(desktop.0, (0..).take_while(|&i| *desktop.0.add(i) != 0).count())));
+        CoTaskMemFree(Some(desktop.0 as _));
+        let path = desktop_path.join(NAME);
+        let save = wide(path.as_os_str());
+        let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+        persist.Save(PCWSTR(save.as_ptr()), true).map_err(|e| format!("Windows could not create the shortcut: {e}"))?;
         Ok(path)
-    } else {
-        Err(format!("Windows could not create the shortcut. {}", out.trim()))
-    }
+    })();
+    if initialized { unsafe { CoUninitialize(); } }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn create(_exe: &Path) -> Result<PathBuf, String> {
+    Err("Quick Play shortcuts are available on Windows only.".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn only_the_play_argument_asks_for_quick_play() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(quick_play_requested(args(&["funk-launcher.exe", "--play"])));
         assert!(quick_play_requested(args(&["funk-launcher.exe", "--PLAY"])));
         assert!(!quick_play_requested(args(&["funk-launcher.exe"])));
-        assert!(!quick_play_requested(args(&["--play"])), "the program's own path is not an argument");
+        assert!(!quick_play_requested(args(&["--play"])));
         assert!(!quick_play_requested(args(&["funk-launcher.exe", "--playful"])));
     }
-
     #[test]
-    fn the_script_takes_every_path_from_the_environment() {
-        assert!(!SCRIPT.contains('"'));
-        for var in ["FUNK_LNK_NAME", "FUNK_LNK_TARGET", "FUNK_LNK_ARGS", "FUNK_LNK_DIR"] {
-            assert!(SCRIPT.contains(&format!("$env:{var}")), "{var}");
-        }
-        assert!(NAME.ends_with(".lnk") && NAME.starts_with("Funk 2"));
+    fn shortcut_name_and_argument_are_stable() {
+        assert_eq!(NAME, "Funk 2 Quick Play.lnk");
+        assert_eq!(ARG, "--play");
+        assert!(NAME.ends_with(".lnk"));
     }
-
     #[test]
-    fn a_missing_launcher_is_refused_before_windows_is_asked() {
+    fn a_missing_launcher_is_refused() {
         assert!(create(Path::new("relative.exe")).is_err());
         assert!(create(&std::env::temp_dir().join("no-such-funk-launcher.exe")).is_err());
     }
