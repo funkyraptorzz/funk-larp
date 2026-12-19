@@ -812,6 +812,9 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Each of `copies`, by its host texture's pointer ([`copy_slot`]):
+    /// kept only once `copies` grows past [`COPY_LINEAR`].
+    copy_at: crate::host::FastMap<usize, usize>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -855,6 +858,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.copy_at.clear();
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
@@ -949,6 +953,43 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
     }
+}
+
+/// How many host textures a call's entries name before [`copy_slot`]'s
+/// linear scan of `copies` is replaced by the pointer-keyed map: a handful
+/// of entries is looked up by a scan cheaper than a map's hash and probes.
+const COPY_LINEAR: usize = 8;
+
+/// [`Read::texture`]'s place of host texture `copy` in `copies`: its index,
+/// or appended (its last index). Matches by pointer identity, as
+/// [`std::sync::Arc::ptr_eq`] does, so two clones of one texture share a
+/// slot while equal-looking distinct textures do not. A few copies are
+/// scanned linearly; past [`COPY_LINEAR`] the pointer-keyed map `at` (kept
+/// in step with `copies`, and emptied with it) answers in O(1). The append
+/// order is unchanged, so indices match what the linear scan would give.
+fn copy_slot<T>(
+    copies: &mut Vec<std::sync::Arc<T>>,
+    at: &mut crate::host::FastMap<usize, usize>,
+    copy: &std::sync::Arc<T>,
+) -> usize {
+    let n = copies.len();
+    if n < COPY_LINEAR {
+        if let Some(i) = copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
+            return i;
+        }
+        copies.push(copy.clone());
+        return n;
+    }
+    if at.is_empty() {
+        at.extend(copies.iter().enumerate().map(|(i, c)| (std::sync::Arc::as_ptr(c) as usize, i)));
+    }
+    let key = std::sync::Arc::as_ptr(copy) as usize;
+    if let Some(&i) = at.get(&key) {
+        return i;
+    }
+    at.insert(key, n);
+    copies.push(copy.clone());
+    n
 }
 
 impl Read {
@@ -1055,13 +1096,7 @@ fn clear_pooled_rt_enabled() -> bool {
                 zeroed = true;
             }
         }
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
-            }
-        };
+        let at = copy_slot(&mut self.copies, &mut self.copy_at, &copy);
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, into_twin) = twin_barrier_actions(from, to, r.flags);
@@ -1109,6 +1144,11 @@ fn clear_pooled_rt_enabled() -> bool {
     }
 }
 
+/// How many kept entries are checked for a duplicate by a linear scan
+/// before a set is built: a handful of entries scans cheaper than a map's
+/// hash and probes, past which [`dedup_globals_in`] keeps a counted set.
+const DEDUP_LINEAR: usize = 8;
+
 /// [`Read::dedup_globals`] of the global barriers `kept` of one `Barrier`
 /// call.
 fn dedup_globals_in(kept: &mut Vec<Global>) {
@@ -1121,15 +1161,52 @@ fn dedup_globals_in(kept: &mut Vec<Global>) {
         return;
     }
     let mut write = 0;
+    // The exact values now in `kept[..write]`, counted (the union fold
+    // replaces an entry's value, so a set of bare membership would misread
+    // a value the fold just widened). Built only once `write` passes
+    // [`DEDUP_LINEAR`], when the linear duplicate scan is no longer cheap.
+    let mut seen: Option<crate::host::FastMap<Global, u32>> = None;
     for read in 0..kept.len() {
         let g = kept[read];
-        if kept[..write].contains(&g) {
+        let duplicate = if write <= DEDUP_LINEAR {
+            kept[..write].contains(&g)
+        } else {
+            let seen = seen.get_or_insert_with(|| {
+                let mut seen = crate::host::FastMap::default();
+                for &v in &kept[..write] {
+                    *seen.entry(v).or_insert(0) += 1;
+                }
+                seen
+            });
+            seen.contains_key(&g)
+        };
+        if duplicate {
             continue;
         }
         match (0..write).find_map(|w| kept[w].union(&g).map(|u| (w, u))) {
-            Some((w, u)) => kept[w] = u,
+            Some((w, u)) => {
+                if let Some(seen) = &mut seen {
+                    let v = kept[w];
+                    if u != v {
+                        // The value at `w` is replaced by its union with
+                        // `g`: `v`'s count drops, `u`'s rises.
+                        match seen.entry(v) {
+                            std::collections::hash_map::Entry::Occupied(e) if *e.get() == 1 => {
+                                e.remove();
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => *e.get_mut() -= 1,
+                            std::collections::hash_map::Entry::Vacant(_) => {}
+                        }
+                        *seen.entry(u).or_insert(0) += 1;
+                    }
+                }
+                kept[w] = u;
+            }
             None => {
                 kept[write] = g;
+                if let Some(seen) = &mut seen {
+                    *seen.entry(g).or_insert(0) += 1;
+                }
                 write += 1;
             }
         }
@@ -3500,6 +3577,88 @@ mod tests {
             ]
         );
         assert!(r.kept.iter().all(Global::global_takes));
+    }
+
+    /// [`dedup_globals_in`] as it was before the set fast path: the linear
+    /// duplicate scan, for comparison.
+    fn dedup_globals_reference(kept: &mut Vec<Global>) {
+        if kept.len() <= 1 {
+            return;
+        }
+        if kept.contains(&FULL) {
+            kept.clear();
+            kept.push(FULL);
+            return;
+        }
+        let mut write = 0;
+        for read in 0..kept.len() {
+            let g = kept[read];
+            if kept[..write].contains(&g) {
+                continue;
+            }
+            match (0..write).find_map(|w| kept[w].union(&g).map(|u| (w, u))) {
+                Some((w, u)) => kept[w] = u,
+                None => {
+                    kept[write] = g;
+                    write += 1;
+                }
+            }
+        }
+        kept.truncate(write);
+    }
+
+    /// The set fast path ([`DEDUP_LINEAR`] crossed) folds to exactly what the
+    /// linear reference does, for duplicates, unions and splits in one call.
+    #[test]
+    fn dedup_globals_fast_path_matches_the_linear_reference() {
+        if !folding() {
+            return;
+        }
+        let compute = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let copy = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        let target = Global { sync: [SYNC_ALL_SHADING; 2], access: [0x8; 2] };
+        let read = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let any = Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let base = [compute, copy, target, read, any];
+        // 60 entries: enough to cross DEDUP_LINEAR several times over, with
+        // duplicates and both foldable and non-foldable neighbours.
+        let mut input = Vec::new();
+        for i in 0..60 {
+            input.push(base[i % base.len()]);
+        }
+        input.push(target);
+        input.push(FULL);
+        input.push(copy);
+        let mut fast = input.clone();
+        let mut reference = input;
+        dedup_globals_in(&mut fast);
+        dedup_globals_reference(&mut reference);
+        assert_eq!(fast, reference);
+    }
+
+    /// [`copy_slot`] dedups by pointer identity and keeps appending past the
+    /// linear threshold, with equal-valued but distinct objects staying apart.
+    #[test]
+    fn copy_slot_dedups_by_pointer_and_grows_past_the_linear_threshold() {
+        let mut copies: Vec<std::sync::Arc<u32>> = Vec::new();
+        let mut at = crate::host::FastMap::default();
+        let a = std::sync::Arc::new(1u32);
+        let b = std::sync::Arc::new(2u32);
+        let mut firsts = Vec::new();
+        for _ in 0..2 * COPY_LINEAR {
+            firsts.push(copy_slot(&mut copies, &mut at, &a));
+            firsts.push(copy_slot(&mut copies, &mut at, &b));
+        }
+        assert_eq!(copies.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&copies[0], &a));
+        assert!(std::sync::Arc::ptr_eq(&copies[1], &b));
+        assert_eq!(firsts.iter().copied().filter(|&i| i == 0).count(), 2 * COPY_LINEAR);
+        assert_eq!(firsts.iter().copied().filter(|&i| i == 1).count(), 2 * COPY_LINEAR);
+        // An equal value on another allocation is a distinct texture.
+        let c = std::sync::Arc::new(1u32);
+        assert_eq!(copy_slot(&mut copies, &mut at, &c), 2);
+        assert_eq!(copies.len(), 3);
+        assert!(!std::sync::Arc::ptr_eq(&copies[2], &a));
     }
 
     #[test]

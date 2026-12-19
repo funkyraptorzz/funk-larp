@@ -273,6 +273,33 @@ mod layout_tests {
         filled(0x2000, 0);
         assert_eq!(noted(0x2000), None, "a layout of 0 is no table");
     }
+
+    /// [`Persistent::at`] answers for a start address and none for one inside
+    /// a table's span; its per-thread memo returns the same on a repeat
+    /// (hit) without re-searching, and a miss that names no table is
+    /// answered and remembered too.
+    #[test]
+    fn persistent_at_memo_hits_and_misses() {
+        let tables = vec![
+            Table { start: 0x1000, end: 0x1000 + 64, index: 0 },
+            Table { start: 0x2000, end: 0x2000 + 64, index: 1 },
+            Table { start: 0x3000, end: 0x3000 + 64, index: 2 },
+        ];
+        let p = Persistent {
+            tables,
+            layouts: vec![0; 3].into_boxed_slice(),
+            writes: (0..3).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            low: 0x1000,
+            high: 0x3000 + 64,
+        };
+        assert_eq!(p.at(0x2000), Some(1));
+        assert_eq!(p.at(0x2000), Some(1), "the memo answers the repeat");
+        assert_eq!(p.at(0x3000), Some(2));
+        assert_eq!(p.at(0x1000 + 16), None, "an address inside a table's span is not its start");
+        assert_eq!(p.at(0x1234), None, "an address no table holds is answered and remembered");
+        assert_eq!(p.at(0x1234), None, "the miss is remembered too");
+        assert_eq!(p.at(0x1000), Some(0));
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -315,9 +342,36 @@ struct Persistent {
 impl Persistent {
     /// The index of the table that begins at `table`.
     fn at(&self, table: u64) -> Option<u32> {
-        let i = self.tables.partition_point(|t| t.start < table);
-        self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+        let slot = memo_slot(table);
+        // A per-thread memo of the answer by address: the persistent tables
+        // are read once ([`persistent`]) and never change, so an answer
+        // stands for the process. A bind of a persistent table (thousands a
+        // frame) skips the binary search; a slot shared by two addresses
+        // just falls through to it (the address tag is checked). 0 means
+        // "no table there", 1 plus the index a hit.
+        if let Some(found) = AT_MEMO.with(|m| {
+            let (at, kept) = m[slot].get();
+            (at == table).then(|| kept.checked_sub(1))
+        }) {
+            return found;
+        }
+        let found = self.tables.partition_point(|t| t.start < table);
+        let found = self.tables.get(found).filter(|t| t.start == table).map(|t| t.index);
+        AT_MEMO.with(|m| m[slot].set((table, found.map_or(0, |i| i + 1))));
+        found
     }
+}
+
+/// A handful of direct-mapped slots for [`Persistent::at`]'s memo (4 bits).
+const AT_MEMO_SLOTS: usize = 16;
+
+thread_local! {
+    static AT_MEMO: [Cell<(u64, u32)>; AT_MEMO_SLOTS] = const { [const { Cell::new((0, 0)) }; AT_MEMO_SLOTS] };
+}
+
+/// The memo slot of `table`: the high bits of a mixed address.
+fn memo_slot(table: u64) -> usize {
+    (table.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
