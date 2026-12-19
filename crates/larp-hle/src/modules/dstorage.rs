@@ -1587,6 +1587,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // LMB #219 / VODKA 7971c019: a mip hold pins private, unguarded memory
+        // until landed(). Read plain file sources directly into the held mip
+        // buffer, skipping a full Vec allocation + memcpy on every mip read.
+        // Failed reads are discarded by landed(false).
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out).map_err(|hr| fail(hr, "reading the plain source"))?;
+                    }
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain);
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
