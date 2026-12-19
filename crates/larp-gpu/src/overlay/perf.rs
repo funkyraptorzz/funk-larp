@@ -223,13 +223,67 @@ mod sampler {
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
-    /// translated label needs more. The graph has a bar for each three
-    /// pixels of the width before scaling ([`graph`] frames).
+    /// translated label needs more.
     const COLUMNS: u16 = 30;
-    /// The frames the graph has bars for at a panel `columns` wide.
-    fn graph(columns: u16) -> usize {
-        usize::from(columns) * 4
+    const GRAPH_MAX: usize = 3072;
+    const GRAPH_OVER_MS: f64 = 12_000.0;
+
+    fn record_time(times: &mut VecDeque<f32>, total: &mut f64, ms: f32) {
+        times.push_back(ms);
+        *total += f64::from(ms);
+        while times.len() > GRAPH_MAX || (times.len() > 1 && *total - f64::from(times[0]) >= GRAPH_OVER_MS) {
+            *total -= f64::from(times.pop_front().unwrap());
+        }
     }
+
+    fn pooled_times(times: &VecDeque<f32>, slots: usize) -> (Vec<f32>, f32) {
+        let mut sorted: Vec<_> = times.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or_default();
+        let threshold = 30.0_f32.max(1.5 * median);
+        // Each bar slot spans three pixels. Pool at roughly 4.5 pixels per sample.
+        let buckets = (slots * 2 / 3).clamp(24, 64).min(times.len());
+        let mut bars = Vec::with_capacity(slots);
+        let width = slots.min(times.len());
+        for i in 0..buckets {
+            let start = i * times.len() / buckets;
+            let end = (i + 1) * times.len() / buckets;
+            let mut sum = 0.0;
+            let mut peak = 0.0_f32;
+            for &ms in times.range(start..end) {
+                sum += f64::from(ms);
+                peak = peak.max(ms);
+            }
+            let sample = if peak > threshold { peak } else { (sum / (end - start) as f64) as f32 };
+            bars.resize((i + 1) * width / buckets, sample);
+        }
+        (bars, threshold)
+    }
+
+    #[test]
+    fn graph_pools_twelve_seconds_and_keeps_edge_hitches() {
+        let mut times = VecDeque::new();
+        let mut total = 0.0;
+        for _ in 0..1400 {
+            record_time(&mut times, &mut total, 10.0);
+        }
+        assert_eq!(times.len(), 1200);
+        times = [8.0, 8.0, 8.0, 24.0].repeat(256).into();
+        times[0] = 90.0;
+        times[1023] = 37.0;
+        let (bars, threshold) = pooled_times(&times, 120);
+        assert_eq!(threshold, 30.0);
+        assert_eq!((bars[0], bars[60], bars[119]), (90.0, 12.0, 37.0));
+        times.clear();
+        total = 0.0;
+        for _ in 0..4000 {
+            record_time(&mut times, &mut total, 1.0);
+        }
+        assert_eq!(times.len(), GRAPH_MAX);
+        record_time(&mut times, &mut total, 13_000.0);
+        assert_eq!(times, [13_000.0]);
+    }
+
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
@@ -247,6 +301,7 @@ mod sampler {
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
+        times_ms: f64,
         /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
         /// and their sum.
         minute: VecDeque<f32>,
@@ -368,7 +423,8 @@ mod sampler {
             *held = Some(Sampler {
                 session: session(t),
                 last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                times: VecDeque::with_capacity(GRAPH_MAX + 1),
+                times_ms: 0.0,
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
@@ -380,10 +436,7 @@ mod sampler {
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            while s.times.len() > graph(s.columns) {
-                s.times.pop_front();
-            }
+            record_time(&mut s.times, &mut s.times_ms, ms);
             s.minute.push_back(ms);
             s.minute_ms += ms;
             while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
@@ -714,18 +767,12 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let (samples, threshold) = pooled_times(&self.times, usize::from(self.columns) * 4);
             let top = longest.max(1000.0 / 30.0);
-            let bars = self
-                .times
-                .iter()
-                .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+            let bars = samples
+                .into_iter()
+                .map(|ms| {
+                    let tone = if ms > threshold { Tone::Fixed } else { Tone::Value };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();

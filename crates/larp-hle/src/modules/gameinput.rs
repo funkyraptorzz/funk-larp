@@ -369,6 +369,24 @@ impl Packets {
     }
 }
 
+// Compare filtered keyboard readings before the virtual pad retains taps.
+fn new_navigation_key(keys: &[KeyState], previous: &[KeyState]) -> bool {
+    keys.iter().any(|key| {
+        !matches!(key.virtual_key, 1..=6) && !previous.iter().any(|old| old.virtual_key == key.virtual_key)
+    })
+}
+
+#[test]
+fn map_navigation_returns_only_on_a_new_keyboard_press() {
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let down = key(0x28);
+    assert!(new_navigation_key(&[down], &[]));
+    assert!(!new_navigation_key(&[down], &[down]));
+    assert!(!new_navigation_key(&[1, 2, 4, 5, 6].map(key), &[]));
+    assert!(new_navigation_key(&[down, key(b'W')], &[down]));
+    assert!(!new_navigation_key(&[], &[down]));
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1263,6 +1281,13 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        }
+        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(keys)) => keys.as_slice(),
+            _ => &[],
+        };
+        if new_navigation_key(&keys, previous) && crate::mapmouse::is_map_active() {
+            crate::mapmouse::on_pad_activity();
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
