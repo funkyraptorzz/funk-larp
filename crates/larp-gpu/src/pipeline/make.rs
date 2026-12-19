@@ -3046,10 +3046,11 @@ fn worker_count() -> (usize, usize) {
     (workers, while_held)
 }
 
-/// Maximum default warmup workers on native Windows non-RDNA 4 AMD (RX 6000/7000),
-/// matching san-amd (`larp #208`); RDNA 4 (RX 9000) uses full headroom-based concurrency
-/// (up to 12-14) protected by `LARP_COMPILER_GUARD` and `#1723`/`NO_LIVE_QUADS`.
-const WIN_AMD_NON_RDNA4_CAP: usize = 8;
+/// Maximum default warmup workers & driver concurrency on native Windows
+/// non-RDNA 4 AMD (RX 6000/7000). Lowered from 8 -> 4 to prevent the
+/// `amdxc64.dll` 0x2000000c multi-thread compiler crash (5-fault abort on
+/// RX 6800 XT / 7800 XT); RDNA 4 (RX 9000) keeps full headroom concurrency.
+const WIN_AMD_NON_RDNA4_CAP: usize = 4;
 
 fn is_windows_amd_non_rdna4() -> bool {
     static IS_WINDOWS_AMD_NON_RDNA4: OnceLock<bool> = OnceLock::new();
