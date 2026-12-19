@@ -74,7 +74,72 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 
 /// The data of `name` under `key`, as `reg query` prints it.
 pub fn reg_value(key: &str, name: &str) -> Option<String> {
-    parse_reg_value(&run("reg.exe", &["query", key, "/v", name])?, name)
+    native_reg_value(key, name)
+}
+
+#[cfg(windows)]
+fn native_reg_value(key: &str, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let (root, subkey) = split_registry_key(key)?;
+    let subkey: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut handle = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, windows::core::PCWSTR(subkey.as_ptr()), Some(0), KEY_QUERY_VALUE, &mut handle) }.is_err() { return None; }
+    let mut kind = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let status = unsafe { RegQueryValueExW(handle, windows::core::PCWSTR(name.as_ptr()), None, Some(&mut kind), None, Some(&mut size)) };
+    if status.is_err() { unsafe { let _ = RegCloseKey(handle); } return None; }
+    let mut bytes = vec![0u8; size as usize];
+    let status = unsafe { RegQueryValueExW(handle, windows::core::PCWSTR(name.as_ptr()), None, Some(&mut kind), Some(bytes.as_mut_ptr()), Some(&mut size)) };
+    unsafe { let _ = RegCloseKey(handle); }
+    if status.is_err() { return None; }
+    bytes.truncate(size as usize);
+    match kind {
+        REG_DWORD if bytes.len() >= 4 => Some(format!("0x{:x}", u32::from_le_bytes(bytes[..4].try_into().ok()?))),
+        REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ => {
+            let words: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let text = String::from_utf16_lossy(&words);
+            Some(if kind == REG_MULTI_SZ { text.trim_matches('\0').split('\0').collect::<Vec<_>>().join("\\0") } else { text.trim_end_matches('\0').to_owned() })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn native_reg_value(_key: &str, _name: &str) -> Option<String> { None }
+
+#[cfg(windows)]
+fn split_registry_key(key: &str) -> Option<(windows::Win32::System::Registry::HKEY, &str)> {
+    use windows::Win32::System::Registry::*;
+    let (root, rest) = key.split_once('\\')?;
+    let root = match root.to_ascii_uppercase().as_str() { "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER, "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE, _ => return None };
+    Some((root, rest))
+}
+
+#[cfg(windows)]
+fn native_reg_set(key: &str, name: &str, kind: u32, data: &[u8]) -> bool {
+    use windows::Win32::System::Registry::*;
+    let Some((root, subkey)) = split_registry_key(key) else { return false; };
+    let subkey: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut handle = HKEY::default();
+    let mut disposition = REG_CREATE_KEY_DISPOSITION(0);
+    if unsafe { RegCreateKeyExW(root, windows::core::PCWSTR(subkey.as_ptr()), Some(0), None, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut handle, Some(&mut disposition)) }.is_err() { return false; }
+    let status = unsafe { RegSetValueExW(handle, windows::core::PCWSTR(name.as_ptr()), Some(0), REG_VALUE_TYPE(kind), Some(data)) };
+    unsafe { let _ = RegCloseKey(handle); }
+    status.is_ok()
+}
+
+#[cfg(not(windows))]
+fn native_reg_set(_key: &str, _name: &str, _kind: u32, _data: &[u8]) -> bool { false }
+
+fn set_reg_dword(key: &str, name: &str, value: u32) -> bool {
+    native_reg_set(key, name, 4, &value.to_le_bytes())
+}
+
+fn set_reg_string(key: &str, name: &str, value: &str) -> bool {
+    let data: Vec<u8> = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    native_reg_set(key, name, 1, &data)
 }
 
 fn parse_reg_value(text: &str, name: &str) -> Option<String> {
@@ -620,15 +685,13 @@ pub fn apply(id: &str, cx: &Context) -> Result<String, String> {
             Ok("Hardware-accelerated GPU scheduling is on. Restart Windows to apply it.".into())
         }
         "gamemode" => {
-            let status = run("reg.exe", &["add", GAMEBAR_KEY, "/v", "AutoGameModeEnabled", "/t", "REG_DWORD", "/d", "1", "/f"]);
-            status.map(|_| "Game Mode is on.".to_owned()).ok_or_else(|| "Windows refused the change.".to_owned())
+            set_reg_dword(GAMEBAR_KEY, "AutoGameModeEnabled", 1).then(|| "Game Mode is on.".to_owned()).ok_or_else(|| "Windows refused the change.".to_owned())
         }
         "gpupref" => {
             let name = exe.display().to_string();
             let current = reg_value(GPU_PREFS_KEY, &name).unwrap_or_default();
             let value = high_performance_value(&current);
-            run("reg.exe", &["add", GPU_PREFS_KEY, "/v", &name, "/t", "REG_SZ", "/d", &value, "/f"])
-                .ok_or("Windows refused the GPU preference.")?;
+            if !set_reg_string(GPU_PREFS_KEY, &name, &value) { return Err("Windows refused the GPU preference.".into()); }
             Ok("larp.exe now runs on the High performance GPU.".into())
         }
         "nvheap" | "nvcache" => {
