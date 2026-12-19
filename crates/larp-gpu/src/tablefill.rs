@@ -227,6 +227,52 @@ mod layout_tests {
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
     }
+
+    /// A layout with no runs of entries names none: the decode leaves `out`
+    /// untouched and still says the table's size, so a build of an empty
+    /// table names the null slot at every place the stage reads.
+    #[test]
+    fn empty_layout_names_no_entries_and_keeps_the_count() {
+        let mut layout = [0u8; 32];
+        layout[8] = 5;
+        let mut out = vec![99];
+        assert_eq!(entries(Described::Transient(layout.as_ptr() as u64), &mut out), Some(5));
+        assert_eq!(out, [99]);
+    }
+
+    /// The three classes decode in their layout order, each entry's class at
+    /// [`CLASS_SHIFT`] and its index in the low bits, for a run of several
+    /// entries in one class.
+    #[test]
+    fn classes_decode_in_layout_order() {
+        let srv = SRV << CLASS_SHIFT;
+        let cbv = CBV << CLASS_SHIFT;
+        // SRV run 2, UAV run 0, CBV run 2: indices 1,2 then 3,4.
+        let mut layout = [0u8; 48];
+        layout[8] = 8;
+        layout[11] = 2;
+        layout[15] = 2;
+        for (at, index) in [(24u8, 1u8), (28, 2), (32, 3), (36, 4)] {
+            layout[at as usize + 2] = index;
+        }
+        let mut out = Vec::new();
+        assert_eq!(entries(Described::Transient(layout.as_ptr() as u64), &mut out), Some(8));
+        assert_eq!(out, [1 | srv, 2 | srv, 3 | cbv, 4 | cbv]);
+    }
+
+    /// A fill's note is taken by the bind of that very address, once; a fill
+    /// with no layout is no table, and the note is per thread.
+    #[test]
+    fn filled_note_is_taken_by_the_matching_bind_once() {
+        let layout = [0u8; 16];
+        let at = layout.as_ptr() as u64;
+        filled(0x1000, at);
+        assert_eq!(noted(0x1000), Some(at));
+        assert_eq!(noted(0x1000), None, "the note is taken");
+        assert_eq!(noted(0x2000), None, "another table has no note");
+        filled(0x2000, 0);
+        assert_eq!(noted(0x2000), None, "a layout of 0 is no table");
+    }
 }
 
 /// The front end's place of the title's array of persistent table objects

@@ -1301,7 +1301,7 @@ impl SlotTable {
 /// with a view of the entry's record made in it, a single slot with the
 /// null view made for a view staging refused, the place of a constant
 /// view's constants or of a view's bytes ([`bytes_word`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Own {
     None = 0,
@@ -6641,13 +6641,16 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match record.and_then(|raw| bytes_word_from(list, host, raw)) {
+                // The record's staging, decoded once: for the bytes' place,
+                // and (a stage reads nothing of the bytes) for the walk.
+                let staged = record.and_then(crate::descriptor::staged_record_from);
+                let entry = match staged.as_ref().and_then(|r| bytes_word_record(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, record, entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, record, staged, entry_kind(e), reads.has(k), kept)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6703,8 +6706,9 @@ impl State {
                 };
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
                 let raw = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let staged = raw.and_then(crate::descriptor::staged_record_from);
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, raw, entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, raw, staged, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -6760,8 +6764,10 @@ impl State {
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
+            let raw = built.records[i];
+            let word = built.words[k as usize];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, staged_here, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, staged_here, raw, word, entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -6817,10 +6823,11 @@ impl State {
         } else {
             title.map(|_| unsafe { (handle as *const [u64; 4]).read_unaligned() })
         };
+        let staged = raw.and_then(crate::descriptor::staged_record_from);
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, raw, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, raw, staged, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6832,7 +6839,7 @@ impl State {
         // frame began, or the set was full): a build makes the view again
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
-        let record = raw.and_then(crate::descriptor::staged_record_from);
+        let record = staged;
         if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
@@ -6855,27 +6862,34 @@ impl State {
 
     /// The memory of a list's entry made readable for a stage that reads
     /// it, at a bind after the one that took its slot: `word` is the list's
-    /// word for the record at `handle`, an entry its layout names as `kind`,
-    /// and stands ([`Built`]). Whether nothing is owed at its next read, and
+    /// word for the entry's record, which its layout names as `kind`, and
+    /// stands ([`Built`]). Whether nothing is owed at its next read, and
     /// for how long: the list's bits say its staged slot is ready
     /// ([`Seen`]), or `readable` gave a steady answer. The view is the one
     /// the record names, found with nothing taken or made: a staged view at
     /// the slot the record gives with one load (`stage::quick`), else the
-    /// record's own view. `title`: as for [`State::list_entry`].
+    /// record's own view. `raw`: the entry's 32-byte record, read at the
+    /// build ([`Built::records`]); none past the heap's end, as for
+    /// [`State::list_entry`]'s `title`. A list that stands does so under the
+    /// counts that say its records did not change ([`Built`]), so the build's
+    /// read stands in place of a fresh read of the heap (the stripe protocol
+    /// of `read_record`): the record's slot, if moved, was taken again
+    /// before this (`stage::moved`), and a persistent table written again
+    /// was built again (`tablefill::writes`).
     fn read_entry(
         &mut self,
         list: &HostList,
         staged_here: Option<(u32, u32)>,
-        title: Option<u32>,
+        raw: Option<[u64; 4]>,
         word: u32,
-        handle: u64,
         kind: ResourceType,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
-        if title.is_none() {
-            return Some(Lasts::List);
-        }
-        if let Some(r) = crate::descriptor::staged_record(handle) {
+        let raw = match raw {
+            Some(raw) => raw,
+            None => return Some(Lasts::List),
+        };
+        if let Some(r) = crate::descriptor::staged_record_from(raw) {
             if let Some(region) = staged_here
                 && let Some((_e, lasts)) = self.staged_memo.read_again(
                     StagedMemo::key(&r),
@@ -6920,7 +6934,7 @@ impl State {
                 }
             }
         }
-        match crate::descriptor::view(handle) {
+        match crate::descriptor::view_from(raw) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
@@ -7109,6 +7123,7 @@ impl State {
         heap_key: usize,
         staged_here: Option<(u32, u32)>,
         raw: Option<[u64; 4]>,
+        staged: Option<crate::descriptor::Record>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -7140,7 +7155,7 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = raw.and_then(crate::descriptor::staged_record_from);
+        let record = staged;
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if let Some(region) = staged_here
@@ -8524,11 +8539,6 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     bytes_word_record(list, host, &r)
 }
 
-fn bytes_word_from(list: &HostList, host: &crate::descriptor::host::HostHeap, raw: [u64; 4]) -> Option<u32> {
-    let r = crate::descriptor::staged_record_from(raw)?;
-    bytes_word_record(list, host, &r)
-}
-
 fn bytes_word_record(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
@@ -9276,6 +9286,89 @@ mod tests {
         assert!(!names_the_same(&entries, &entries[..2], 3));
         let other = [1u32, 2, 3 ^ crate::tablefill::INDEX];
         assert!(!names_the_same(&entries, &other, 3));
+    }
+
+    /// A carry builds from the list before only when the layout names the
+    /// same entries in the same order: a moved index or a changed class is a
+    /// miss, so the entry is found anew and never carried with the wrong
+    /// slot's word.
+    #[test]
+    fn carry_forward_is_a_hit_only_for_the_same_indices_and_classes() {
+        let srv = crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT;
+        let uav = crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT;
+        let cbv = crate::tablefill::CBV << crate::tablefill::CLASS_SHIFT;
+        let entries = [1 | srv, 2 | uav, 3 | cbv];
+        assert!(names_the_same(&entries, &entries, 3));
+        // A moved index (same class) misses.
+        let moved_index = [1 | srv, 4 | uav, 3 | cbv];
+        assert!(!names_the_same(&entries, &moved_index, 3));
+        // A changed class (same index) misses.
+        let changed_class = [1 | srv, 2 | srv, 3 | cbv];
+        assert!(!names_the_same(&entries, &changed_class, 3));
+        // A reordered run misses.
+        let reordered = [2 | uav, 1 | srv, 3 | cbv];
+        assert!(!names_the_same(&entries, &reordered, 3));
+    }
+
+    /// The entry's bit fields (index, class, own, owes, lasts) survive a
+    /// walk and are read back whole, whatever the values: the carry-forward
+    /// and the buffer-object write lock (`Lasts::Opening`) are packed in the
+    /// same word as the index and never clobber it.
+    #[test]
+    fn entry_bits_round_trip_index_own_lasts_and_owed() {
+        let srv = crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT;
+        let base = 7 | srv;
+        for own in [Own::None, Own::View, Own::Refused, Own::Place] {
+            for lasts in [Lasts::Counts, Lasts::Opening, Lasts::List] {
+                for owed in [false, true] {
+                    let packed = walked(base, &Entry { word: 0xdead, owed, lasts, own });
+                    assert_eq!(packed & crate::tablefill::INDEX, 7, "index survives {own:?} {lasts:?} {owed}");
+                    assert_eq!(packed >> crate::tablefill::CLASS_SHIFT & 3, crate::tablefill::SRV, "class survives");
+                    assert_eq!(Own::of(packed), own, "own round-trips");
+                    assert_eq!(Lasts::of(packed), lasts, "lasts round-trips (the write lock's class)");
+                    assert_eq!(packed & OWED != 0, owed, "owed round-trips");
+                }
+            }
+        }
+    }
+
+    /// `owe` rebuilds the owed bits from the entries alone, so the work loop
+    /// reads exactly the owed entries the stage names, and none past the
+    /// table's end.
+    #[test]
+    fn owe_sets_a_bit_for_each_owed_entry_and_none_elsewhere() {
+        let mut b = Built::default();
+        b.words.resize(130, 0);
+        b.entries = vec![0 | OWED, 1, 2 | OWED, 65 | OWED, 129 | OWED];
+        b.owe();
+        assert_eq!(b.owed, 4);
+        assert!(b.owes(0));
+        assert!(!b.owes(1));
+        assert!(b.owes(2));
+        assert!(b.owes(65));
+        assert!(b.owes(129));
+        assert!(!b.owes(130));
+        assert!(!b.owes(999), "an entry past the table's slots is not owed");
+        // Clearing one owed entry's bit leaves the count and bits consistent.
+        b.owing[2 / 64] &= !(1 << (2 % 64));
+        b.owed -= 1;
+        assert!(!b.owes(2));
+    }
+
+    /// A recycled list must never stand as the one it was: `reuse` drops its
+    /// made and prior flags and owed count, so its next bind builds it whole
+    /// instead of reading entries another table wrote.
+    #[test]
+    fn a_recycled_built_does_not_stand_or_carry() {
+        let mut b = Built { made: true, prior: true, owed: 3, ..Default::default() };
+        b.entries = vec![1, 2, 3];
+        b.words = vec![0, 0, 0];
+        b.reuse();
+        assert!(!b.made);
+        assert!(!b.prior);
+        assert_eq!(b.owed, 0);
+        assert!(b.entries.is_empty());
+        assert!(b.words.is_empty());
     }
 
     #[test]
