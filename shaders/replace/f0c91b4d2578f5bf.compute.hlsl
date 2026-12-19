@@ -875,11 +875,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         saturate(0.909090877f * (specRough0 + 0.100000001f)),
         specRough0);
 
-    float4 cb736 = asfloat(cb5504.Load4(min(cb5504Base + 736u, RAW_MAX_OFFSET)));
-    float2 rc = isType2 ? cb736.zw : cb736.xy;
-    float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
-
-    float4 rtCurve = asfloat(cb5504.Load4(min(cb5504Base + ((lobe0 == 3u) ? 192u : 304u), RAW_MAX_OFFSET)));
     uint rtEnable = cb5504.Load(min(cb5504Base + 508u, RAW_MAX_OFFSET)); // +496 .w
 
     // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
@@ -913,6 +908,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
             if (needEval)
             {
+                float4 cb736 = asfloat(cb5504.Load4(min(cb5504Base + 736u, RAW_MAX_OFFSET)));
+                float2 rc = isType2 ? cb736.zw : cb736.xy;
+                float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
+                float4 rtCurve = asfloat(cb5504.Load4(min(cb5504Base + ((lobe0 == 3u) ? 192u : 304u), RAW_MAX_OFFSET)));
+
                 if (!((gbufType == 6u) && eval_planar_frustum(envBuf, envBase, farPlane, nearPlane, depth, ray)))
                 {
                     rtFlag = eval_rt_stochastic(

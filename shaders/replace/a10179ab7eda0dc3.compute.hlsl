@@ -1244,12 +1244,12 @@ void light_one(uint L)
     if ((r18 & 0x20000u) == 0u) {
         P float en = 1.0f;                                        // v120
         if ((raw_u(a1e0, 0x70cu) & 0x200000u) != 0u) {
-            uint f = raw_u(a200, b16 + 8u);
+            uint f = r18;
             bool b22 = ((f >> 22u) & 1u) == 1u;
             bool n23 = (f & 0x800000u) == 0u;
             en = (n23 && b22) ? 0.0f : 1.0f;                      // 0x3128
         }
-        uint f = raw_u(a200, b16 + 8u);
+        uint f = r18;
         P float e94 = lmul(en, K.bitf);                           // 0x313c
         e94 = ((f >> 20u) & 1u) == 1u ? e94 : en;                 // 0x3164
         P float e90 = lmul(e94, K.bitn);                          // 0x3174
@@ -1273,19 +1273,20 @@ void light_one(uint L)
                 } while (kk < n);
             }
             P float om = 1.0f - occ;
-            occ = ((raw_u(a200, b16 + 8u) >> 27u) & 1u) == 1u ? om : occ;
+            occ = ((r18 >> 27u) & 1u) == 1u ? om : occ;
             e90 = lmul(occ, e90);
         }
-        inten = mad(h_lo((raw_u(a200, b16) >> 17u) & 0x7fe0u), e90, 0.0f);
+        inten = mad(h_lo((r10 >> 17u) & 0x7fe0u), e90, 0.0f);
     }
 
-    uint type = raw_u(a200, b16 + 8u) >> 30u;
+    uint type = r18 >> 30u;
     if (!(inten < 0.0f || inten > 0.0f)) return;                  // v_cmpx_lg 0, v124
 
     // The light's own shadow.
-    uint si = (raw_u(a200, b16) >> 9u) & 0x1ffu;
+    uint si = (r10 >> 9u) & 0x1ffu;
     P float shd = 1.0f;
     uint off60 = base + 0x60u;
+    uint w60 = raw_u(a200, off60);
     if (si != 0x1ffu) {
         Raw a0 = rA_0;
         Raw a180 = rA_180;
@@ -1352,11 +1353,10 @@ void light_one(uint L)
         }
         P float s = shd + -1.0f;
         s = lmul(asfloat(0x3b808081u), s);
-        shd = mad(s, ubyte(raw_u(a200, off60), 3u), 1.0f);
+        shd = mad(s, ubyte(w60, 3u), 1.0f);
     }
     P float s2 = shd + -1.0f;
     s2 = lmul(asfloat(0x3b808081u), s2);
-    uint w60 = raw_u(a200, off60);
     shd = mad(s2, ubyte(w60, 3u), 1.0f);
     P float str = lmul(shd, inten);
     if (!(str < 0.0f || str > 0.0f)) return;
@@ -1376,7 +1376,7 @@ void light_one(uint L)
     float h3c = h_lo(w3c);
     P float hh = mad(h_lo(r2c), h_lo(r2c), 0.0f);
     uint proj = w4c & 0xffffffu;
-    P float lod = float((raw_u(a200, b16) >> 18u) & 15u);
+    P float lod = float((r10 >> 18u) & 15u);
     P float g78x = h_lo(w78);
     P float g78y = h_hi(w78);
     float3 gc = 1.0f;
@@ -1859,7 +1859,7 @@ void light_one(uint L)
     P float pzm = -1.0f + pc.z;
     P float kp = lmul(asfloat(0x3b808081u), float((w54u >> 9u) & 0xffu));
     P float3 pw = float3(mad(kp, pxm, 1.0f), mad(kp, pym, 1.0f), mad(kp, pzm, 1.0f));
-    uint ci = (raw_u(a200, b16) & 0x1ffu) << 4u;                  // 0x4564, 0x4568
+    uint ci = (r10 & 0x1ffu) << 4u;                              // 0x4564, 0x4568
     float4 c4 = float4(raw_f(a240, ci), raw_f(a240, ci + 4u), raw_f(a240, ci + 8u), raw_f(a240, ci + 12u));
     P float3 col = float3(lmul(c4.x, c4.w), lmul(c4.y, c4.w), lmul(c4.z, c4.w));   // 0x4578-0x4588
     if (gobo != 0u) {
@@ -1878,7 +1878,7 @@ void light_one(uint L)
         gc = float3(mad(gt, ogx, gc.x), mad(gt, ogy, gc.y), mad(gt, ogz, gc.z));
         col = float3(lmul(gc.x, col.x), lmul(gc.y, col.y), lmul(gc.z, col.z));
     }
-    bool b18 = ((raw_u(a200, b16 + 8u) >> 18u) & 1u) == 1u;       // 0x464c-0x4658
+    bool b18 = ((r18 >> 18u) & 1u) == 1u;                        // 0x464c-0x4658
     bool wet = 0.0f < dep;                                        // 0x2e24 s14
     P float pl = dl;                                              // v116
     if (wet) {
