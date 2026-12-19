@@ -415,9 +415,6 @@ pub(crate) fn load() {
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed; entries whose \
              shaders' replacements changed are described again"
         );
-        if mode == Mode::On {
-            super::make::warm_manifest_loaded();
-        }
     } else {
         tracing::info!(file = found, replacements = scope, ?mode, ms, "pipeline warm manifest: no entries");
     }
