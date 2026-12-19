@@ -2686,4 +2686,85 @@ mod tests {
         CEILING.store(0, Relaxed);
         set_pause_address(0);
     }
+
+    #[test]
+    fn small_page_bitmap_finds_the_longest_free_run() {
+        assert_eq!(longest_free(0), (0, 16));
+        assert_eq!(longest_free(0xFFFF), (0, 0));
+        // Bit 0 used: slots 1..15 are one run of 15.
+        assert_eq!(longest_free(0x0001), (1, 15));
+        // Bits 1 and 2 used: a run of 1 at slot 0, a run of 13 from slot 3.
+        assert_eq!(longest_free(0b0110), (3, 13));
+        // Bit 15 used: slots 0..14 are one run of 15.
+        assert_eq!(longest_free(0x8000), (0, 15));
+    }
+
+    #[test]
+    fn small_page_first_fit_takes_the_first_run_of_n_free_slots() {
+        assert_eq!(first_fit(0, 1), Some(0));
+        assert_eq!(first_fit(0, 16), Some(0));
+        assert_eq!(first_fit(0x0001, 1), Some(1));
+        assert_eq!(first_fit(0x0001, 15), Some(1));
+        assert_eq!(first_fit(0x0001, 16), None);
+        assert_eq!(first_fit(0xFFFF, 1), None);
+        assert_eq!(first_fit(0b0110, 2), Some(3));
+    }
+
+    #[test]
+    fn page_arithmetic_rounds_and_orders_chunks_without_wrapping() {
+        // order_for: the power-of-two page count that holds `bytes`.
+        assert_eq!(order_for(0), 0);
+        assert_eq!(order_for(1), 0);
+        assert_eq!(order_for(PAGE as u64), 0);
+        assert_eq!(order_for(PAGE as u64 + 1), 1);
+        assert_eq!(order_for(16 * PAGE as u64), 4);
+        assert_eq!(order_for(16 * PAGE as u64 + 1), 5);
+        // round64k: whole 64 KiB pages, None where the rounding wraps (#1689).
+        assert_eq!(round64k(0), Some(0));
+        assert_eq!(round64k(1), Some(0x1_0000));
+        assert_eq!(round64k(PAGE as u64 - 1), Some(PAGE as u64));
+        assert_eq!(round64k(PAGE as u64), Some(PAGE as u64));
+        assert_eq!(round64k(u64::MAX), None);
+        // slots_for: a small chunk's 4 KiB slots, one at least, sixteen at most.
+        assert_eq!(slots_for(0), 1);
+        assert_eq!(slots_for(1), 1);
+        assert_eq!(slots_for(SLOT as u64), 1);
+        assert_eq!(slots_for(SLOT as u64 + 1), 2);
+        assert_eq!(slots_for(15 * SLOT as u64), 15);
+        assert_eq!(slots_for(15 * SLOT as u64 + 1), 16);
+        assert_eq!(slots_for(u64::MAX), 16);
+    }
+
+    #[test]
+    fn resolution_pixels_parse_width_x_height_and_reject_garbage() {
+        assert_eq!(parse_resolution_pixels("3840x2160"), Some(8_294_400));
+        assert_eq!(parse_resolution_pixels("1920X1080"), Some(2_073_600));
+        assert_eq!(parse_resolution_pixels(" 2560 x 1440 "), Some(3_686_400));
+        assert_eq!(parse_resolution_pixels(""), None);
+        assert_eq!(parse_resolution_pixels("junk"), None);
+        assert_eq!(parse_resolution_pixels("0x0"), None);
+        assert_eq!(parse_resolution_pixels("1920x0"), None);
+        assert_eq!(parse_resolution_pixels("x720"), None);
+        assert_eq!(parse_resolution_pixels("1280x"), None);
+        // An enormous but parseable resolution saturates, never wraps.
+        assert_eq!(parse_resolution_pixels("4294967296x4294967296"), Some(u64::MAX));
+    }
+
+    #[test]
+    fn the_buddy_allocator_hands_out_lowest_first_and_coalesces() {
+        let mut b = Buddy::new(16);
+        // Two order-2 blocks: pages 0 and 4, from splitting the order-4 block.
+        assert_eq!(b.take(2), Some(0));
+        assert_eq!(b.take(2), Some(4));
+        // Giving both back, in either order, coalesces to one order-4 block.
+        b.give(4, 2);
+        b.give(0, 2);
+        assert_eq!(b.take(4), Some(0));
+        // A single page is exhausted after one order-0 hand-out.
+        let mut one = Buddy::new(1);
+        assert_eq!(one.take(0), Some(0));
+        assert_eq!(one.take(0), None);
+        one.give(0, 0);
+        assert_eq!(one.take(0), Some(0));
+    }
 }
