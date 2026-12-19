@@ -4,6 +4,8 @@ param(
     [switch]$Intro,
     [switch]$SeriesS,
     [switch]$Profile,
+    [switch]$AsyncCompute,
+    [string]$Vrs,
     # Prepare Shaders: a LARP_PRELOAD=1 session with the same profile, catalog,
     # cache and adapter as Play; compiles every catalog pipeline to its blob, then exits.
     [switch]$Preload,
@@ -255,6 +257,8 @@ if ($opt['renodx_hdr'] -and $opt['renodx_hdr'] -ne 'off') {
 if ($opt['alias_share'] -eq 'off') { $env:LARP_ALIAS_SHARE = '0' } elseif ($opt['alias_share'] -eq 'on') { $env:LARP_ALIAS_SHARE = '1' } elseif ($opt['alias_share'] -ne 'default') { throw "${ini}: alias_share must be default, on or off" }
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($Profile) { $env:LARP_CARD_TIMES = '1' }
+if ($AsyncCompute) { $env:LARP_ASYNC_COMPUTE = '1' }
+if ($Vrs) { $env:LARP_VRS = $Vrs }
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }
 if ($opt['audio_gain'] -ne 'default') { $env:LARP_DSP_GAIN = $opt['audio_gain'] }
 if ($opt['audio_lock'] -eq 'on') { $env:LARP_AUDIO_LOCK = '1' }
