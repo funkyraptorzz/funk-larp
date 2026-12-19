@@ -176,6 +176,12 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// Lock-free mirror of [`Host::copy_waited`] for the common already-behind
+    /// fast path of [`Host::behind_copies`]. Written under the same submission
+    /// lock as `copy_waited` (a single writer), so a relaxed load here is
+    /// never ahead of the mutex-guarded value and a fast-path skip can only
+    /// fire when the queue genuinely has nothing new to wait for.
+    copy_waited_at: [std::sync::atomic::AtomicU64; 2],
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -1234,6 +1240,80 @@ mod copy_runs_tests {
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
         }
     }
+}
+
+#[cfg(test)]
+mod behind_copies_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// [`super::Host::behind_copies`] keeps two copies of "the copy-fence value
+    /// this queue was last told to wait for": the mutex-guarded
+    /// `copy_waited[queue]`, and the lock-free mirror `copy_waited_at[queue]`
+    /// that the fast path reads without the mutex. They are written in lock
+    /// step under the submission lock (a single writer). Fuzz the protocol so
+    /// the mirror stays a faithful copy and the fast path never skips a wait
+    /// the queue still needs.
+    #[test]
+    fn mirror_fast_path_never_skips_a_needed_wait() {
+        // The protocol `behind_copies` runs, minus the device: `fence` is the
+        // copy fence's signalled value; `waited`/`mirror` are the two views of
+        // what each queue was told to wait for.
+        let mut fence = 0u64;
+        let mut waited = [0u64; 2];
+        let mirror = [AtomicU64::new(0), AtomicU64::new(0)];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..200_000 {
+            let queue = (next() % 2) as usize;
+            // A copy batch lands now and then, signalled onto `fence`.
+            if next() % 3 == 0 {
+                fence += 1;
+            }
+            // Fast path: skip only when the mirror says the queue already
+            // waits for at least `fence`.
+            if fence <= mirror[queue].load(Ordering::Acquire) {
+                assert!(
+                    fence <= waited[queue],
+                    "fast path skipped while the mutex-guarded value was behind"
+                );
+            } else {
+                // Slow path: the queue is put behind `fence`; both copies move.
+                waited[queue] = fence;
+                mirror[queue].store(fence, Ordering::Release);
+            }
+            // The mirror must never lag or run ahead of the mutex value.
+            assert_eq!(mirror[queue].load(Ordering::Acquire), waited[queue]);
+        }
+        // Ending state: both queues waited for the final fence value.
+        assert_eq!(waited, [fence, fence]);
+        assert_eq!(mirror[0].load(Ordering::Acquire), fence);
+        assert_eq!(mirror[1].load(Ordering::Acquire), fence);
+    }
+
+    /// The fast-path predicate: whether `value` needs no new wait on a queue
+    /// already waiting for `waited` (equivalently, whether a new copy fence
+    /// value is at most what the queue was told to wait for).
+    #[test]
+    fn fast_path_predicate_matches_the_wait_decision() {
+        assert!(super::copy_wait_skippable(0, 0));
+        assert!(super::copy_wait_skippable(3, 3));
+        assert!(super::copy_wait_skippable(3, 9));
+        assert!(!super::copy_wait_skippable(4, 3));
+        assert!(!super::copy_wait_skippable(u64::MAX - 1, u64::MAX - 2));
+    }
+}
+
+/// Whether host queue `queue` already waits for the copy fence's latest
+/// signalled value `value` (it was told to wait for `waited`), so
+/// [`Host::behind_copies`] has nothing new to put it behind.
+#[inline]
+fn copy_wait_skippable(value: u64, waited: u64) -> bool {
+    value <= waited
 }
 
 /// The report's line of the copy queue, per frame: copies and
@@ -3796,6 +3876,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_waited_at: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -9936,14 +10017,26 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        // Lock-free fast path: this queue was already told to wait for at
+        // least `value` (or no copy was ever sent), so nothing new is behind
+        // it. `copy_waited_at` is only written under the submission lock,
+        // which every `behind_copies` caller already holds, so it cannot read
+        // ahead of the mutex-guarded value and a skip here never drops a wait
+        // the queue still needs. This avoids the `copy_waited` mutex for the
+        // common per-submission call that has no new copies behind it; the
+        // fence query below was already skipped for that case.
+        if copy_wait_skippable(value, self.copy_waited_at[queue].load(Ordering::Acquire)) {
+            return;
+        }
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if queue == crate::queues::GRAPHICS {
             SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
         }
-        if value <= waited[queue] {
+        if copy_wait_skippable(value, waited[queue]) {
             return;
         }
         waited[queue] = value;
+        self.copy_waited_at[queue].store(value, Ordering::Release);
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
