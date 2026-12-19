@@ -1,7 +1,6 @@
 # Credits & Attribution (funk-larp)
 
 **funk-larp** is a modified fork of **larp**, released under the **GNU General Public License v3.0 or later** (`LICENSE`).
-**No copyrighted game files, game code, or game assets are included in this repository or its releases.**
 
 FUNK stands on the shoulders of an extraordinary open-source community. Every upstream project and contributor whose code or ideas are included is credited below:
 

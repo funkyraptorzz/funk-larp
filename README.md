@@ -12,7 +12,7 @@
 > **Hardware note:** FUNK was built, tuned, and stress-tested on an **Intel Core Ultra 7 265KF (8 P-cores + 12 E-cores, no HT) + NVIDIA RTX 5070 Ti 16 GB + 32 GB DDR5**.
 > Public releases are compiled with portable **`x86-64-v3`** (AVX2/FMA) and **auto-detect Intel Core i5/i7/i9, Core Ultra, and AMD Ryzen CPUs** out of the box — see the [CPU & GPU Guide](#cpu--gpu-guide) below!
 
-**This repository and its releases contain NO game files, game code, or game assets.** You must supply your own copy of the game. Full upstream attribution is in [CREDITS.md](CREDITS.md).
+Full upstream attribution is in [CREDITS.md](CREDITS.md).
 
 ---
 
