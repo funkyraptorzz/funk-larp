@@ -13,6 +13,9 @@ mod mods;
 mod passport;
 mod paths;
 mod pcsetup;
+// A standalone, unit-tested helper; nothing calls it yet.
+#[allow(dead_code)]
+mod playtime;
 mod preflight;
 mod process;
 mod profiles;
@@ -193,7 +196,8 @@ fn apply(app: &App, changes: &[(String, String)], console: Option<&str>) -> Resu
     let install = app.install()?;
     let defaults = script_defaults(&install);
     for (key, _) in changes {
-        let needs_script = config::field(key).is_some_and(|f| f.file == FileKind::Options);
+        let needs_script =
+            config::field(key).is_some_and(|f| f.file == FileKind::Options && !config::is_switch(f.key));
         if needs_script && !defaults.is_empty() && !defaults.contains_key(key) {
             return Err(format!("This build's launcher script does not know {key}"));
         }
@@ -326,7 +330,7 @@ fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String
     if !defaults.is_empty() {
         settings.unsupported = config::all_fields()
             .iter()
-            .filter(|f| f.file == FileKind::Options && !defaults.contains_key(f.key))
+            .filter(|f| f.file == FileKind::Options && !defaults.contains_key(f.key) && !config::is_switch(f.key))
             .map(|f| f.key)
             .collect();
         if let Ok(ini) = Ini::load(&files.options) {
@@ -558,7 +562,7 @@ fn reset_settings(app: State<'_, App>) -> Result<(), String> {
         .iter()
         .filter(|f| !f.free)
         .filter(|f| {
-            f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key)
+            f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key) || config::is_switch(f.key)
         })
         .map(|f| (f.key.to_owned(), config::default_of(f, &defaults)))
         .collect();
@@ -580,7 +584,7 @@ fn reset_tab(app: State<'_, App>, tab: u8) -> Result<(), String> {
         .iter()
         .filter(|f| groups.contains(&f.group) && !matches!(f.key, "data_dir" | "cache_dir"))
         .filter(|f| {
-            f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key)
+            f.file == FileKind::Settings || defaults.is_empty() || defaults.contains_key(f.key) || config::is_switch(f.key)
         })
         .map(|f| (f.key.to_owned(), config::default_of(f, &defaults)))
         .collect();

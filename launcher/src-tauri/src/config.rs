@@ -474,6 +474,23 @@ pub const VODKA_FIELDS: &[Field] = &[
     opt(4, "lazy_pipelines", "Lazy pipeline compilation", "Compile pipelines when first drawn instead of during preparation.", TOGGLE, "off"),
 ];
 
+/// `options.ini` keys the launch script takes as command-line switches
+/// (`-AsyncCompute`, `-Vrs`) instead of `$opt` table entries, so
+/// `script_defaults` never lists them. `async_compute` is opt-in off (the
+/// script passes `-AsyncCompute` to set `LARP_ASYNC_COMPUTE=1`); `vrs` picks
+/// a Tier 1 per-draw shading rate (`LARP_VRS`, `off` by default).
+#[rustfmt::skip]
+pub const SWITCH_FIELDS: &[Field] = &[
+    opt(4, "async_compute", "Async compute", "Run the title's compute queues on a true D3D12 compute queue so they overlap its graphics work. Off (default) is measured faster on most cards.", TOGGLE, "off"),
+    opt(4, "vrs", "Variable-rate shading", "Coarsen the shading rate of depth-tested colour passes (Tier 1 per-draw). Off keeps every pixel shaded.", &["off", "1x2", "2x1", "2x2"], "off"),
+];
+
+/// Whether an `options.ini` key reaches the game as a launch-script switch
+/// (`SWITCH_FIELDS`) rather than an `$opt` table entry.
+pub fn is_switch(key: &str) -> bool {
+    SWITCH_FIELDS.iter().any(|f| f.key == key)
+}
+
 /// Every field the launcher can edit: the hand-written ones, then the
 /// engine's own settings that none of them covers.
 pub fn all_fields() -> &'static [Field] {
@@ -484,12 +501,14 @@ pub fn all_fields() -> &'static [Field] {
             .chain(VODKA_FIELDS)
             .chain(EXTRA_FIELDS)
             .chain(LEGACY_FIELDS)
+            .chain(SWITCH_FIELDS)
             .map(|f| f.key)
             .collect();
         let mut all = FIELDS.to_vec();
         all.extend_from_slice(VODKA_FIELDS);
         all.extend_from_slice(EXTRA_FIELDS);
         all.extend_from_slice(LEGACY_FIELDS);
+        all.extend_from_slice(SWITCH_FIELDS);
         all.extend(crate::advanced::engine_fields(&taken));
         all
     })
@@ -1171,6 +1190,29 @@ mod tests {
             assert!(!accepts(f, "bogus"), "{key}");
         }
         assert!(script.contains("$env:LARP_WARM = 'all'"));
+    }
+
+    #[test]
+    fn async_compute_and_vrs_are_options_passed_as_script_switches() {
+        for key in ["async_compute", "vrs"] {
+            let f = field(key).unwrap();
+            assert_eq!(f.file, FileKind::Options, "{key}");
+            assert!(is_switch(key), "{key}");
+            assert!(accepts(f, f.default), "{key}");
+        }
+        let ac = field("async_compute").unwrap();
+        assert_eq!(ac.values, ["off", "on"]);
+        assert_eq!(ac.default, "off");
+        assert!(!accepts(ac, "maybe"));
+        let vrs = field("vrs").unwrap();
+        assert_eq!(vrs.values, ["off", "1x2", "2x1", "2x2"]);
+        assert_eq!(vrs.default, "off");
+        assert!(accepts(vrs, "2x2"));
+        assert!(!accepts(vrs, "3x3"));
+        // They are `param()` switches, never `$opt` table entries.
+        let defaults = script_defaults(include_str!("../../../scripts/launch-funk.ps1"));
+        assert!(!defaults.contains_key("async_compute"));
+        assert!(!defaults.contains_key("vrs"));
     }
 
     #[test]

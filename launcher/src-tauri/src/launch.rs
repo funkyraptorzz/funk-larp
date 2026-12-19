@@ -46,6 +46,49 @@ pub fn script_args(values: &BTreeMap<String, String>) -> Result<Vec<String>, Str
     Ok(args)
 }
 
+/// `-AsyncCompute` and `-Vrs <rate>` when the launcher has them set, but only
+/// when the install's script has those switches; each value is validated the
+/// same way `script_args` validates the others.
+pub fn switch_args(values: &BTreeMap<String, String>, script: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    if let Some(value) = values.get("async_compute").filter(|v| *v != "off") {
+        require_switch(script, "AsyncCompute")?;
+        let field = config::field("async_compute").ok_or("Unknown setting")?;
+        if !config::accepts(field, value) {
+            return Err(format!("options.ini has an unsupported value: async_compute = {value}"));
+        }
+        args.push("-AsyncCompute".into());
+    }
+    if let Some(rate) = values.get("vrs").filter(|v| *v != "off") {
+        require_switch(script, "Vrs")?;
+        let field = config::field("vrs").ok_or("Unknown setting")?;
+        if !config::accepts(field, rate) {
+            return Err(format!("options.ini has an unsupported value: vrs = {rate}"));
+        }
+        args.push("-Vrs".into());
+        args.push(rate.clone());
+    }
+    Ok(args)
+}
+
+fn require_switch(script: &str, name: &str) -> Result<(), String> {
+    if script_has_switch(script, name) {
+        Ok(())
+    } else {
+        Err(format!("This build's launch-funk.ps1 has no -{name} switch. Update the build."))
+    }
+}
+
+/// Whether an install's `launch-funk.ps1` has a `param()` switch of the name:
+/// a `[switch]$Name` or `[string]$Name` parameter line.
+pub fn script_has_switch(script: &str, name: &str) -> bool {
+    script.lines().any(|l| {
+        let t = l.trim().trim_end_matches(',');
+        t.eq_ignore_ascii_case(&format!("[switch]${name}"))
+            || t.eq_ignore_ascii_case(&format!("[string]${name}"))
+    })
+}
+
 /// What stops a launch, if anything.
 pub fn check_game(install: &Install) -> Result<PathBuf, String> {
     let script = install.bin().join("launch-funk.ps1");
@@ -99,7 +142,10 @@ fn command_text(script: &Path, args: &[String]) -> String {
 
 pub fn start(install: &Install, values: &BTreeMap<String, String>) -> Result<Child, String> {
     let script = check_game(install)?;
-    let text = command_text(&script, &script_args(values)?);
+    let script_text = fs::read_to_string(&script).unwrap_or_default();
+    let mut args = script_args(values)?;
+    args.extend(switch_args(values, &script_text)?);
+    let text = command_text(&script, &args);
     let mut command = Command::new("powershell.exe");
     command
         .args([
@@ -175,6 +221,7 @@ pub fn preload(install: &Install, console: &str, values: &BTreeMap<String, Strin
     }
     let mut args = console_args(console)?;
     args.extend(script_args(values)?);
+    args.extend(switch_args(values, &text)?);
     args.push("-Preload".into());
     let mut command = Command::new("powershell.exe");
     command
@@ -286,6 +333,34 @@ mod tests {
         assert_eq!(console_args("series-s").unwrap(), ["-SeriesS"]);
         assert!(console_args("series-x").unwrap().is_empty());
         assert!(console_args("series-z").is_err());
+    }
+
+    #[test]
+    fn async_compute_and_vrs_switches_are_passed_when_the_script_has_them() {
+        let script = "param(\n    [switch]$SeriesS,\n    [switch]$AsyncCompute,\n    [string]$Vrs,\n)\n";
+        assert!(script_has_switch(script, "AsyncCompute"));
+        assert!(script_has_switch(script, "Vrs"));
+        assert!(!script_has_switch(script, "Preload"));
+
+        assert_eq!(
+            switch_args(&values(&[("async_compute", "off"), ("vrs", "off")]), script).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            switch_args(&values(&[("async_compute", "on"), ("vrs", "2x2")]), script).unwrap(),
+            ["-AsyncCompute", "-Vrs", "2x2"]
+        );
+        assert_eq!(
+            switch_args(&values(&[("vrs", "1x2")]), script).unwrap(),
+            ["-Vrs", "1x2"]
+        );
+        // A script without the switch refuses a value that is set.
+        assert!(switch_args(&values(&[("async_compute", "on")]), "param([switch]$SeriesS)")
+            .unwrap_err()
+            .contains("-AsyncCompute"));
+        // An invalid rate is refused even when the switch exists.
+        assert!(switch_args(&values(&[("vrs", "3x3")]), script).is_err());
+        assert!(switch_args(&values(&[("async_compute", "maybe")]), script).is_err());
     }
 
     #[test]
