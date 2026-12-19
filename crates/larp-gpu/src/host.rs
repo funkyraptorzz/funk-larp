@@ -2832,19 +2832,22 @@ pub(crate) fn background_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    fail_hr(windows::Win32::Foundation::S_OK, what)
+}
+
+#[cold]
+pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
-    if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+    if let Some(host) = HOST.get().and_then(Option::as_ref) {
+        // SAFETY: a plain query on the published device.
+        if let Some(e) = removal_reason(unsafe { host.device.GetDeviceRemovedReason() }, code) {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data(&[]));
-            }
+            text.push_str(&host.removal_data(&[]));
             log_removal_context();
         }
         match host.log_messages() {
@@ -2878,30 +2881,44 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
-/// Whether the failure text already includes a DRED report from a submission path.
-fn has_dred_report(text: &str) -> bool {
-    [
-        "; page fault",
-        "; breadcrumbs",
-        "; no device-removed data",
-        "; no breadcrumbs",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
+fn removal_reason(status: windows::core::Result<()>, code: windows::core::HRESULT) -> Option<windows::core::Error> {
+    status.err().or_else(|| match code {
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR =>
+            Some(windows::core::Error::from_hresult(code)),
+        _ => None,
+    })
+}
+
+// One process-wide host. A concurrent or recursive reporter must never
+// wait for the DRED walk, even while holding submission or presenter locks.
+fn dred_once(started: &std::sync::atomic::AtomicBool, collect: impl FnOnce() -> String) -> String {
+    if started.swap(true, Ordering::Relaxed) {
+        return String::new();
+    }
+    collect()
 }
 
 #[cfg(test)]
 #[test]
-fn failure_text_detects_existing_dred_report() {
-    for report in [
-        "; page fault at 0x1234",
-        "; breadcrumbs (done/count, list) []",
-        "; no device-removed data from this D3D12",
-        "; no breadcrumbs (0x887A0004)",
-    ] {
-        assert!(has_dred_report(report), "{report}");
-    }
-    assert!(!has_dred_report("host GPU device removed after a submission"));
+fn dred_collection_skips_recursive_concurrent_and_later_reports() {
+    let started = std::sync::atomic::AtomicBool::new(false);
+    let duplicate = || dred_once(&started, || panic!("collected twice"));
+    let report = dred_once(&started, || {
+        assert!(duplicate().is_empty());
+        std::thread::scope(|scope| assert!(scope.spawn(duplicate).join().unwrap().is_empty()));
+        "; breadcrumbs".into()
+    });
+    assert_eq!(report, "; breadcrumbs");
+    assert!(duplicate().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn fence_loss_uses_the_more_specific_device_reason() {
+    assert!(removal_reason(Ok(()), DXGI_ERROR_INVALID_CALL).is_none());
+    assert_eq!(removal_reason(Ok(()), DXGI_ERROR_DEVICE_REMOVED).unwrap().code(), DXGI_ERROR_DEVICE_REMOVED);
+    let status = Err(windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_HUNG));
+    assert_eq!(removal_reason(status, DXGI_ERROR_DEVICE_REMOVED).unwrap().code(), DXGI_ERROR_DEVICE_HUNG);
 }
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
@@ -9441,7 +9458,7 @@ impl Host {
             })()
         };
         if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
+            fail_hr(e.code(), format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
@@ -9655,7 +9672,7 @@ impl Host {
             })()
         };
         if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
+            fail_hr(e.code(), format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
@@ -9786,7 +9803,7 @@ impl Host {
                     })
                 };
                 if let Err(e) = sent {
-                    fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                    fail_hr(e.code(), format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list), Vec::new());
                 for (idx, val) in local.into_iter().enumerate() {
@@ -9817,7 +9834,7 @@ impl Host {
                 })
             };
             if let Err(e) = sent {
-                fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                fail_hr(e.code(), format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list), Vec::new());
             for (idx, val) in local.into_iter().enumerate() {
@@ -9900,7 +9917,7 @@ impl Host {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+                fail_hr(e.code(), format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -9935,7 +9952,7 @@ impl Host {
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
-            fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+            fail_hr(e.code(), format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
@@ -10102,7 +10119,7 @@ impl Host {
                 })()
             };
             if let Err(e) = sent {
-                fail(format_args!("the texture events' uploads could not be sent ({e})"));
+                fail_hr(e.code(), format_args!("the texture events' uploads could not be sent ({e})"));
             }
             for (h, _) in &textures {
                 h.set_sent(number);
@@ -10301,7 +10318,7 @@ impl Host {
             })()
         };
         if let Err(e) = sent {
-            fail(format_args!("the mip handles' copies could not be sent ({e})"));
+            fail_hr(e.code(), format_args!("the mip handles' copies could not be sent ({e})"));
         }
         for s in &seen {
             s.hosted.drained();
@@ -10408,7 +10425,7 @@ impl Host {
             })()
         };
         if let Err(e) = sent {
-            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
+            fail_hr(e.code(), format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
@@ -10833,7 +10850,7 @@ impl Host {
                 })()
             };
             if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                fail_hr(e.code(), format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
         }
@@ -10870,7 +10887,7 @@ impl Host {
                 })()
             };
             if let Err(e) = recorded {
-                fail(format_args!("copies between host copies on the card could not be sent ({e})"));
+                fail_hr(e.code(), format_args!("copies between host copies on the card could not be sent ({e})"));
             }
             used.push((false, sync));
         }
@@ -11001,7 +11018,7 @@ impl Host {
             };
             match recorded {
                 Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                Err(e) => fail_hr(e.code(), format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
             plan.check_compute = compute;
@@ -11290,7 +11307,7 @@ impl Host {
         };
         let after = match ran {
             Ok(after) => after,
-            Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})")),
+            Err(e) => fail_hr(e.code(), format_args!("what shaders wrote to the card's memory could not be fetched ({e})")),
         };
         // This fetch may bring bytes of flights in the air now: their own
         // slots are older than what it puts in the CPU's side there
@@ -11721,7 +11738,7 @@ impl Host {
                 })()
             };
             if let Err(e) = ran {
-                fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
+                fail_hr(e.code(), format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
             }
             {
                 use crate::shadow::CARD_STATS;
@@ -11786,7 +11803,7 @@ impl Host {
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
-            fail(format_args!("a host queue could not be told to wait for the other ({e})"));
+            fail_hr(e.code(), format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
         crate::queues::waited(queue, why);
@@ -12046,7 +12063,7 @@ impl Host {
                 self.card_sent_at(crate::queues::GRAPHICS, value);
                 self.sends_at.store(value, Ordering::Release);
             }
-            Err(e) => fail(format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
+            Err(e) => fail_hr(e.code(), format_args!("the sends to the graphics queue could not be followed by a signal ({e})")),
         }
     }
 
@@ -12102,7 +12119,7 @@ impl Host {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
-            fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
+            fail_hr(e.code(), format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Relaxed);
     }
@@ -12141,7 +12158,7 @@ impl Host {
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
-            fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
+            fail_hr(e.code(), format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
     }
@@ -12268,7 +12285,7 @@ impl Host {
         // SAFETY: our queue and the relay's fence, at a value whose signal
         // is on the graphics queue.
         if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
-            fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
+            fail_hr(e.code(), format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
@@ -12379,7 +12396,9 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            if let Err(e) = self.queues[crate::queues::GRAPHICS].Signal(fence, value) {
+                fail_hr(e.code(), format_args!("a submitted private list could not be tracked ({e})"));
+            }
         }
         self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), value));
         Ok(())
@@ -13220,7 +13239,7 @@ impl Host {
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
                     // is freed on that count, under lists that may run.
-                    Err(e) => fail(format_args!("a synchronous submission could not be sent and waited for ({e})")),
+                    Err(e) => fail_hr(e.code(), format_args!("a synchronous submission could not be sent and waited for ({e})")),
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -13361,6 +13380,12 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        use std::sync::atomic::AtomicBool;
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        dred_once(&STARTED, || self.collect_removal_data(runs))
+    }
+
+    fn collect_removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -13533,7 +13558,7 @@ impl Host {
                             ..Default::default()
                         })
                     }
-                    .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
+                    .unwrap_or_else(|e| fail_hr(e.code(), format_args!("no heap for a thread's target views ({e})")))
                 };
                 TargetViews {
                     rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
@@ -13752,7 +13777,7 @@ impl HostList {
             crate::barriers::forget_held(self.list.raw7());
         }
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
-            fail(format_args!("a host command list did not reset ({e})"));
+            fail_hr(e.code(), format_args!("a host command list did not reset ({e})"));
         }
     }
 

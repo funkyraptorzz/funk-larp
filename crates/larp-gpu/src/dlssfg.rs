@@ -1745,6 +1745,18 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
+    fn completed(&self) -> u64 {
+        // SAFETY: our fence. UINT64_MAX signals loss, never successful completion.
+        let value = unsafe { self.fence.GetCompletedValue() };
+        if value == u64::MAX {
+            crate::host::fail_hr(
+                windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+                format_args!("frame generation: device removed while waiting for fence {}", self.sent),
+            );
+        }
+        value
+    }
+
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
@@ -1776,8 +1788,7 @@ impl Presenting {
         if !crate::cardzones::times() {
             return;
         }
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1794,8 +1805,7 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1957,8 +1967,7 @@ impl Presenting {
     /// never signals).
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while self.completed() < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -2944,8 +2953,7 @@ fn pacer() {
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
-            // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = p.completed() >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
