@@ -6941,6 +6941,20 @@ fn across(
     (shared, (latest > 0).then_some((latest, found)))
 }
 
+/// The single cross-queue wait a submission needs for the other queue's
+/// flights, from [`across`]'s `shared` (a flight it shares something with,
+/// [`meet`]) and `untold` (the newest flight [`untold`] or [`bracketed`]
+/// found, `None` where none): the furthest of the two and the reason that
+/// asked it. One wait covers both, so the shorter is never a second wait on
+/// the queue ([`Host::graphics_lists`]; [`Host::compute_lists`] reaches the
+/// same single wait with its own furthest).
+fn shared_untold_wait(shared: u64, untold: Option<(u64, [u32; 2])>) -> (u64, usize) {
+    match untold {
+        Some((latest, _)) if latest > shared => (latest, crate::queues::WHY_UNTOLD),
+        _ => (shared, crate::queues::WHY_SHARED),
+    }
+}
+
 /// Whether `ranges` (sorted and joined, of one host copy) meet any of
 /// `other`'s.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
@@ -11889,8 +11903,16 @@ impl Host {
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+        if value <= waited[queue] {
+            return false;
+        }
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+            // The other queue's fence has already reached `value`: this queue
+            // is behind it with no wait, and the value is remembered so later
+            // work against the same flights needs no fence query (as
+            // [`Host::behind_copies`] does for the copy queue's fence).
+            waited[queue] = value;
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -12281,9 +12303,12 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
-        if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
+        // One wait for the furthest of what both touch and what could not be
+        // told apart: the shorter of the two is never a second wait on the
+        // queue (which `compute_lists` avoids the same way with its furthest).
+        let (value, why) = shared_untold_wait(shared, untold);
+        let waited = self.order(GRAPHICS, value, why) && why == crate::queues::WHY_UNTOLD;
+        if let Some((_, found)) = untold {
             crate::queues::untold_textures(GRAPHICS, found, waited);
         }
     }
@@ -21840,6 +21865,61 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn untold_counts_bracketed_unwritten_textures_not_named_by_newest() {
+        let mut t = Touch::default();
+        t.textures.insert(1, TexUse { write: false, bracket: true });
+        t.textures.insert(2, TexUse { write: false, bracket: true });
+        t.textures.insert(3, TexUse { write: true, bracket: true }); // written: not asked
+        t.textures.insert(4, TexUse { write: false, bracket: false }); // no layout change
+        let mut newest = Touch::default();
+        newest.textures.insert(2, TexUse { write: false, bracket: false }); // names 2
+        assert_eq!(untold(&t, &newest), 1);
+    }
+
+    #[test]
+    fn bracketed_counts_other_flights_copy_layout_textures() {
+        let mut t = Touch::default();
+        t.textures.insert(1, TexUse { write: false, bracket: false }); // t names 1
+        let mut f = Touch { from: 10, ..Touch::default() };
+        f.textures.insert(1, TexUse { write: false, bracket: true }); // named by t: excluded
+        f.textures.insert(2, TexUse { write: false, bracket: true }); // counted
+        f.textures.insert(3, TexUse { write: true, bracket: true }); // written: only behind a title wait
+        // Not behind a mark of `f`: only the unwritten bracketed texture counts.
+        assert_eq!(bracketed(&t, &f, 10), 1);
+        // Behind a mark of `f`: its written bracketed texture counts too.
+        assert_eq!(bracketed(&t, &f, 11), 2);
+    }
+
+    #[test]
+    fn across_finds_furthest_shared_flight_and_untold_textures() {
+        use crate::queues::GRAPHICS;
+        let mut t = Touch::default();
+        t.textures.insert(5, TexUse { write: true, bracket: false });
+        t.textures.insert(9, TexUse { write: false, bracket: true });
+        let mut f2 = Touch::default();
+        f2.textures.insert(5, TexUse { write: false, bracket: false }); // shares 5 (t writes it)
+        let f4 = Touch::default();
+        let flights = [(2u64, Some(&f2)), (4u64, Some(&f4))];
+        let (shared, untold) = across(GRAPHICS, &t, &flights, 0, 0);
+        assert_eq!(shared, 2);
+        assert_eq!(untold, Some((4, [1, 0])));
+    }
+
+    #[test]
+    fn shared_untold_wait_collapses_two_waits_into_the_furthest() {
+        use crate::queues::{WHY_SHARED, WHY_UNTOLD};
+        assert_eq!(shared_untold_wait(0, None), (0, WHY_SHARED));
+        assert_eq!(shared_untold_wait(7, None), (7, WHY_SHARED));
+        // The untold flight is not further: one wait for `shared`, no second
+        // wait for the untold flight.
+        assert_eq!(shared_untold_wait(9, Some((8, [0, 0]))), (9, WHY_SHARED));
+        assert_eq!(shared_untold_wait(9, Some((9, [1, 2]))), (9, WHY_SHARED));
+        // The untold flight is further: it subsumes the shared wait.
+        assert_eq!(shared_untold_wait(4, Some((12, [1, 0]))), (12, WHY_UNTOLD));
+        assert_eq!(shared_untold_wait(0, Some((3, [0, 2]))), (3, WHY_UNTOLD));
     }
 }
 
