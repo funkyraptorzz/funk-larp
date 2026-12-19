@@ -5963,7 +5963,6 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
-            crate::vrs::apply(&list.list, false);
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list.list7().DispatchMesh(x, y, z) };
             #[cfg(feature = "diagnostics")]
@@ -7635,7 +7634,6 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            crate::vrs::apply(&list.list, crate::vrs::eligible(self.depth != 0, !self.targets.is_empty()));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7939,7 +7937,6 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            crate::vrs::apply(&list.list, crate::vrs::eligible(self.depth != 0, !self.targets.is_empty()));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -8222,12 +8219,6 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        if kind != DISPATCH {
-            crate::vrs::apply(
-                &list.list,
-                kind != MESH && crate::vrs::eligible(self.depth != 0, !self.targets.is_empty()),
-            );
-        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

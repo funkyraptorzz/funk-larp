@@ -4183,10 +4183,6 @@ pub(crate) struct Recorder {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     list7: ID3D12GraphicsCommandList7,
-    /// The same list as `ID3D12GraphicsCommandList5`, for its
-    /// `RSSetShadingRate` (`crate::vrs`): cast once when first asked, so a
-    /// run without VRS does not pay for the cast.
-    list5: OnceLock<Option<ID3D12GraphicsCommandList5>>,
     /// A copy's `CopyAfter` wait, not yet recorded: [`HELD_NONE`], or
     /// which copies it is behind ([`HELD_COPY`], [`HELD_CONSTANTS`]).
     copy_after: std::sync::atomic::AtomicU8,
@@ -4210,13 +4206,7 @@ pub(crate) const HELD_CONSTANTS: u8 = 2;
 
 impl Recorder {
     pub(crate) fn new(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Self {
-        Self {
-            list,
-            list7,
-            list5: OnceLock::new(),
-            copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE),
-            spans: Mutex::new(Vec::new()),
-        }
+        Self { list, list7, copy_after: std::sync::atomic::AtomicU8::new(HELD_NONE), spans: Mutex::new(Vec::new()) }
     }
 
     /// The spans of the copies behind a held `crate::barriers::HELD_COPY_SPANS`
@@ -4236,16 +4226,6 @@ impl Recorder {
     /// held: for `crate::barriers::wait` only.
     pub(crate) fn raw7(&self) -> &ID3D12GraphicsCommandList7 {
         &self.list7
-    }
-
-    /// The list as `ID3D12GraphicsCommandList5`, for its `RSSetShadingRate`
-    /// (`crate::vrs`), a held copy wait recorded first. `None` where the
-    /// list does not expose it. Cast once when first asked.
-    pub(crate) fn list5(&self) -> Option<&ID3D12GraphicsCommandList5> {
-        self.flush();
-        self.list5
-            .get_or_init(|| self.list.cast::<ID3D12GraphicsCommandList5>().ok())
-            .as_ref()
     }
 
     /// Holds a copy's `CopyAfter` wait back ([`Recorder`]), behind copies
