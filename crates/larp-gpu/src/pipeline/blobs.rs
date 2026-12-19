@@ -118,21 +118,41 @@ struct Retained {
 
 /// What [`retain`] holds at most when `LARP_PIPELINE_BLOBS_MEMORY_MB` is not set.
 const RETAINED_MB_DEFAULT: u64 = 1024;
+/// Tighter default on <= 16 GiB RAM PCs to avoid paging during long sessions.
+const RETAINED_MB_SMALL_RAM: u64 = 256;
+
+fn default_retained_mb(ram_gib: Option<u64>) -> u64 {
+    if ram_gib.is_some_and(|gb| gb <= 16) {
+        RETAINED_MB_SMALL_RAM
+    } else {
+        RETAINED_MB_DEFAULT
+    }
+}
 
 /// What the blobs retained in process may take, in bytes
-/// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
+/// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`default_retained_mb`] if unset or
 /// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
 /// kept 4.9 GB of blobs it would mostly never read again.
-fn retained_cap(value: Option<&str>) -> u64 {
+fn retained_cap_for(value: Option<&str>, ram_gib: Option<u64>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(RETAINED_MB_DEFAULT)
+        .unwrap_or_else(|| default_retained_mb(ram_gib))
         .saturating_mul(1 << 20)
+}
+
+#[cfg(test)]
+fn retained_cap(value: Option<&str>) -> u64 {
+    retained_cap_for(value, Some(32))
 }
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+    *CAP.get_or_init(|| {
+        retained_cap_for(
+            std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref(),
+            super::make::total_ram_gib(),
+        )
+    })
 }
 
 /// Retains `blob` under `name` in `map` for this process, the oldest
