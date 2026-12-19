@@ -1115,11 +1115,11 @@ void comp_main()
                             if (_2381)
                             {
                                 _2422 = _2350.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                _2423 = _2350.CommittedRayT();
                             }
                             [branch]
                             if (_2422)
                             {
+                                _2423 = _2350.CommittedRayT();
                                 float2 _2413 = _2350.CommittedTriangleBarycentrics();
                                 _2424 = _2350.CommittedTriangleFrontFace();
                                 _2425 = _2413.x;
@@ -2149,11 +2149,11 @@ void comp_main()
                                 if (_1950)
                                 {
                                     _1981 = _1919.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                    _1982 = _1919.CommittedRayT();
                                 }
                                 [branch]
                                 if (_1981)
                                 {
+                                    _1982 = _1919.CommittedRayT();
                                     float2 _1972 = _1919.CommittedTriangleBarycentrics();
                                     _1983 = _1919.CommittedTriangleFrontFace();
                                     _1984 = _1972.x;
@@ -3240,11 +3240,11 @@ void comp_main()
                                 if (_1164)
                                 {
                                     _1207 = _1133.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                    _1208 = _1133.CommittedRayT();
                                 }
                                 [branch]
                                 if (_1207)
                                 {
+                                    _1208 = _1133.CommittedRayT();
                                     float2 _1198 = _1133.CommittedTriangleBarycentrics();
                                     _1209 = _1133.CommittedTriangleFrontFace();
                                     _1210 = _1198.x;
@@ -3535,11 +3535,11 @@ void comp_main()
                                             if (_1293)
                                             {
                                                 _1325 = _1274.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                                _1326 = _1274.CommittedRayT();
                                             }
                                             [branch]
                                             if (_1325)
                                             {
+                                                _1326 = _1274.CommittedRayT();
                                                 float2 _1316 = _1274.CommittedTriangleBarycentrics();
                                                 _1327 = _1274.CommittedTriangleFrontFace();
                                                 _1328 = _1316.x;
@@ -4802,11 +4802,11 @@ void comp_main()
                                     if (_3017)
                                     {
                                         _3048 = _2986.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        _3049 = _2986.CommittedRayT();
                                     }
                                     [branch]
                                     if (_3048)
                                     {
+                                        _3049 = _2986.CommittedRayT();
                                         float2 _3039 = _2986.CommittedTriangleBarycentrics();
                                         _3050 = _2986.CommittedTriangleFrontFace();
                                         _3051 = _3039.x;
@@ -5774,11 +5774,11 @@ void comp_main()
                                         if (_3541)
                                         {
                                             _3581 = _3510.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                            _3582 = _3510.CommittedRayT();
                                         }
                                         [branch]
                                         if (_3581)
                                         {
+                                            _3582 = _3510.CommittedRayT();
                                             float2 _3572 = _3510.CommittedTriangleBarycentrics();
                                             _3583 = _3510.CommittedTriangleFrontFace();
                                             _3584 = _3572.x;
@@ -6047,11 +6047,11 @@ void comp_main()
                                                     if (_3666)
                                                     {
                                                         _3696 = _3647.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                                        _3697 = _3647.CommittedRayT();
                                                     }
                                                     [branch]
                                                     if (_3696)
                                                     {
+                                                        _3697 = _3647.CommittedRayT();
                                                         float2 _3687 = _3647.CommittedTriangleBarycentrics();
                                                         _3698 = _3647.CommittedTriangleFrontFace();
                                                         _3699 = _3687.x;
@@ -8209,18 +8209,16 @@ void comp_main()
                         bool _10045;
                         {
                             bool _6545;
-                            float _6546;
+                            float _6546 = 0.0f;
+                            _6545 = false;
                             if (_6531)
                             {
-                                uint _6542 = _6502.CommittedStatus();
-                                float _6544 = _6502.CommittedRayT();
-                                _6545 = _6542 == 1u;
-                                _6546 = _6544;
+                                _6545 = _6502.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                             }
-                            else
+                            [branch]
+                            if (_6545)
                             {
-                                _6545 = false;
-                                _6546 = 0.0f;
+                                _6546 = _6502.CommittedRayT();
                             }
                             uint _6548 = uint(_6545);
                             uint _6576;

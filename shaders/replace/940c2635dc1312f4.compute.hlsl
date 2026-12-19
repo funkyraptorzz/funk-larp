@@ -485,7 +485,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             uint3 pRaw = probeBuf.Load3(raw_off(probeBase, cellIdx * 12u));
             [loop]
-            for (int layer = 0; layer < layerCap; ++layer)
+            for (int layer = 0; ; ++layer)
             {
                 uint probeIdx = (uint)layer * gridStride + cellIdx;
                 float pZ = asfloat(pRaw.y);
@@ -495,7 +495,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                const bool hasNext = (pWord0 & 0x80000000u) != 0u;
+                const bool hasNext = (layer + 1 < layerCap) & ((pWord0 & 0x80000000u) != 0u);
                 // Only prefetch the next layer's probe record when this cell has
                 // another layer; avoids wasted cold-cache raw loads on 1-layer cells.
                 uint3 pRawNext = 0u;

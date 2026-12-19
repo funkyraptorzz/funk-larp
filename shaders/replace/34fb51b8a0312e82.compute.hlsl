@@ -149,8 +149,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    // 2. Batch-load tab1 descriptor slots (6 Load4 + 1 Load3 replaces 27 scalar table loads).
-    uint3 tab1_032 = t_tables.Load3(t1Base + 4u);  // +32 prevDepth, +64 gbufNorm, +96 curTrans
+    // 2. Batch-load tab1 descriptor slots (7 Load4 replace 28 scalar table loads).
+    uint4 tab1_000 = t_tables.Load4(t1Base);       // +0 camera, +32 prevDepth, +64 gbufNorm, +96 curTrans
     uint4 tab1_128 = t_tables.Load4(t1Base + 16u); // +128 prevMeta, +160 prevSpec, +192 gbufRough, +224 halfDepthAo
     uint4 tab1_256 = t_tables.Load4(t1Base + 32u); // +256 giFlags,  +288 prevDiff, +320 prevHalf,  +352 curSpec
     uint4 tab1_384 = t_tables.Load4(t1Base + 48u); // +384 curHalf,  +416 prevTrans,+448 prevNorm,  +480 curDiff
@@ -173,7 +173,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint packFlag     = cbMain32.w;
 
     uint camBase;
-    ByteAddressBuffer camBuf = open_raw_word(table_word_at(t1Base, 0u), camBase);
+    ByteAddressBuffer camBuf = open_raw_word(tab1_000.x, camBase);
 
     // 3. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
     // The tile-mask enable is read beside the depth texel, not after it.
@@ -194,7 +194,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (doClear)
     {
-        uint4 uavPack = t_tables.Load4(t1Base + 80u); // tab1 + 640, 672, 704, 736
+        uint4 uavPack = tab1_640; // tab1 + 640, 672, 704, 736
         if (packFlag != 0u)
         {
             RWTexture2D<float4> outDiffP = ResourceDescriptorHeap[min(uavPack.w, NULL_VIEW_SLOT)];
@@ -211,7 +211,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
 
         float clearDepth = asfloat(camBuf.Load(raw_off(camBase, 56u)));
-        uint3 uavGbuf = t_tables.Load3(t1Base + 64u); // tab1 + 512, 544, 576
+        uint3 uavGbuf = tab1_512.xyz; // tab1 + 512, 544, 576
         RWTexture2D<float4> outLinearDepth = ResourceDescriptorHeap[min(uavGbuf.x, NULL_VIEW_SLOT)];
         RWTexture2D<float4> outNormalOct   = ResourceDescriptorHeap[min(uavGbuf.z, NULL_VIEW_SLOT)];
         outLinearDepth[pix] = clearDepth.xxxx;
@@ -222,7 +222,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const float2 uv = saturate((pixF + 0.5f) * screenParams.zw);
 
     // 4. Load current G-buffer, exposure, camera basis, and motion vector.
-    Texture2D<float4> gbufNormTex  = ResourceDescriptorHeap[min(tab1_032.y, NULL_VIEW_SLOT)];
+    Texture2D<float4> gbufNormTex  = ResourceDescriptorHeap[min(tab1_000.z, NULL_VIEW_SLOT)];
     Texture2D<float4> gbufRoughTex = ResourceDescriptorHeap[min(tab1_128.z, NULL_VIEW_SLOT)];
     Texture2D<float4> curDiffTex   = ResourceDescriptorHeap[min(tab1_384.w, NULL_VIEW_SLOT)];
     Texture2D<float4> gbufMatTex   = ResourceDescriptorHeap[min(wGbufMat, NULL_VIEW_SLOT)];
@@ -302,7 +302,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (reprojInBounds)
     {
-        Texture2D<float4> prevDepthTex = ResourceDescriptorHeap[min(tab1_032.x, NULL_VIEW_SLOT)];
+        Texture2D<float4> prevDepthTex = ResourceDescriptorHeap[min(tab1_000.y, NULL_VIEW_SLOT)];
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
@@ -557,7 +557,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 transFinal = 0.0f;
     if (hasTrans)
     {
-        Texture2D<float4> curTransTex = ResourceDescriptorHeap[min(tab1_032.z, NULL_VIEW_SLOT)];
+        Texture2D<float4> curTransTex = ResourceDescriptorHeap[min(tab1_000.w, NULL_VIEW_SLOT)];
         float3 transVal = curTransTex.Load(int3(pix, 0)).xyz * expCur.x;
 
         if (blendFactor > 0.0f)
