@@ -494,6 +494,37 @@ larp_track_clear_first:
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 
+/// A read-only peek at the title's state-record slot mask and the
+/// async-compute facts around its twelve context track slots, when
+/// `LARP_SUBRENDER_EXTENDED` is set. It loads the mask byte, the worker
+/// count and the async-compute flag from their rest addresses in the image
+/// (none of which `move_data` moves, since they are not per-thread tables)
+/// and logs them with the exact sites a `u8 -> u16` mask detour would
+/// rewrite. It writes nothing, so it cannot change the default 6..=8
+/// recording-thread path.
+fn extended_diagnostic(live: &Live) {
+    if std::env::var("LARP_SUBRENDER_EXTENDED").is_err() {
+        return;
+    }
+    let s = live.table;
+    // SAFETY: read-only loads of the title's own globals at their rest
+    // addresses in the image (`.data`, mapped at `live.base`); the mask, the
+    // worker count and the async-compute flag are all static, not moved.
+    let (mask, workers, async_compute) = unsafe {
+        (
+            *((live.base + s.context_mask.rva) as *const u8),
+            *((live.base + s.context_track.worker_count) as *const u32),
+            *((live.base + s.context_track.async_compute_enabled) as *const u8),
+        )
+    };
+    let m = &s.context_mask;
+    tracing::info!(
+        "subrender extended (read-only): mask=0x{mask:02x} at title+{:#x}, worker_count={workers}, async_compute_enabled={async_compute}; \
+         u8 -> u16 sites init=title+{:#x}, release=title+{:#x}, claim_read=title+{:#x}, claim_swap=title+{:#x}",
+        m.rva, m.init.rva, m.release.rva, m.claim_read.rva, m.claim_swap.rva,
+    );
+}
+
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
@@ -524,6 +555,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         let create: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
+        extended_diagnostic(live);
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
