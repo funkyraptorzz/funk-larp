@@ -3047,11 +3047,11 @@ fn worker_count() -> (usize, usize) {
 }
 
 /// Maximum default warmup workers & driver concurrency on native Windows
-/// non-RDNA 4 AMD (RX 6000/7000). Lowered 8 -> 4 -> 1 to eliminate the
-/// `amdxc64.dll+0xd5ae70` 0x2000000c multi-thread compiler crash (5-fault abort on
-/// RX 6700 XT / 6750 XT / 6800 XT, issue #14); RDNA 4 (RX 9000) keeps full
+/// non-RDNA 4 AMD (RX 6000/7000). Lowered from 8 -> 4 (1 did not eliminate the
+/// deterministic `amdxc64.dll+0xd5ae70` 0x2000000c shader fault, which is now
+/// handled via `AMD_RDNA2_FAULTING_SHADERS`); RDNA 4 (RX 9000) keeps full
 /// headroom concurrency.
-const WIN_AMD_NON_RDNA4_CAP: usize = 1;
+const WIN_AMD_NON_RDNA4_CAP: usize = 4;
 
 fn is_windows_amd_non_rdna4() -> bool {
     static IS_WINDOWS_AMD_NON_RDNA4: OnceLock<bool> = OnceLock::new();
@@ -4257,12 +4257,34 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// `amdxc64.dll+0xd5ae70` (`write 0x2000000c`, reserved/never committed) shader
+/// hashes confirmed deterministically faulting on RDNA 2 (RX 6700 XT / 6750 XT
+/// / 6800 XT, issue #14) even under single-threaded compilation (`cap = 1`).
+/// Skipped automatically on native Windows AMD outside the RDNA 3 allowlist
+/// unless `LARP_AMD_GLASS_PREPASS=1`.
+const AMD_RDNA2_FAULTING_SHADERS: &[&str] = &[
+    "7f05ddab771799a9",
+    "05ba183058112919",
+    "46539424133f9b74",
+    "0aed4662a44cdf61",
+    "49f2638c5dde0b23",
+    "f8858586452e1ae7",
+    "98b28a028bb1ab2a",
+    "706c4f9cb0f4cbfd",
+];
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    if !shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)) {
+    let matches_amd_bad = shaders.iter().any(|s| {
+        s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS)
+            || AMD_RDNA2_FAULTING_SHADERS
+                .iter()
+                .any(|h| s.hash.eq_ignore_ascii_case(h))
+    });
+    if !matches_amd_bad {
         return false;
     }
     let Some(host) = crate::host::host() else {
