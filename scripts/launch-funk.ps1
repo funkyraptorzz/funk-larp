@@ -5,7 +5,6 @@ param(
     [switch]$SeriesS,
     [switch]$Profile,
     [switch]$AsyncCompute,
-    [string]$Vrs,
     # Prepare Shaders: a LARP_PRELOAD=1 session with the same profile, catalog,
     # cache and adapter as Play; compiles every catalog pipeline to its blob, then exits.
     [switch]$Preload,
@@ -195,6 +194,7 @@ if ($opt['fg_backend'] -eq 'streamline' -and (Test-Path -LiteralPath $slInterpos
 }
 if (Test-Path -LiteralPath (Join-Path $bin 'dlss\nvngx_dlss.dll')) { $env:LARP_DLSS_PATH = Join-Path $bin 'dlss' }
 if (Test-Path -LiteralPath (Join-Path $bin 'fsr\amd_fidelityfx_loader_dx12.dll')) { $env:LARP_FSR_PATH = Join-Path $bin 'fsr' }
+if (Test-Path -LiteralPath (Join-Path $bin 'xess\libxess_fg.dll')) { $env:LARP_XESS_PATH = Join-Path $bin 'xess' }
 $owned = @()
 if ($opt['ultimate_edition'] -eq 'on') { $owned += '9PN4LLBR8RCH' }
 if ($opt['vice_city_pack'] -eq 'on') { $owned += '9PLVSSH8849X' }
@@ -258,7 +258,6 @@ if ($opt['alias_share'] -eq 'off') { $env:LARP_ALIAS_SHARE = '0' } elseif ($opt[
 if ($opt['kept_mips_mb'] -and $opt['kept_mips_mb'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_mips_mb'] }
 if ($Profile) { $env:LARP_CARD_TIMES = '1' }
 if ($AsyncCompute) { $env:LARP_ASYNC_COMPUTE = '1' }
-if ($Vrs) { $env:LARP_VRS = $Vrs }
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }
 if ($opt['audio_gain'] -ne 'default') { $env:LARP_DSP_GAIN = $opt['audio_gain'] }
 if ($opt['audio_lock'] -eq 'on') { $env:LARP_AUDIO_LOCK = '1' }
@@ -415,15 +414,32 @@ $vsyncNote = if ($vsyncIgnored) { 'on requested but IGNORED by Streamline (teari
     elseif ($opt['vsync'] -eq 'on') { 'on (no tearing, slightly more latency)' }
     else { 'off (tearing possible without G-SYNC / FreeSync; lowest latency)' }
 $misplaced = @()
+$fgGenerator = ''
+$fgGeneration = ''
 $settingsIni = Join-Path $env:LARP_DATA_DIR '7952987A\settings.ini'
 if (Test-Path -LiteralPath $settingsIni) {
     try {
         foreach ($line in Get-Content -LiteralPath $settingsIni -ErrorAction Stop) {
             if ($line -match '^\s*(hdr|vsync)\s*=') { $misplaced += $Matches[1].ToLowerInvariant() }
+            if ($line -match '^\s*frame_generator\s*=\s*([^;#]*)') { $fgGenerator = $Matches[1].Trim().Trim('"').Trim("'").Trim().ToLowerInvariant() }
+            if ($line -match '^\s*frame_generation\s*=\s*([^;#]*)') { $fgGeneration = $Matches[1].Trim().Trim('"').Trim("'").Trim().ToLowerInvariant() }
         }
     } catch {}
 }
 $misplaced = @($misplaced | Select-Object -Unique)
+# Intel XeSS frame generation (LARP_XESS_FG): frame_generator = xess in settings.ini, the multiplier from
+# frame_generation (2x by default; 3x and 4x are opt-in, 5x/6x clamp to 4x). Past 2x on cards other than Intel's
+# the checks are patched in memory (LARP_XESS_UNLOCK), unsupported by Intel. Intel's files go in bin\xess.
+if ($fgGenerator -eq 'xess') {
+    $env:LARP_XESS_FG = switch ($fgGeneration) {
+        '3x' { '3' }
+        '4x' { '4' }
+        '5x' { '4' }
+        '6x' { '4' }
+        default { '2' }
+    }
+    if ($env:LARP_XESS_FG -in @('3', '4')) { $env:LARP_XESS_UNLOCK = '1' }
+}
 
 Write-Host 'funk-larp (portable x86-64-v3 build)' -ForegroundColor Cyan
 $consoleName = if ($SeriesS) { 'Series S (-SeriesS)' } else {
