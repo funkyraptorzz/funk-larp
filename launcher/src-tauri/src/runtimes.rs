@@ -622,18 +622,164 @@ pub fn import(bin: &Path, id: &str, files: &[PathBuf], report: Report) -> Result
 }
 
 /// Whether `file` carries a valid Authenticode signature from a subject that
-/// contains `signer`. The check is Windows' own, through PowerShell.
+/// contains `signer`. The signature is Windows' own check (WinVerifyTrust, no
+/// PowerShell); the signer's subject is read from the embedded PKCS#7
+/// certificate with the CryptoAPI.
+#[cfg(windows)]
 fn signed_by(file: &Path, signer: &str) -> Result<bool, String> {
-    let quoted = file.display().to_string().replace('\'', "''");
-    let script = format!(
-        "$s = Get-AuthenticodeSignature -LiteralPath '{quoted}'; \
-         if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -like '*{signer}*') {{ 'valid' }} else {{ \"no:$($s.Status)\" }}"
-    );
-    let out = crate::process::capture(
-        std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]),
-        Duration::from_secs(60),
-    )?;
-    Ok(out.trim() == "valid")
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Security::Cryptography::{
+        CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+        CertGetNameStringW, CryptMsgClose, CryptMsgGetParam, CryptQueryObject, CERT_FIND_SUBJECT_CERT,
+        CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_CONTENT_TYPE, CERT_QUERY_ENCODING_TYPE, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_FORMAT_TYPE, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM,
+        HCERTSTORE,
+    };
+    use windows::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+
+    // 1. WinVerifyTrust: the signature itself must be valid.
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        ..WINTRUST_FILE_INFO::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..WINTRUST_DATA::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `file_info` and `data` are the shapes WinVerifyTrust expects and
+    // outlive the call; the null hwnd means "no UI".
+    let status = unsafe {
+        WinVerifyTrust(
+            HWND(std::ptr::null_mut()),
+            &mut action as *mut GUID,
+            &mut data as *mut _ as *mut core::ffi::c_void,
+        )
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: CLOSE releases what VERIFY allocated, with the same pointers.
+    unsafe {
+        let _ = WinVerifyTrust(
+            HWND(std::ptr::null_mut()),
+            &mut action as *mut GUID,
+            &mut data as *mut _ as *mut core::ffi::c_void,
+        );
+    }
+    if status != 0 {
+        return Ok(false);
+    }
+
+    // 2. The signer's subject, from the embedded PKCS#7 certificate.
+    let mut encoding = CERT_QUERY_ENCODING_TYPE(0);
+    let mut content = CERT_QUERY_CONTENT_TYPE(0);
+    let mut format = CERT_QUERY_FORMAT_TYPE(0);
+    let mut store = HCERTSTORE(std::ptr::null_mut());
+    let mut msg: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated and every out-pointer is valid.
+    let opened = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide.as_ptr() as *const core::ffi::c_void,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            Some(&mut encoding),
+            Some(&mut content),
+            Some(&mut format),
+            Some(&mut store),
+            Some(&mut msg),
+            None,
+        )
+    };
+    let subject = if opened.is_ok() {
+        let mut signer_info = CMSG_SIGNER_INFO::default();
+        let mut size = std::mem::size_of::<CMSG_SIGNER_INFO>() as u32;
+        let ok = unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                Some(&mut signer_info as *mut _ as *mut core::ffi::c_void),
+                &mut size,
+            )
+        };
+        let subject = if ok.is_ok() {
+            let cert_info = CERT_INFO {
+                Issuer: signer_info.Issuer,
+                SerialNumber: signer_info.SerialNumber,
+                ..CERT_INFO::default()
+            };
+            // SAFETY: `store` is an open store; `cert_info` matches the find type.
+            let cert = unsafe {
+                CertFindCertificateInStore(
+                    store,
+                    encoding,
+                    0,
+                    CERT_FIND_SUBJECT_CERT,
+                    Some(&cert_info as *const _ as *const core::ffi::c_void),
+                    None,
+                )
+            };
+            let name = if cert.is_null() {
+                None
+            } else {
+                // SAFETY: `cert` is a valid context; a None buffer asks for the length.
+                let len = unsafe { CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None) };
+                let name = if len > 1 {
+                    let mut buf = vec![0u16; len as usize];
+                    // SAFETY: `buf` holds `len` u16s.
+                    let written = unsafe {
+                        CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, Some(&mut buf))
+                    };
+                    let n = written.saturating_sub(1) as usize;
+                    Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+                } else {
+                    None
+                };
+                // SAFETY: `cert` came from CertFindCertificateInStore and is ours to free.
+                let _ = unsafe { CertFreeCertificateContext(Some(cert)) };
+                name
+            };
+            name
+        } else {
+            None
+        };
+        subject
+    } else {
+        None
+    };
+    // SAFETY: `msg` and `store` were opened by CryptQueryObject and are ours.
+    unsafe {
+        if !msg.is_null() {
+            let _ = CryptMsgClose(Some(msg as *const core::ffi::c_void));
+        }
+        if !store.0.is_null() {
+            let _ = CertCloseStore(Some(store), 0);
+        }
+    }
+    Ok(subject.is_some_and(|name| {
+        name.to_ascii_lowercase().contains(&signer.to_ascii_lowercase())
+    }))
+}
+
+#[cfg(not(windows))]
+fn signed_by(_file: &Path, _signer: &str) -> Result<bool, String> {
+    Ok(false)
 }
 
 /// Puts `nvngx_latewarp.dll` into `bin\dlss` from a file the user chose, after

@@ -147,6 +147,13 @@ function launchInfo(){
 // The last finished session's summary (close-on-play, after Victory Bogdy Launcher 2.1.0).
 const lasted=s=>s>=3600?`${Math.floor(s/3600)} h ${Math.floor(s%3600/60)} min`:s>=60?`${Math.floor(s/60)} min ${s%60} s`:`${s} s`;
 const fpsOf=v=>v==null?'—':v.toFixed(v<10?1:0);
+// Total playtime kept in playtime.json: total, session count and last played.
+function playtimeCard(){
+ const p=S.snap.playtime;if(!p||!p.total_seconds)return'';
+ const stat=(label,value,cls='')=>`<div class="stat ${cls}"><span>${esc(label)}</span><b>${value}</b></div>`;
+ return `<section class="session" aria-label="Your playtime"><div class="spread"><h2>Your playtime</h2></div>
+ <div class="stats">${stat('Total played',lasted(p.total_seconds))}${stat('Sessions',p.session_count)}${stat('Last played',p.last_played_unix?date(p.last_played_unix*1000):'—')}</div></section>`
+}
 function sessionCard(){
  const x=S.snap.last_session;if(!x)return'';
  const stat=(label,value,cls='')=>`<div class="stat ${cls}"><span>${esc(label)}</span><b>${value}</b></div>`;
@@ -158,7 +165,7 @@ function sessionCard(){
 }
 function home(){
  const s=S.snap,save=s.last_save;
- return `${sessionCard()}<div class="home"><section>
+ return `${sessionCard()}${playtimeCard()}<div class="home"><section>
  <div class="spread"><h2>Quick settings</h2>${link('settings','All settings','arrow')}</div>
  <div class="quick">${['resolution','frame_rate','hdr','upscaler','upscaler_mode','frame_generation'].map(k=>`<label title="${esc(lockReason(k))}">${esc(fieldOf(k).name)}${control(k)}</label>`).join('')}</div>
  </section><section class="system"><div class="spread"><h2>System check</h2>${link('benchmarks','Diagnostics','arrow')}</div>

@@ -6,6 +6,8 @@ mod config;
 mod controls;
 mod crash;
 mod diagnostics;
+#[cfg(windows)]
+mod discord_rpc;
 mod launch;
 mod lens;
 mod menu_style;
@@ -13,8 +15,6 @@ mod mods;
 mod passport;
 mod paths;
 mod pcsetup;
-// A standalone, unit-tested helper; nothing calls it yet.
-#[allow(dead_code)]
 mod playtime;
 mod preflight;
 mod process;
@@ -302,6 +302,8 @@ struct Snapshot {
     close_on_play: bool,
     /// The last finished session's summary, until dismissed.
     last_session: Option<session::Summary>,
+    /// Total playtime, session count and last played, kept on disk.
+    playtime: playtime::Tracker,
 }
 
 fn settings_of(app: &App, install: Option<&Install>) -> (Settings, Option<String>) {
@@ -419,6 +421,7 @@ fn snapshot(app: State<'_, App>) -> Snapshot {
             .is_some_and(|s| launch::script_has_preload(&s)),
         close_on_play: app.prefs().close_on_play.get(),
         last_session: app.last_session.lock().ok().and_then(|s| s.clone()),
+        playtime: playtime::load(&app.env.funk_local()),
     }
 }
 
@@ -801,6 +804,7 @@ fn watch_child(handle: AppHandle, mut child: Child, build: String, started: std:
         if summary.is_some() {
             *app.last_session.lock().unwrap_or_else(|e| e.into_inner()) = summary;
         }
+        launch::record_playtime(&app.env.funk_local(), started);
         let _ = handle.emit(
             "game-state",
             GameState {
@@ -851,7 +855,19 @@ fn launch_game(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
         },
     );
     watch_child(handle.clone(), child, build, started);
+    #[cfg(windows)]
+    discord_presence(handle.clone());
     Ok(())
+}
+
+/// Discord Rich Presence while the game runs, in its own thread. Fails
+/// silently (and stops) when Discord is not open or the game has closed.
+#[cfg(windows)]
+fn discord_presence(handle: AppHandle) {
+    std::thread::spawn(move || {
+        let app = handle.state::<App>();
+        discord_rpc::run_until(|| !app.running());
+    });
 }
 
 /// Close-on-play (after Victory Bogdy Launcher 2.1.0): once a second, for up
@@ -911,6 +927,10 @@ fn pick_up_session(handle: AppHandle) {
             return;
         }
         session::clear(&dir);
+        launch::record_playtime(
+            &dir,
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(pending.started),
+        );
         let summary = session::summarize_file(&app.env.log_file(), &pending.build, Some(pending.started));
         if summary.is_some() {
             *app.last_session.lock().unwrap_or_else(|e| e.into_inner()) = summary;

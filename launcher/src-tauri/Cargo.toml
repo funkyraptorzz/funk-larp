@@ -37,12 +37,16 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_System_Registry",
     "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]
-strip = true
+# Symbols are kept so Defender's Bearfoos heuristic has less to flag in a
+# stripped, packed-looking launcher binary. strip = false, not packed.
+strip = false
 lto = "thin"
 codegen-units = 4
