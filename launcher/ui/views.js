@@ -4,7 +4,7 @@ const S={controls:null,mods:null,pc:null,rt:null,rel:null,q:'',snap:null,check:n
 const screens=['home','settings','controls','mods','saves','benchmarks','updates'];
 const labels=['Play','Settings','Controls','Mods','Saves','Diagnostics','Updates & Cache'];
 const groups=['Display & HDR','Performance & Scaling','Graphics & RT','Audio & Input','Advanced'];
-const fmt={dlss:'DLSS',fsr:'FSR',dittosr:'DittoSR',ditto:'DittoSR',ngx:'NGX',streamline:'Streamline',mvfg:'MVFG','2x':'2×','3x':'3×','4x':'4×','5x':'5×','6x':'6×',k:'K',l:'L',j:'J',e:'E',default:'Default',custom:'Custom size…','series-x':'Series X','series-s':'Series S'};
+const fmt={dlss:'DLSS',fsr:'FSR',dittosr:'DittoSR',ditto:'DittoSR',xess:'XeSS',ngx:'NGX',streamline:'Streamline',mvfg:'MVFG','2x':'2×','3x':'3×','4x':'4×','5x':'5×','6x':'6×',k:'K',l:'L',j:'J',e:'E',default:'Default',custom:'Custom size…','series-x':'Series X','series-s':'Series S'};
 const esc=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const pretty=v=>fmt[v]||(/^\d+x\d+$/.test(v)?v.replace('x',' × '):v?v[0].toUpperCase()+v.slice(1):'');
 const date=ms=>ms?new Date(ms).toLocaleString('en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).replace(',',' ·'):'—';
@@ -35,6 +35,7 @@ function control(key){
  const f=fieldOf(key),v=S.snap.settings.values[key]??f.default;
  let opts=[...f.values];
  if(key==='frame_generation'&&['fsr','ditto'].includes(S.snap.settings.values.frame_generator))opts=['default','off','2x'];
+ if(key==='frame_generation'&&S.snap.settings.values.frame_generator==='xess')opts=['default','off','2x','3x','4x'];
  if(!opts.includes(v))opts.push(v);
  if(key==='resolution')opts.push('custom');
  const map=x=>key==='frame_rate'&&x!=='default'?x+' FPS':x==='default'&&f.file==='settings'?'Default (F10)':pretty(x);

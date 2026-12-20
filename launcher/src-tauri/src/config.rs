@@ -334,9 +334,10 @@ pub const FIELDS: &[Field] = &[
     set(1, "upscaler", "Upscaler", "Choose the renderer used to scale the picture. XeSS shows on builds that ship it.", &["default", "off", "dlss", "fsr", "dittosr", "xess"], "picture"),
     set(1, "upscaler_mode", "Upscaler mode", "Set the render scale. It stays editable live in F10.", &["default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance"], "picture"),
     hint(set(1, "frame_generation", "Frame generation", "Insert frames between rendered frames. Requires upscaling.", &["default", "off", "2x", "3x", "4x", "5x", "6x"], "picture"), "Requires an upscaler."),
-    // No XeSS frame generator: the engine's frame_generator choices are dlss, fsr, mvfg and ditto
-    // (XeSS stays an upscaler). An older launcher's `xess` is put back to default (`RETIRED_VALUES`).
-    set(1, "frame_generator", "Frame generator", "Select the frame interpolation engine independently of scaling.", &["default", "dlss", "fsr", "mvfg", "ditto"], "picture"),
+    // `xess` is Intel's XeSS frame generation: a startup swap chain (LARP_XESS_FG, chosen at launch), not one of the
+    // engine's live `frame_generator` choices (dlss, fsr, mvfg, ditto). launch-funk.ps1 turns `xess` plus the
+    // `frame_generation` multiplier (2x/3x/4x) into LARP_XESS_FG.
+    set(1, "frame_generator", "Frame generator", "Select the frame interpolation engine independently of scaling.", &["default", "dlss", "fsr", "mvfg", "ditto", "xess"], "picture"),
     opt(1, "fg_backend", "FG backend", "Choose Streamline or NGX for NVIDIA frame generation.", &["streamline", "ngx"], "streamline"),
     hint(set(1, "reflex", "NVIDIA Reflex", "Reduce input latency. Boost also holds the GPU clock high.", &["default", "off", "on", "boost"], "picture"), "Boost keeps the GPU clock high."),
     opt(1, "cores", "CPU placement", "Fast picks core placement automatically. Free leaves it to Windows.", &["fast", "hybrid", "free"], "fast"),
@@ -475,14 +476,12 @@ pub const VODKA_FIELDS: &[Field] = &[
 ];
 
 /// `options.ini` keys the launch script takes as command-line switches
-/// (`-AsyncCompute`, `-Vrs`) instead of `$opt` table entries, so
-/// `script_defaults` never lists them. `async_compute` is opt-in off (the
-/// script passes `-AsyncCompute` to set `LARP_ASYNC_COMPUTE=1`); `vrs` picks
-/// a Tier 1 per-draw shading rate (`LARP_VRS`, `off` by default).
+/// (`-AsyncCompute`) instead of `$opt` table entries, so `script_defaults`
+/// never lists them. `async_compute` is opt-in off (the script passes
+/// `-AsyncCompute` to set `LARP_ASYNC_COMPUTE=1`).
 #[rustfmt::skip]
 pub const SWITCH_FIELDS: &[Field] = &[
     opt(4, "async_compute", "Async compute", "Run the title's compute queues on a true D3D12 compute queue so they overlap its graphics work. Off (default) is measured faster on most cards.", TOGGLE, "off"),
-    opt(4, "vrs", "Variable-rate shading", "Coarsen the shading rate of depth-tested colour passes (Tier 1 per-draw). Off keeps every pixel shaded.", &["off", "1x2", "2x1", "2x2"], "off"),
 ];
 
 /// Whether an `options.ini` key reaches the game as a launch-script switch
@@ -666,9 +665,9 @@ pub fn detect_preset(values: &BTreeMap<String, String>, console: &str) -> &'stat
 pub const FORMER_OPTIONS: [&str; 2] = ["upscaler_mode", "ray_reconstruction"];
 
 /// Values an older launcher could write that the engine never had, and the
-/// value that replaces each: `frame_generator = xess` (XeSS is an upscaler
-/// only; the engine has no XeSS frame generator and ignores the line).
-pub const RETIRED_VALUES: &[(&str, &str, &str)] = &[("frame_generator", "xess", "default")];
+/// value that replaces each. Empty: Intel XeSS frame generation is now a
+/// `frame_generator` value, so nothing an older launcher wrote is retired.
+pub const RETIRED_VALUES: &[(&str, &str, &str)] = &[];
 
 /// The `RETIRED_VALUES` the two files hold, as the changes that replace them.
 fn retired(options: &Ini, settings: &Ini) -> Vec<(String, String)> {
@@ -1082,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn an_xess_frame_generator_is_put_back_to_default_with_a_backup() {
+    fn an_xess_frame_generator_is_kept_and_nothing_is_retired() {
         let dir = TempDir::new("retired");
         let files = Files {
             options: dir.path().join("options.ini"),
@@ -1091,22 +1090,12 @@ mod tests {
         let backups = dir.path().join("b");
         let original = "[picture]\r\nupscaler = xess\r\nframe_generator = XeSS ; old launcher\r\n";
         fs::write(&files.settings, original).unwrap();
-        assert!(!accepts(field("frame_generator").unwrap(), "xess"));
+        assert!(accepts(field("frame_generator").unwrap(), "xess"), "XeSS frame generation is now a frame_generator");
         assert!(accepts(field("upscaler").unwrap(), "xess"), "XeSS stays an upscaler");
 
-        let changed = files.release_retired(&BTreeMap::new(), |_| backups.clone()).unwrap();
-        assert_eq!(changed, ["frame_generator"]);
-        assert_eq!(
-            fs::read_to_string(&files.settings).unwrap(),
-            "[picture]\r\nupscaler = xess\r\nframe_generator = default ; old launcher\r\n"
-        );
-        let saved: Vec<_> = fs::read_dir(&backups).unwrap().flatten().collect();
-        assert_eq!(saved.len(), 1);
-        assert_eq!(fs::read_to_string(saved[0].path()).unwrap(), original);
-
-        // Nothing left: nothing written, no second backup.
+        // Nothing is retired any more, so the file is left as it is.
         assert!(files.release_retired(&BTreeMap::new(), |_| backups.clone()).unwrap().is_empty());
-        assert_eq!(fs::read_dir(&backups).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(&files.settings).unwrap(), original);
     }
 
     #[test]
@@ -1193,26 +1182,17 @@ mod tests {
     }
 
     #[test]
-    fn async_compute_and_vrs_are_options_passed_as_script_switches() {
-        for key in ["async_compute", "vrs"] {
-            let f = field(key).unwrap();
-            assert_eq!(f.file, FileKind::Options, "{key}");
-            assert!(is_switch(key), "{key}");
-            assert!(accepts(f, f.default), "{key}");
-        }
-        let ac = field("async_compute").unwrap();
-        assert_eq!(ac.values, ["off", "on"]);
-        assert_eq!(ac.default, "off");
-        assert!(!accepts(ac, "maybe"));
-        let vrs = field("vrs").unwrap();
-        assert_eq!(vrs.values, ["off", "1x2", "2x1", "2x2"]);
-        assert_eq!(vrs.default, "off");
-        assert!(accepts(vrs, "2x2"));
-        assert!(!accepts(vrs, "3x3"));
-        // They are `param()` switches, never `$opt` table entries.
+    fn async_compute_is_an_option_passed_as_a_script_switch() {
+        let f = field("async_compute").unwrap();
+        assert_eq!(f.file, FileKind::Options);
+        assert!(is_switch("async_compute"));
+        assert!(accepts(f, f.default));
+        assert_eq!(f.values, ["off", "on"]);
+        assert_eq!(f.default, "off");
+        assert!(!accepts(f, "maybe"));
+        // It is a `param()` switch, never an `$opt` table entry.
         let defaults = script_defaults(include_str!("../../../scripts/launch-funk.ps1"));
         assert!(!defaults.contains_key("async_compute"));
-        assert!(!defaults.contains_key("vrs"));
     }
 
     #[test]

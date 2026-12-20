@@ -54,9 +54,9 @@ pub fn script_args(values: &BTreeMap<String, String>) -> Result<Vec<String>, Str
     Ok(args)
 }
 
-/// `-AsyncCompute` and `-Vrs <rate>` when the launcher has them set, but only
-/// when the install's script has those switches; each value is validated the
-/// same way `script_args` validates the others.
+/// `-AsyncCompute` when the launcher has it set, but only when the install's
+/// script has that switch; the value is validated the same way `script_args`
+/// validates the others.
 pub fn switch_args(values: &BTreeMap<String, String>, script: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     if let Some(value) = values.get("async_compute").filter(|v| *v != "off") {
@@ -66,15 +66,6 @@ pub fn switch_args(values: &BTreeMap<String, String>, script: &str) -> Result<Ve
             return Err(format!("options.ini has an unsupported value: async_compute = {value}"));
         }
         args.push("-AsyncCompute".into());
-    }
-    if let Some(rate) = values.get("vrs").filter(|v| *v != "off") {
-        require_switch(script, "Vrs")?;
-        let field = config::field("vrs").ok_or("Unknown setting")?;
-        if !config::accepts(field, rate) {
-            return Err(format!("options.ini has an unsupported value: vrs = {rate}"));
-        }
-        args.push("-Vrs".into());
-        args.push(rate.clone());
     }
     Ok(args)
 }
@@ -344,30 +335,24 @@ mod tests {
     }
 
     #[test]
-    fn async_compute_and_vrs_switches_are_passed_when_the_script_has_them() {
-        let script = "param(\n    [switch]$SeriesS,\n    [switch]$AsyncCompute,\n    [string]$Vrs,\n)\n";
+    fn async_compute_switch_is_passed_when_the_script_has_it() {
+        let script = "param(\n    [switch]$SeriesS,\n    [switch]$AsyncCompute,\n)\n";
         assert!(script_has_switch(script, "AsyncCompute"));
-        assert!(script_has_switch(script, "Vrs"));
         assert!(!script_has_switch(script, "Preload"));
 
         assert_eq!(
-            switch_args(&values(&[("async_compute", "off"), ("vrs", "off")]), script).unwrap(),
+            switch_args(&values(&[("async_compute", "off")]), script).unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(
-            switch_args(&values(&[("async_compute", "on"), ("vrs", "2x2")]), script).unwrap(),
-            ["-AsyncCompute", "-Vrs", "2x2"]
-        );
-        assert_eq!(
-            switch_args(&values(&[("vrs", "1x2")]), script).unwrap(),
-            ["-Vrs", "1x2"]
+            switch_args(&values(&[("async_compute", "on")]), script).unwrap(),
+            ["-AsyncCompute"]
         );
         // A script without the switch refuses a value that is set.
         assert!(switch_args(&values(&[("async_compute", "on")]), "param([switch]$SeriesS)")
             .unwrap_err()
             .contains("-AsyncCompute"));
-        // An invalid rate is refused even when the switch exists.
-        assert!(switch_args(&values(&[("vrs", "3x3")]), script).is_err());
+        // An invalid value is refused even when the switch exists.
         assert!(switch_args(&values(&[("async_compute", "maybe")]), script).is_err());
     }
 
