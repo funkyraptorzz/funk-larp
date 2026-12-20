@@ -66,12 +66,21 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// The names dropped lately and the protected ones (under the handles' lock).
-#[derive(Default)]
 pub(crate) struct Guard {
     /// Dropped: when (ms).
     dropped: HashMap<Key, u64>,
     /// Protected: when last found or asked again (ms).
     protected: HashMap<Key, u64>,
+    /// The earliest `last + PROTECT_MS` of a protected name: none can expire
+    /// while `now <= expiry`. Conservative (stale low) after a refresh;
+    /// recomputed at a real sweep. `u64::MAX` while none is protected.
+    expiry: u64,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self { dropped: HashMap::new(), protected: HashMap::new(), expiry: u64::MAX }
+    }
 }
 
 impl Guard {
@@ -96,11 +105,13 @@ impl Guard {
         }
         add(AGAIN_SOON, 1);
         crate::cardmem::trim::note_reask_soon();
-        if self.protected.len() >= limit {
+        if self.protected.len() >= limit && now > self.expiry {
             self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+            self.recompute_expiry();
         }
         if self.protected.len() < limit.min(MOST_NAMES) {
             self.protected.insert(name, now);
+            self.expiry = self.expiry.min(now.saturating_add(PROTECT_MS));
         }
     }
 
@@ -127,6 +138,16 @@ impl Guard {
     /// Names protected now.
     pub(crate) fn holding(&self) -> usize {
         self.protected.len()
+    }
+
+    /// The earliest expiry across the protected names, from a real sweep.
+    fn recompute_expiry(&mut self) {
+        self.expiry = self
+            .protected
+            .values()
+            .map(|&last| last.saturating_add(PROTECT_MS))
+            .min()
+            .unwrap_or(u64::MAX);
     }
 }
 
@@ -314,5 +335,73 @@ mod tests {
         assert!(l.contains("drops 1000, asked again 300 (300.0 per 1000 drops; within 60 s 250)"), "{l}");
         assert!(l.contains("drops passed over (protected) 40 (80 MB kept)"), "{l}");
         assert!(l.ends_with("textures protected now 12"), "{l}");
+    }
+
+    #[test]
+    fn a_full_table_is_swept_only_once_expiry_is_possible() {
+        let mut g = Guard::default();
+        g.dropped(A, 0);
+        g.asked(A, 1_000, 2);
+        g.dropped(B, 0);
+        g.asked(B, 1_000, 2);
+        assert_eq!(g.holding(), 2);
+        assert_eq!(g.expiry, 1_000 + PROTECT_MS);
+        // A third name dropped and re-asked exactly at the earliest expiry:
+        // nothing can expire yet (now == expiry), so the sweep is skipped and
+        // the table stays full of A and B.
+        g.dropped((9, 9, 9), 1_000 + PROTECT_MS - 1);
+        g.asked((9, 9, 9), 1_000 + PROTECT_MS, 2);
+        assert_eq!(g.holding(), 2, "nothing expired: the third name is not protected");
+        assert!(g.pass_over(A, 0, 1_000 + PROTECT_MS));
+        assert!(g.pass_over(B, 0, 1_000 + PROTECT_MS));
+        // One ms later the oldest can expire: the sweep runs, A and B go, and
+        // the third name is protected in their place.
+        g.dropped((9, 9, 9), 1_000 + PROTECT_MS + 1);
+        g.asked((9, 9, 9), 1_000 + PROTECT_MS + 2, 2);
+        assert_eq!(g.holding(), 1, "A and B expired; only the third name is protected");
+        assert!(g.pass_over((9, 9, 9), 0, 1_000 + PROTECT_MS + 2));
+        assert_eq!(g.expiry, 1_000 + PROTECT_MS + 2 + PROTECT_MS);
+    }
+
+    #[test]
+    fn a_refresh_leaves_the_bound_stale_low_until_the_next_sweep() {
+        let mut g = Guard::default();
+        g.dropped(A, 0);
+        g.asked(A, 1_000, 2);
+        g.dropped(B, 0);
+        g.asked(B, 10_000, 2);
+        assert_eq!(g.expiry, 1_000 + PROTECT_MS);
+        // A refreshed: the true earliest is now B at 10_000, but the bound
+        // stays at A's old time (stale low, safe).
+        g.found(A, 50_000);
+        assert_eq!(g.expiry, 1_000 + PROTECT_MS);
+        // A re-ask once the stale bound passes runs a needless sweep and
+        // recomputes the bound to the true earliest (B); nothing expires.
+        g.dropped((9, 9, 9), 1_000 + PROTECT_MS);
+        g.asked((9, 9, 9), 1_000 + PROTECT_MS + 1, 2);
+        assert_eq!(g.holding(), 2, "A and B cannot expire yet");
+        assert_eq!(g.expiry, 10_000 + PROTECT_MS);
+    }
+
+    #[test]
+    fn the_skipped_sweeps_still_bound_protection_to_the_limit() {
+        let mut g = Guard::default();
+        let limit = 3;
+        for i in 0..3u32 {
+            g.dropped((i, 0, 0), 0);
+            g.asked((i, 0, 0), 1_000, limit);
+        }
+        assert_eq!(g.holding(), 3);
+        assert_eq!(g.expiry, 1_000 + PROTECT_MS);
+        // Many re-asks at the limit, before anything can expire: none stick,
+        // and the count stays at the limit.
+        for i in 3..100u32 {
+            g.dropped((i, 0, 0), 2_000);
+            g.asked((i, 0, 0), 2_000, limit);
+        }
+        assert_eq!(g.holding(), 3);
+        for i in 0..3u32 {
+            assert!(g.pass_over((i, 0, 0), 0, 2_000));
+        }
     }
 }
