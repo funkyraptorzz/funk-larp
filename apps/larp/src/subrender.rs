@@ -51,6 +51,19 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
+/// The recording threads the [`TRACK`] side table is sized for. The title
+/// still caps live recording at eight because a texture's state record
+/// stores each thread's context slot as a bit in a single byte; the side
+/// table stays sixteen wide so the `u8 -> u16` slot-mask detour in
+/// game_scarlett_master.exe needs no side-table change here. Do not raise
+/// the live worker clamp in [`recording_threads`] past eight until that
+/// detour lands.
+const MAX_TRACK_THREADS: usize = 16;
+/// The threads beyond [`BUILT`] the side table holds cells for.
+const TRACK_ADDED: usize = MAX_TRACK_THREADS - BUILT;
+/// Two pointers per added thread (`first_use_rec`, `worker_xrec`).
+const TRACK_CELLS: usize = TRACK_ADDED * 2;
+
 struct Live {
     table: &'static Subrender,
     base: usize,
@@ -110,7 +123,7 @@ const TRACK_TLS_SLOTS: usize = 256;
 const SHADOW_TLS_SLOTS: usize = 64;
 
 #[repr(align(64))]
-struct TrackShard(std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>>);
+struct TrackShard(std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; TRACK_CELLS]>>>);
 
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
@@ -129,10 +142,10 @@ fn track_shard(entry: usize) -> usize {
 }
 
 thread_local! {
-    /// Direct-mapped per-thread cache of `(entry -> &'static [AtomicU64; 6])`.
+    /// Direct-mapped per-thread cache of `(entry -> &'static [AtomicU64; TRACK_CELLS])`.
     /// Valid for the lifetime of the process because cells are leaked `'static`
     /// and `track_made` zeroes the atomics in place without moving the pointer.
-    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SLOTS]> =
+    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; TRACK_CELLS]); TRACK_TLS_SLOTS]> =
         const { std::cell::UnsafeCell::new([(0, std::ptr::null()); TRACK_TLS_SLOTS]) };
     /// Direct-mapped per-thread cache of `((row, thread_slot, index) -> &'static View)`.
     static SHADOW_TLS: std::cell::UnsafeCell<[((usize, usize, usize), usize); SHADOW_TLS_SLOTS]> =
@@ -140,9 +153,11 @@ thread_local! {
 }
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
-/// (5 to 7).
+/// (5 to 15; only 5 to 7 are reached until the live worker clamp is raised
+/// past eight). The index is clamped so a slot past the last cell can
+/// never run off the end of the array.
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
+    let at = ((slot - BUILT) * 2 + kind).min(TRACK_CELLS - 1);
     let tls_idx = (track_hash(entry) >> 56) & (TRACK_TLS_SLOTS - 1);
     let cached = TRACK_TLS.with(|cache| {
         // SAFETY: thread-local cell accessed strictly without re-entrancy.
@@ -154,11 +169,11 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
         }
     });
     if let Some(cells) = cached {
-        // SAFETY: `cells` is a `'static` Box::leak pointer to `[AtomicU64; 6]`.
+        // SAFETY: `cells` is a `'static` Box::leak pointer to `[AtomicU64; TRACK_CELLS]`.
         return unsafe { &(*cells)[at] };
     }
     let shard = &TRACK[track_shard(entry)].0;
-    let cells: &'static [std::sync::atomic::AtomicU64; 6] = if let Some(found) =
+    let cells: &'static [std::sync::atomic::AtomicU64; TRACK_CELLS] = if let Some(found) =
         shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied())
     {
         found
@@ -166,9 +181,9 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
         let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
         *map.get_or_insert_with(Default::default)
             .entry(entry)
-            .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+            .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; TRACK_CELLS])))
     };
-    let ptr: *const [std::sync::atomic::AtomicU64; 6] = cells;
+    let ptr: *const [std::sync::atomic::AtomicU64; TRACK_CELLS] = cells;
     TRACK_TLS.with(|cache| {
         // SAFETY: thread-local cell accessed strictly without re-entrancy.
         unsafe { (*cache.get())[tls_idx] = (entry, ptr) };
@@ -742,7 +757,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
-    // Eight at most: a recording thread's context takes a bit of a byte.
+    // Eight at most for now: a recording thread's context takes a bit of
+    // the title's one-byte state-record slot mask. The live clamp stays at
+    // eight until the `u8 -> u16` mask detour in game_scarlett_master.exe
+    // lands; the `TRACK` side table is already sized for `MAX_TRACK_THREADS`
+    // (16), so raising this clamp later needs no side-table change here.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
@@ -928,7 +947,7 @@ mod tests {
         assert_eq!(p0, p1);
         let p_other = track_cell(entry, 7, 1);
         assert_ne!(p0, p_other);
-        // SAFETY: `p0` and `p_other` point into the leaked `[AtomicU64; 6]`.
+        // SAFETY: `p0` and `p_other` point into the leaked `[AtomicU64; TRACK_CELLS]`.
         unsafe {
             (*p0).store(0xDEAD_BEEF, Ordering::Relaxed);
             (*p_other).store(0xCAFE_BABE, Ordering::Relaxed);
@@ -941,5 +960,58 @@ mod tests {
         }
         // Subsequent TLS lookup returns the exact same pointer.
         assert_eq!(track_cell(entry, 5, 0), p0);
+    }
+
+    #[test]
+    fn track_cells_math_covers_slots_five_through_fifteen() {
+        assert_eq!(MAX_TRACK_THREADS, 16);
+        assert_eq!(TRACK_ADDED, 11);
+        assert_eq!(TRACK_CELLS, 22);
+        // Every added thread's two pointers fit, and the last slot's second
+        // pointer is the last cell.
+        for slot in BUILT..MAX_TRACK_THREADS {
+            for kind in 0..2 {
+                assert!((slot - BUILT) * 2 + kind < TRACK_CELLS);
+            }
+        }
+        assert_eq!((MAX_TRACK_THREADS - 1 - BUILT) * 2 + 1, TRACK_CELLS - 1);
+    }
+
+    #[test]
+    fn track_cell_clamps_a_slot_beyond_fifteen_into_bounds() {
+        let entry = 0xABCD_EF00usize;
+        // A slot past the last is clamped to the final cell, which the last
+        // valid slot's second pointer also names.
+        let beyond = track_cell(entry, MAX_TRACK_THREADS, 0);
+        let last = track_cell(entry, MAX_TRACK_THREADS - 1, 1);
+        assert_eq!(beyond, last);
+        // SAFETY: `beyond` and `last` point into the leaked `[AtomicU64; TRACK_CELLS]`.
+        unsafe {
+            (*beyond).store(0xFEED_FACE, Ordering::Relaxed);
+            assert_eq!((*last).load(Ordering::Relaxed), 0xFEED_FACE);
+        }
+        track_made(entry, 0);
+        // SAFETY: same leaked cell, zeroed in place.
+        unsafe { assert_eq!((*beyond).load(Ordering::Relaxed), 0); }
+    }
+
+    #[test]
+    fn track_made_zeroes_every_cell() {
+        let entry = 0x5555_AAA0usize;
+        let mut cells = Vec::with_capacity(TRACK_CELLS);
+        for slot in BUILT..MAX_TRACK_THREADS {
+            for kind in 0..2 {
+                let p = track_cell(entry, slot, kind);
+                // SAFETY: `p` points into the leaked `[AtomicU64; TRACK_CELLS]`.
+                unsafe { (*p).store(0x1234_5678_9ABC_DEF0, Ordering::Relaxed) };
+                cells.push(p);
+            }
+        }
+        assert_eq!(cells.len(), TRACK_CELLS);
+        track_made(entry, 0);
+        // SAFETY: same leaked cells, zeroed in place by `track_made`.
+        for p in cells {
+            unsafe { assert_eq!((*p).load(Ordering::Relaxed), 0) };
+        }
     }
 }
