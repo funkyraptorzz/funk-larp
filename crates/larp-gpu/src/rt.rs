@@ -5552,7 +5552,7 @@ struct Geometry {
 /// Where a geometry's triangles are in title memory, as its build named them: what the report
 /// needs to read one triangle again.
 #[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Source {
     vertices_at: u64,
     indices_at: u64,

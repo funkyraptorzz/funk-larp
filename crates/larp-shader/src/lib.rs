@@ -159,6 +159,9 @@ pub fn aux_sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_SAME_PAGE",
     "LARP_BVH_VEC16",
+    "LARP_DESCHOIST_MAX_HOIST",
+    "LARP_DESCHOIST_MAX_UNIFORM",
+    "LARP_DIRECT_CBV_BUDGET",
     "LARP_DXC_DIR",
     "LARP_DXC_OPT",
     "LARP_EARLY_DEPTH_RECOVER",
