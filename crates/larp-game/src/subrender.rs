@@ -297,6 +297,13 @@ pub struct Subrender {
     pub index_at: usize,
     /// The index bytes of the threads that can be added, in order.
     pub added: &'static [u8],
+    /// Retail scheduler lock, wake wrapper and 128-entry task ring.
+    pub queue_mutex_rva: usize,
+    pub set_event_rva: usize,
+    pub ring_base_rva: usize,
+    pub ring_write_idx_rva: usize,
+    pub ring_read_idx_rva: usize,
+    pub ring_count_rva: usize,
 }
 
 use crate::mips::CallSite;
@@ -423,4 +430,10 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // and of six lie back to back: two index bytes 5, 6, 7, 10, 12 or 14
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
+    queue_mutex_rva: 0x4E9_B640,
+    set_event_rva: 0x5930,
+    ring_base_rva: 0x9C3_BA30,
+    ring_write_idx_rva: 0x9C3_BE48,
+    ring_read_idx_rva: 0x9C3_BE4C,
+    ring_count_rva: 0x9C3_BE50,
 };
