@@ -1216,11 +1216,36 @@ const PIECE: usize = 64 << 10;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, a batch to each call
-/// of it, and the word that there is something.
-struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
-    more: std::sync::Condvar,
+/// A runnable piece of wide work, by shared reference. The jobs of one call
+/// of [`wide_typed`] are stored contiguously in one allocation and claimed
+/// in contiguous runs by the kept threads: there is no per-job allocation.
+pub(crate) trait WideJob: Send + Sync + 'static {
+    fn run(&self);
+}
+
+/// How many contiguous jobs a worker claims at once ([`wide_typed`]).
+const WIDE_CHUNK: usize = 8;
+
+/// A type-erased source of contiguous jobs ([`TypedTask`]): claims and runs
+/// the next run of jobs, and says whether any are left.
+trait Claim: Send + Sync {
+    /// Claims and runs the next contiguous run of jobs; `true` if any ran.
+    /// `mine` is whether the claiming thread is the one that called
+    /// [`wide_typed`], for the per-worker timing split.
+    fn claim(&self, mine: bool) -> bool;
+
+    /// Whether jobs remain to claim.
+    fn remaining(&self) -> bool;
+}
+
+/// The jobs of one call of [`wide_typed`], claimed in runs.
+struct TypedTask<T: WideJob> {
+    jobs: Arc<Vec<T>>,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+    wake: (Mutex<()>, std::sync::Condvar),
+    #[cfg(feature = "diagnostics")]
+    times: TimesAcc,
 }
 
 /// The jobs of one call of [`wide`] not yet taken: the call's number and
@@ -1228,6 +1253,132 @@ struct Workers {
 struct WideBatch {
     id: u64,
     jobs: std::collections::VecDeque<Job>,
+}
+
+/// The typed jobs of one call of [`wide_typed`] not yet taken.
+struct TypedBatch {
+    id: u64,
+    claim: Arc<dyn Claim>,
+}
+
+/// Threads kept for [`wide`] and [`wide_typed`]: what they are to do, a
+/// batch to each call, and the word that there is something.
+struct Workers {
+    state: Mutex<State>,
+    more: std::sync::Condvar,
+}
+
+/// The boxed jobs ([`wide`]) and typed jobs ([`wide_typed`]) not yet taken.
+#[derive(Default)]
+struct State {
+    jobs: Vec<WideBatch>,
+    typed: Vec<TypedBatch>,
+}
+
+/// The boxed or typed work a worker takes at once.
+enum WideWork {
+    Boxed(Job),
+    Typed(TypedBatch),
+}
+
+/// Aggregate timing of one [`wide_typed`] call (zeroed without diagnostics):
+/// the summed job time, the longest job, and the submitting thread's own
+/// share. Reported through `crate::host`'s `WIDE_REFRESH`.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WideTimes {
+    pub(crate) sum: u64,
+    pub(crate) max: u64,
+    pub(crate) me: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct TimesAcc {
+    sum: AtomicU64,
+    max: AtomicU64,
+    me: AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl TimesAcc {
+    fn add(&self, acc: WorkerTime, mine: bool) {
+        self.sum.fetch_add(acc.sum, Ordering::Relaxed);
+        self.max.fetch_max(acc.max, Ordering::Relaxed);
+        if mine {
+            self.me.fetch_add(acc.sum, Ordering::Relaxed);
+        }
+    }
+
+    fn load(&self) -> WideTimes {
+        WideTimes {
+            sum: self.sum.load(Ordering::Relaxed),
+            max: self.max.load(Ordering::Relaxed),
+            me: self.me.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One worker's timing of the jobs it ran in one claim.
+#[cfg(feature = "diagnostics")]
+#[derive(Default, Clone, Copy)]
+struct WorkerTime {
+    sum: u64,
+    max: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl WorkerTime {
+    fn note(&mut self, us: u64) {
+        self.sum += us;
+        self.max = self.max.max(us);
+    }
+}
+
+impl<T: WideJob> TypedTask<T> {
+    fn new(jobs: Arc<Vec<T>>) -> Self {
+        let n = jobs.len();
+        TypedTask {
+            jobs,
+            next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(n),
+            wake: (Mutex::new(()), std::sync::Condvar::new()),
+            #[cfg(feature = "diagnostics")]
+            times: TimesAcc::default(),
+        }
+    }
+}
+
+impl<T: WideJob> Claim for TypedTask<T> {
+    fn claim(&self, mine: bool) -> bool {
+        let start = self.next.fetch_add(WIDE_CHUNK, Ordering::Relaxed);
+        if start >= self.jobs.len() {
+            return false;
+        }
+        let end = (start + WIDE_CHUNK).min(self.jobs.len());
+        #[cfg(feature = "diagnostics")]
+        let mut acc = WorkerTime::default();
+        for job in &self.jobs[start..end] {
+            #[cfg(feature = "diagnostics")]
+            let at = std::time::Instant::now();
+            job.run();
+            #[cfg(feature = "diagnostics")]
+            acc.note(at.elapsed().as_micros() as u64);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.times.add(acc, mine);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = mine;
+        let ran = end - start;
+        if self.remaining.fetch_sub(ran, Ordering::AcqRel) == ran {
+            let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.1.notify_all();
+        }
+        true
+    }
+
+    fn remaining(&self) -> bool {
+        self.remaining.load(Ordering::Acquire) > 0
+    }
 }
 
 thread_local! {
@@ -1266,7 +1417,7 @@ fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        state: Mutex::new(State::default()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -1276,18 +1427,34 @@ fn workers() -> &'static Workers {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let work = {
+                        let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
+                            if let Some(job) = next_job(&mut state.jobs) {
+                                break WideWork::Boxed(job);
                             }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            if let Some(pos) = state.typed.iter().position(|t| t.claim.remaining()) {
+                                break WideWork::Typed(state.typed.remove(pos));
+                            }
+                            state = workers.more.wait(state).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let _zone = larp_tracy::zone!("refresh job");
-                    job();
+                    match work {
+                        WideWork::Boxed(job) => {
+                            let _zone = larp_tracy::zone!("refresh job");
+                            job();
+                        }
+                        WideWork::Typed(batch) => {
+                            let _zone = larp_tracy::zone!("refresh job");
+                            batch.claim.claim(false);
+                            if batch.claim.remaining() {
+                                let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.typed.push(batch);
+                                workers.more.notify_all();
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -1312,7 +1479,7 @@ fn wide(jobs: Vec<Job>) {
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
             .into_iter()
             .map(|job| {
@@ -1327,15 +1494,15 @@ fn wide(jobs: Vec<Job>) {
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        state.jobs.push(WideBatch { id, jobs });
     }
     workers.more.notify_all();
     loop {
         let job = {
-            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
+            let foreign = state.jobs.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| state.jobs[i].id != id);
+            let job = next_job(&mut state.jobs);
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
@@ -1362,10 +1529,75 @@ fn wide(jobs: Vec<Job>) {
     WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
 }
 
-/// [`wide`], for the host's own work on host copies (a submission's
-/// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+/// [`wide`], for homogeneous typed jobs stored contiguously: the host's
+/// refreshes (`crate::host`'s `Batch`) run by reference, claimed in runs.
+/// Returns the job store (with its capacity retained for reuse) and the
+/// aggregate timing ([`WideTimes`], zeroed without diagnostics).
+pub(crate) fn wide_typed<T: WideJob>(jobs: Vec<T>) -> (Vec<T>, WideTimes) {
+    let _zone = larp_tracy::zone!("refreshes spread over threads");
+    if jobs.len() < 2 {
+        for job in &jobs {
+            job.run();
+        }
+        return (jobs, WideTimes::default());
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let id = CALLS.fetch_add(1, Ordering::Relaxed);
+    let behind = WIDE_BEHIND.with(|b| b.get());
+    let started = std::time::Instant::now();
+    let workers = workers();
+    let jobs = Arc::new(jobs);
+    let task = Arc::new(TypedTask::new(jobs.clone()));
+    {
+        let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.typed.push(TypedBatch { id, claim: task.clone() });
+    }
+    workers.more.notify_all();
+    loop {
+        let taken = {
+            let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.typed.iter().position(|t| t.claim.remaining()) {
+                Some(pos) => {
+                    let batch = state.typed.remove(pos);
+                    let mine = batch.id == id;
+                    Some((batch, mine))
+                }
+                None => None,
+            }
+        };
+        let Some((batch, mine)) = taken else { break };
+        if !mine {
+            WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
+        }
+        batch.claim.claim(mine);
+        if batch.claim.remaining() {
+            let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.typed.push(batch);
+            workers.more.notify_all();
+        }
+    }
+    let ran = started.elapsed();
+    {
+        let mut guard = task.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _noted = crate::stall::doing(crate::stall::Doing::WideWait, task.remaining.load(Ordering::Acquire) as u64);
+        while task.remaining.load(Ordering::Acquire) > 0 {
+            guard = task.wake.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    let at = if behind { 3 } else { 0 };
+    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let times = task.times.load();
+    #[cfg(not(feature = "diagnostics"))]
+    let times = WideTimes::default();
+    drop(task);
+    let jobs = match Arc::try_unwrap(jobs) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    (jobs, times)
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -7042,5 +7274,78 @@ mod range_bookkeeping_tests {
         list.reserve_exact(most + 1);
         drop(list);
         assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wide_typed_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// A job that adds a known value to a shared counter: enough to see that
+    /// every job runs exactly once, in any order.
+    struct AddJob {
+        sum: Arc<AtomicU64>,
+        add: u64,
+    }
+
+    impl WideJob for AddJob {
+        fn run(&self) {
+            self.sum.fetch_add(self.add, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn wide_typed_matches_serial_for_every_batch_shape() {
+        // The serial path (`len < 2`) and the wide path (`len >= 2`) must
+        // agree: every job runs exactly once.
+        for n in [0usize, 1, 2, 3, WIDE_CHUNK, WIDE_CHUNK + 1, 2 * WIDE_CHUNK + 3, 64] {
+            let sum = Arc::new(AtomicU64::new(0));
+            let jobs: Vec<AddJob> = (0..n).map(|i| AddJob { sum: sum.clone(), add: i as u64 + 1 }).collect();
+            let expected: u64 = (1..=n as u64).sum();
+            let (returned, _) = wide_typed(jobs);
+            assert_eq!(sum.load(Ordering::SeqCst), expected, "n={n}: every job ran exactly once");
+            assert_eq!(returned.len(), n, "n={n}: jobs run by reference and are returned");
+        }
+    }
+
+    #[test]
+    fn wide_typed_returns_only_after_all_jobs_complete() {
+        let n = 128usize;
+        let sum = Arc::new(AtomicU64::new(0));
+        let jobs: Vec<AddJob> = (0..n).map(|_| AddJob { sum: sum.clone(), add: 1 }).collect();
+        let expected = n as u64;
+        let _ = wide_typed(jobs);
+        // No job may still be in flight: the aggregate is complete the
+        // moment `wide_typed` returns.
+        assert_eq!(sum.load(Ordering::SeqCst), expected);
+    }
+
+    #[test]
+    fn wide_typed_reuses_the_job_store_capacity() {
+        let n = 2 * WIDE_CHUNK + 1;
+        let sum = Arc::new(AtomicU64::new(0));
+        let mut jobs: Vec<AddJob> = (0..n).map(|i| AddJob { sum: sum.clone(), add: i as u64 }).collect();
+        jobs.reserve(256);
+        let capacity = jobs.capacity();
+        assert!(capacity >= n);
+        let (returned, _) = wide_typed(jobs);
+        assert_eq!(returned.len(), n);
+        assert!(returned.capacity() >= capacity, "capacity retained for reuse");
+    }
+
+    #[test]
+    fn wide_typed_empty_and_single_batches_run_inline() {
+        let (empty, times) = wide_typed::<AddJob>(Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(times.sum, 0);
+        assert_eq!(times.max, 0);
+        assert_eq!(times.me, 0);
+
+        let sum = Arc::new(AtomicU64::new(0));
+        let (one, _) = wide_typed(vec![AddJob { sum: sum.clone(), add: 5 }]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(sum.load(Ordering::SeqCst), 5);
     }
 }

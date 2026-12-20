@@ -4401,6 +4401,10 @@ pub(crate) struct HostList {
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Lock-free hint: true while [`card_declared`] or [`card_closed`] may
+    /// be non-empty, so their clearing can skip the locks once both are
+    /// proven empty.
+    card_state: std::sync::atomic::AtomicBool,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -9131,6 +9135,7 @@ impl Host {
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
+                card_state: std::sync::atomic::AtomicBool::new(false),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -14755,6 +14760,7 @@ impl HostList {
             let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
             dest.writing(dst, len);
         }
+        self.card_state.store(true, Ordering::Release);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
@@ -15396,6 +15402,17 @@ impl HostList {
             .push(Step::HostRead(src as usize, len, Box::new(work)));
     }
 
+    /// Clears [`card_declared`] and [`card_closed`] from an earlier
+    /// submission, skipping both locks once the emptiness hint
+    /// ([`card_state`]) proves them empty (the common case: most lists do
+    /// no card copies).
+    fn clear_card_state(&self) {
+        if self.card_state.swap(false, Ordering::Acquire) {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
@@ -15439,8 +15456,11 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Clear the list's card-copy declaration state from any earlier
+        // submission, unless the hint says it is already empty (the common
+        // case: most lists do no card copies). Empty deferred lists still
+        // clear here, so a list that stopped doing card copies lets go.
+        self.clear_card_state();
         if !had_deferred {
             return false;
         }
@@ -15558,6 +15578,7 @@ impl HostList {
                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
                                         shadow.closing(*a, b - a);
                                     }
+                                    self.card_state.store(true, Ordering::Release);
                                     self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
                                         shadow.clone(),
                                         *a,
@@ -15697,6 +15718,12 @@ struct Gathered {
     exact_members: Vec<(usize, usize, Ask)>,
 }
 
+impl crate::shadow::WideJob for Gathered {
+    fn run(&self) {
+        Batch::update(self);
+    }
+}
+
 impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
@@ -15762,12 +15789,12 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        Self::update(&gathered);
     }
 
     /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
-        let Gathered { shadow, from, to, .. } = &gathered;
+    fn update(gathered: &Gathered) {
+        let Gathered { shadow, from, to, .. } = gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -15842,41 +15869,25 @@ impl Batch {
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
-            let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
+            // The gathered refreshes move into one shared, contiguous store
+            // that the kept threads claim in runs ([`crate::shadow::wide_typed`]),
+            // run by reference ([`Batch::update`]): no per-copy allocation.
+            let refreshes = std::mem::take(&mut self.refreshes);
+            let (refreshes, times) = crate::shadow::wide_typed(refreshes);
+            self.refreshes = refreshes;
+            self.refreshes.reuse();
             let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
-            {
+            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
+            // and the submitting thread's own share (zero without diagnostics).
+            for (i, v) in [1, wall, n, times.sum, times.max, times.me].into_iter().enumerate() {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                Self::update(&gathered);
             }
         }
         if ahead {
@@ -22406,6 +22417,7 @@ pub(crate) mod pix_test_support {
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
+            card_state: std::sync::atomic::AtomicBool::new(false),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
@@ -22488,6 +22500,32 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+}
+
+#[cfg(test)]
+mod card_state_tests {
+    use super::pix_test_support::mock_host_list;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn clear_card_state_skips_empty_and_resets_the_hint() {
+        let (host_list, _log) = mock_host_list();
+        // Fresh list: the hint is false and both lists are empty; clearing
+        // is a no-op that leaves the hint false.
+        assert!(!host_list.card_state.load(Ordering::Acquire));
+        host_list.clear_card_state();
+        assert!(!host_list.card_state.load(Ordering::Acquire));
+        assert!(host_list.card_declared.lock().unwrap().is_empty());
+        assert!(host_list.card_closed.lock().unwrap().is_empty());
+
+        // A marked hint clears and resets even when the lists were already
+        // empty (a marked hint is a conservative "may be non-empty" flag).
+        host_list.card_state.store(true, Ordering::Release);
+        host_list.clear_card_state();
+        assert!(!host_list.card_state.load(Ordering::Acquire));
+        assert!(host_list.card_declared.lock().unwrap().is_empty());
+        assert!(host_list.card_closed.lock().unwrap().is_empty());
     }
 }
 
