@@ -363,7 +363,7 @@ pub const FIELDS: &[Field] = &[
     hint(opt(4, "kept_mips_mb", "Texture retention", "Keep texture mip levels in memory. Default is 512 MiB.", &["default", "512", "1024", "2048"], "default"), "In MiB. Default is 512."),
     hint(opt(4, "alias_share", "Shared render targets", "Default shares memory on GPUs with less than 10 GB.", &["default", "off", "on"], "default"), "Default enables sharing below 10 GB of VRAM."),
     hint(opt(4, "shader_wait", "Pipeline wait", "Full (Strict) waits for a late pipeline and never skips a draw. Skip (Relaxed) skips a draw whose pipeline is not compiled yet.", &["full", "skip"], "full"), "Strict is recommended after one Prepare Shaders run."),
-    hint(opt(4, "warm_mode", "Startup shader warm-up", "All (Full, default) compiles the whole recorded catalog up front for the fewest in-game compile stutters. Selective (Fast) compiles only the pipelines recorded draws are known to need at startup.", &["all", "selective"], "all"), "Full makes the first launch much longer."),
+    hint(opt(4, "warm_mode", "Startup shader warm-up", "Selective (default) compiles only needed or changed pipelines at startup. All compiles the whole recorded catalog up front.", &["all", "selective"], "selective"), "Only applies when Shader preparation is Balanced."),
     opt(4, "hot_pipelines", "Startup pipelines", "Limit the number of frequently used pipelines loaded at startup.", &["default", "0", "2000", "4000", "8000"], "default"),
     opt(4, "bg_prewarm", "Background prewarm", "Prepare additional pipelines in the background.", TOGGLE, "off"),
     opt(4, "bg_prewarm_threads", "Prewarm workers", "Limit CPU workers used during background preparation.", &["1", "2", "3", "4"], "2"),
@@ -470,8 +470,8 @@ pub const VODKA_FIELDS: &[Field] = &[
     place_opt("shader_replace_dir", "Shader replacements folder", "Folder of replacement shaders. default is shader-replace\\ beside the launcher.", "Default: shader-replace\\"),
     hint(opt(4, "dlss_int8", "DLSS INT8 acceleration", "Use INT8 math for DLSS on RTX 20 and 30 series GPUs.", TOGGLE, "off"), "RTX 20 and 30 series."),
     opt(4, "dlss_sharpener", "DLSS sharpener", "Sharpen the DLSS picture with RCAS or CAS. Default leaves the engine's choice.", &["default", "off", "rcas", "cas"], "default"),
-    // The v1.6.2 script's default. There, Full also sets LARP_WARM=all (over Startup shader warm-up) and Fast LARP_WARM=used.
-    hint(opt(4, "shader_prep", "Shader preparation", "CPU workers for Translate shaders (CPU only): Full every core, Balanced half, Fast two. With the v1.6.2 launch script Full also compiles the whole catalog at startup and Fast only the used pipelines, over Startup shader warm-up.", &["full", "balanced", "fast"], "full"), "Full and Fast override Startup shader warm-up."),
+    // Auto (default): Full (all) on a fresh install with no cache yet, then selective on every launch after.
+    hint(opt(4, "shader_prep", "Shader preparation", "Auto (default) compiles the full catalog once on a fresh install, then switches to selective so repeat launches and updates only compile new or changed shaders. Full always warms everything; Fast warms only used pipelines.", &["auto", "full", "balanced", "fast"], "auto"), "Auto skips already-compiled shaders on repeat launches."),
     opt(4, "lazy_pipelines", "Lazy pipeline compilation", "Compile pipelines when first drawn instead of during preparation.", TOGGLE, "off"),
 ];
 
@@ -1175,7 +1175,7 @@ mod tests {
             let f = field(key).unwrap();
             assert_eq!(f.file, FileKind::Options, "{key}");
             assert_eq!(f.values, values, "{key}");
-            assert_eq!(defaults[key], values[0], "{key}");
+            assert_eq!(defaults[key], f.default, "{key}");
             assert!(!accepts(f, "bogus"), "{key}");
         }
         assert!(script.contains("$env:LARP_WARM = 'all'"));
@@ -1200,7 +1200,7 @@ mod tests {
         // The v1.6.2 script (engine branch) dropped the two pipeline budgets and
         // gives these defaults; the older one lists the budgets. Both must pass
         // `the_launch_scripts_table_covers_every_options_key`.
-        let v162 = "$opt = @{\n    shader_wait = 'full'\n    dlss_sharpener      = 'default'\n    shader_prep         = 'full'\n}\n";
+        let v162 = "$opt = @{\n    shader_wait = 'full'\n    dlss_sharpener      = 'default'\n    shader_prep         = 'auto'\n}\n";
         let defaults = script_defaults(v162);
         for f in VODKA_FIELDS.iter().filter(|f| defaults.contains_key(f.key)) {
             assert_eq!(defaults[f.key], f.default, "{}", f.key);

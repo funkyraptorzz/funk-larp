@@ -3084,11 +3084,27 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ullAvailPageFile, m.ullAvailPhys))
 }
 
-/// The commit/physical RAM headroom under which bulk compilation is throttled to
-/// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`]).
-const COMMIT_LOW_BYTES: u64 = 2 << 30;
-/// The workers that keep compiling while memory headroom is low.
-const THROTTLED_WORKERS: usize = 2;
+/// Dynamic bulk-compile worker limit based on Windows virtual commit headroom
+/// and free physical RAM. Physical RAM dips often just reflect Windows standby
+/// caching of written pipeline blobs when commit headroom is still huge, so we
+/// only drop aggressively when virtual commit itself is genuinely running out.
+fn dynamic_compile_limit(max_workers: usize, commit: u64, phys: u64) -> usize {
+    const GIB: u64 = 1 << 30;
+    const HALF_GIB: u64 = 512 << 20;
+    if commit < GIB {
+        2.min(max_workers)
+    } else if commit < 2 * GIB {
+        4.min(max_workers)
+    } else if commit < 4 * GIB || phys < GIB + HALF_GIB {
+        (max_workers / 2).max(4.min(max_workers))
+    } else {
+        max_workers
+    }
+}
+
+/// Configured steady/bulk max worker count so [`wait_for_commit_headroom`] can
+/// step down dynamically instead of slamming straight to 2 workers.
+static BULK_MAX_WORKERS: AtomicUsize = AtomicUsize::new(8);
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
 /// render-phase wait, before gameplay).
@@ -3096,83 +3112,80 @@ pub(super) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
-/// During bulk first-time pipeline compilation, cap extra workers (`worker >= 2`)
-/// if Windows commit headroom OR available physical RAM drops below 2 GiB until
-/// both recover above 3 GiB (or bulk compilation ends), preventing OOM / pagefile
-/// thrashing without deadlocking popped jobs (Vodka #239).
+/// During bulk first-time pipeline compilation, dynamically step extra workers
+/// down using [`dynamic_compile_limit`] instead of slamming all workers down to
+/// 2 whenever free physical RAM dips while commit headroom is still healthy.
 fn wait_for_commit_headroom(worker: usize) {
-    const RESUME_BYTES: u64 = 3 << 30;
     const SAMPLE_STRIDE: u64 = 8;
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
-    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static THROTTLED: AtomicUsize = AtomicUsize::new(0);
     static BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
 
-    if worker < THROTTLED_WORKERS {
+    if worker < 2 {
         return;
     }
-    let already = THROTTLED.load(Ordering::Relaxed);
-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+    let max_workers = BULK_MAX_WORKERS.load(Ordering::Relaxed).max(2);
+    let active_throttle = THROTTLED.load(Ordering::Relaxed);
+    if active_throttle == 0 && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
         return;
     }
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    let mut limit = dynamic_compile_limit(max_workers, commit, phys);
+    if limit >= max_workers && active_throttle == 0 {
+        return;
+    }
+    if worker < limit {
         return;
     }
     {
         let mut began = BEGAN.lock().unwrap_or_else(|e| e.into_inner());
-        if !THROTTLED.swap(true, Ordering::Relaxed) {
+        let prev = THROTTLED.swap(limit, Ordering::Relaxed);
+        if prev == 0 || prev != limit {
             tracing::warn!(
+                limit,
+                max_workers,
                 avail_commit_mb = commit >> 20,
                 avail_phys_mb = phys >> 20,
-                "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory recovers"
+                "host pipeline workers: adjusting bulk compile limit dynamically for memory headroom"
             );
-            *began = Some(Instant::now());
+            if began.is_none() {
+                *began = Some(Instant::now());
+            }
         }
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+    while worker >= limit && limit < max_workers && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
                 commit = c;
                 phys = p;
+                limit = dynamic_compile_limit(max_workers, commit, phys);
+                THROTTLED.store(if limit < max_workers { limit } else { 0 }, Ordering::Relaxed);
             }
             None => break,
         }
     }
-    // One worker says how long the throttle held and where memory stands, and
-    // clears the episode; the others find none and say nothing.
-    let mut began = BEGAN.lock().unwrap_or_else(|e| e.into_inner());
-    THROTTLED.store(false, Ordering::Relaxed);
-    if let Some(held) = began.take() {
-        let recovered = commit >= RESUME_BYTES && phys >= RESUME_BYTES;
-        if recovered {
+    if limit >= max_workers || !bulk_building() {
+        let mut began = BEGAN.lock().unwrap_or_else(|e| e.into_inner());
+        THROTTLED.store(0, Ordering::Relaxed);
+        if let Some(held) = began.take() {
             tracing::info!(
                 held_ms = held.elapsed().as_millis() as u64,
                 avail_commit_mb = commit >> 20,
                 avail_phys_mb = phys >> 20,
-                "host pipeline workers: memory headroom recovered; resuming bulk compile"
-            );
-        } else {
-            tracing::info!(
-                held_ms = held.elapsed().as_millis() as u64,
-                avail_commit_mb = commit >> 20,
-                avail_phys_mb = phys >> 20,
-                "host pipeline workers: bulk compile ended; releasing the memory throttle"
+                "host pipeline workers: memory headroom recovered; resuming full bulk compile"
             );
         }
     }
 }
 
-/// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// `cap` (the most workers the PC's memory lets compile at once,
-/// [`memory_cap`] or the startup [`startup_memory_cap`]) so concurrent D3D12
-/// driver compiles (~400–600 MB working set each) do not exhaust system memory
-/// or thrash the pagefile on 16–32 GiB PCs.
+/// Default pipeline compiler worker count: aggressive `logical - 2` (leaves 2
+/// cores free so the PC stays responsive) capped by `cap`.
 fn default_workers_for(logical: usize, cap: usize) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
+    let cpu_target = logical.saturating_sub(2).clamp(2, 32);
     cpu_target.min(cap).max(2)
 }
 
@@ -3286,7 +3299,7 @@ fn startup_raise(logical: usize, ram_gib: Option<u64>, headroom: Option<(u64, u6
             return 0;
         }
         return if logical >= STARTUP_RAISE_HIGH_LOGICAL && commit >= STARTUP_RAISE_COMFORT_COMMIT_BYTES {
-            14
+            logical.saturating_sub(2).clamp(14, 32)
         } else {
             12
         };
@@ -3372,6 +3385,7 @@ fn workers() -> bool {
         let mut running = false;
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         let (steady, while_held) = worker_count();
+        BULK_MAX_WORKERS.store(while_held, Ordering::Relaxed);
         let _ = WORKER_SETUP.set((steady, preload));
         crate::cpus::bulk_pool("pipeline makers", while_held);
         super::drivercomp::configure(while_held, is_windows_amd_non_rdna4().then_some(WIN_AMD_NON_RDNA4_CAP));
@@ -4772,18 +4786,18 @@ mod tests {
         assert_eq!(memory_cap(Some(63)), 16);
         assert_eq!(memory_cap(Some(127)), 24);
         assert_eq!(memory_cap(None), 8);
-        // Three quarters of the logical processors, never past the cap, never
-        // below 2.
+        // Logical processors minus 2 (aggressive, keeps 2 cores free), never
+        // past the cap, never below 2.
         assert_eq!(default_workers_for(12, 8), 8);
         assert_eq!(default_workers_for(12, 4), 4);
         assert_eq!(default_workers_for(12, 6), 6);
-        assert_eq!(default_workers_for(12, 12), 9);
-        assert_eq!(default_workers_for(12, 24), 9);
+        assert_eq!(default_workers_for(12, 12), 10);
+        assert_eq!(default_workers_for(12, 24), 10);
         assert_eq!(default_workers_for(32, 16), 16);
         assert_eq!(default_workers_for(32, 24), 24);
         assert_eq!(default_workers_for(64, 24), 24);
         assert_eq!(default_workers_for(1, 24), 2);
-        assert_eq!(default_workers_for(4, 24), 3);
+        assert_eq!(default_workers_for(4, 24), 2);
     }
 
     #[test]
@@ -4795,9 +4809,9 @@ mod tests {
         // 32 GiB reported with free RAM and commit raises to 12.
         assert_eq!(startup_memory_cap(12, Some(31), Some(gib(8))), 12);
         assert_eq!(startup_memory_cap(24, Some(31), Some(gib(8))), 12);
-        // 16+ logical cores with comfortable commit headroom raise to 14.
+        // 16+ logical cores with comfortable commit headroom raise to logical - 2 (min 14, max 32).
         assert_eq!(startup_memory_cap(16, Some(31), Some(gib(16))), 14);
-        assert_eq!(startup_memory_cap(20, Some(31), Some((16 << 30, 8 << 30))), 14);
+        assert_eq!(startup_memory_cap(20, Some(31), Some((16 << 30, 8 << 30))), 18);
         // Short of the commit/phys floors no raise.
         assert_eq!(startup_memory_cap(20, Some(31), Some(gib(7))), 8);
         assert_eq!(startup_memory_cap(20, Some(31), Some((7 << 30, 8 << 30))), 8);
@@ -4813,8 +4827,8 @@ mod tests {
         assert_eq!(startup_memory_cap(8, Some(15), Some(gib(8))), 6);
         assert_eq!(startup_memory_cap(7, Some(15), Some(gib(8))), 4);
         assert_eq!(startup_memory_cap(12, Some(15), Some(gib(5))), 4);
-        // A 64 GiB PC already has 16 from the base cap.
-        assert_eq!(startup_memory_cap(20, Some(63), Some(gib(16))), 16);
+        // A 64 GiB / 20-thread PC raises to logical - 2 (18).
+        assert_eq!(startup_memory_cap(20, Some(63), Some(gib(16))), 18);
     }
 
     #[test]
@@ -5025,8 +5039,8 @@ mod tests {
         assert_eq!(hold_workers_for(64, 24), 24);
         assert_eq!(hold_workers_for(1, 24), 2);
         assert_eq!(hold_workers_for(2, 24), 2);
-        // Never below the steady count (3 of 4 processors).
-        assert_eq!(hold_workers_for(4, 24), 3);
+        // Never below the steady count (logical - 2, min 2).
+        assert_eq!(hold_workers_for(4, 24), 2);
         for (logical, cap) in [(1, 24), (4, 24), (12, 8), (32, 24), (128, 4), (16, 14)] {
             assert!(hold_workers_for(logical, cap) >= default_workers_for(logical, cap), "{logical} {cap}");
         }
@@ -5035,6 +5049,21 @@ mod tests {
         assert!(!leaves(12, 12, true));
         assert!(leaves(12, 12, false));
         assert!(leaves(15, 12, false));
+    }
+
+    #[test]
+    fn dynamic_compile_limit_steps_down_smoothly_without_slamming_to_two() {
+        let gib = |n: u64| n << 30;
+        // High commit (41 GiB) with low physical standby (2 GiB): full speed!
+        assert_eq!(dynamic_compile_limit(18, gib(41), gib(2)), 18);
+        // Very low physical RAM (<1.5 GiB) with healthy commit: step down to half, never 2.
+        assert_eq!(dynamic_compile_limit(18, gib(41), gib(1)), 9);
+        // Commit 2-4 GiB: half.
+        assert_eq!(dynamic_compile_limit(18, gib(3), gib(8)), 9);
+        // Commit 1-2 GiB: 4 workers.
+        assert_eq!(dynamic_compile_limit(18, gib(1) + (512 << 20), gib(8)), 4);
+        // Commit <1 GiB (genuine OOM risk): emergency floor 2.
+        assert_eq!(dynamic_compile_limit(18, 512 << 20, gib(8)), 2);
     }
 
     #[test]

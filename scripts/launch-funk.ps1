@@ -117,8 +117,8 @@ $opt = @{
     shader_replace_dir  = 'default'
     dlss_int8           = 'off'
     dlss_sharpener      = 'default'
-    shader_prep         = 'full'
-    warm_mode           = 'all'
+    shader_prep         = 'auto'
+    warm_mode           = 'selective'
     lazy_pipelines      = 'off'
     weather_fix         = 'on'
     rain_fix            = 'on'
@@ -207,13 +207,38 @@ if ($opt['shader_replace_dir'] -and $opt['shader_replace_dir'] -ne 'default') {
 }
 if ($opt['dlss_int8'] -eq 'on') { $env:LARP_DLSS_INT8 = '1' }
 if ($opt['dlss_sharpener'] -and $opt['dlss_sharpener'] -ne 'default') { $env:LARP_DLSS_SHARPENER = $opt['dlss_sharpener'] }
-# warm_mode (selective | all) sets LARP_WARM; shader_prep = full/fast below still
-# overrides it. A Prepare Shaders (LARP_PRELOAD=1) run makes the full catalog either way.
+# warm_mode (selective | all) sets LARP_WARM; shader_prep overrides it:
+#   auto     (default): Full (all) on a fresh install with no pipeline cache yet,
+#                       then selective on every repeat launch / update (skips
+#                       cached pipelines and only compiles new or changed ones).
+#   full              : always warm the whole catalog up front (LARP_WARM=all).
+#   balanced          : respect warm_mode directly.
+#   fast              : only warm used pipelines (LARP_WARM=used).
 if ($opt['warm_mode'] -and $opt['warm_mode'] -ne 'default') {
     if ($opt['warm_mode'] -notin @('selective', 'all')) { throw "${ini}: warm_mode must be default, selective or all" }
     $env:LARP_WARM = $opt['warm_mode']
 }
-if ($opt['shader_prep'] -eq 'full') { $env:LARP_WARM = 'all' } elseif ($opt['shader_prep'] -eq 'fast') { $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off'; $env:LARP_PRELOAD_THREADS = 'medium' }
+if ($opt['shader_prep'] -eq 'auto') {
+    $hasBlobCache = $false
+    if ($env:LARP_CACHE_DIR -and (Test-Path -LiteralPath $env:LARP_CACHE_DIR)) {
+        $pipeDirs = @(Get-ChildItem -LiteralPath $env:LARP_CACHE_DIR -Directory -Filter 'pipelines*' -ErrorAction SilentlyContinue)
+        foreach ($pd in $pipeDirs) {
+            if ((Get-ChildItem -LiteralPath $pd.FullName -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 10).Count -ge 10) {
+                $hasBlobCache = $true
+                break
+            }
+        }
+        if (-not $hasBlobCache) {
+            $manifestHit = Get-ChildItem -LiteralPath $env:LARP_CACHE_DIR -File -Filter '*manifest*' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($manifestHit) { $hasBlobCache = $true }
+        }
+    }
+    $env:LARP_WARM = if ($hasBlobCache) { 'selective' } else { 'all' }
+} elseif ($opt['shader_prep'] -eq 'full') {
+    $env:LARP_WARM = 'all'
+} elseif ($opt['shader_prep'] -eq 'fast') {
+    $env:LARP_WARM = 'used'; $env:LARP_PRELOAD_COLD = 'off'; $env:LARP_PRELOAD_THREADS = 'medium'
+}
 if ($opt['lazy_pipelines'] -eq 'on') { $env:LARP_PRELOAD = '0' }
 foreach ($key in @('weather_fix', 'rain_fix')) {
     if ($opt[$key] -notin @('on', 'off')) { throw "${ini}: $key must be on or off" }
