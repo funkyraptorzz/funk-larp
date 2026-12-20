@@ -7,6 +7,7 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
@@ -1182,8 +1183,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// scalar buffer loads at offsets fixed in its code below 64 KiB, each from a descriptor loaded
 /// from that fixed place alone (no choice, no lane's own, not read as numbers or as any other
 /// kind of view, nothing of the table read at a place the code computes): with the end of the
-/// bytes read and the count of loads, most loads first (then by place, so a translation is
-/// the same every time). [`lower`] reads the first of them through root CBVs of their own.
+/// bytes read and the count of loads, most loads first, a load inside a loop worth more than
+/// one in straight-line code (then by place, so a translation is the same every time).
+/// [`lower`] reads the first of them through root CBVs of their own.
 fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u32), u32, u32)> {
     let table = |load: &Site| {
         let a = *scalar.get(load)?;
@@ -1208,6 +1210,10 @@ fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u3
         // Cap at 65,280 B so adding up to 15 * 16 = 240 B alignment row shift fits in 64 KiB CBV.
         (end <= 65_280).then_some(end)
     };
+    // A load inside a loop is read every iteration, so it is ranked ahead of an
+    // equally-read straight-line load within the budget.
+    let depths = loop_depths(&x.p.blocks);
+    let weight = |site: Site| 1 + depths.get(site.0).copied().unwrap_or(0);
     // Tables read at a place the code computes, and the places' reads (None: one not so).
     let mut whole = HashSet::new();
     let mut places: BTreeMap<(u8, u32), Option<(u32, u32)>> = BTreeMap::new();
@@ -1241,16 +1247,76 @@ fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u3
                 .then(|| fixed_end(d.site))
                 .flatten();
             let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0)));
-            *e = e.zip(read).map(|((end, n), r)| (end.max(r), n + 1));
+            *e = e.zip(read).map(|((end, score), r)| (end.max(r), score + weight(*load)));
         }
     }
     let mut found: Vec<_> = places
         .into_iter()
         .filter(|(place, _)| !whole.contains(&place.0))
-        .filter_map(|(place, e)| e.map(|(end, n)| (place, end, n)))
+        .filter_map(|(place, e)| e.map(|(end, score)| (place, end, score)))
         .collect();
-    found.sort_by_key(|&(place, _, n)| (std::cmp::Reverse(n), place));
+    found.sort_by_key(|&(place, _, score)| (std::cmp::Reverse(score), place));
     found
+}
+
+/// Per IR block: how many natural loops contain it (its loop-nesting depth).
+/// Used only to rank `direct_candidates`: any subset of promoted views is a
+/// correct lowering, so a wrong depth can only reorder, never corrupt.
+fn loop_depths(blocks: &[crate::ir::Block]) -> Vec<u32> {
+    let n = blocks.len();
+    let order = crate::ir::reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let idom = crate::ir::idoms(blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| -> bool {
+        while b != a && b != usize::MAX && idom[b] != b {
+            b = idom[b];
+        }
+        b == a
+    };
+    // Natural loops: a back edge `q -> h` where `h` dominates `q`; its body is
+    // `h` and every block that reaches `q` without passing `h`. Several latches
+    // share one body (kept per header).
+    let mut bodies: Vec<(usize, Vec<bool>)> = Vec::new();
+    for &q in &order {
+        for h in blocks[q].exit.successors() {
+            if index[h] > index[q] || !dominates(h, q) {
+                continue;
+            }
+            let k = match bodies.iter().position(|(hh, _)| *hh == h) {
+                Some(k) => k,
+                None => {
+                    bodies.push((h, vec![false; n]));
+                    bodies.len() - 1
+                }
+            };
+            let body = &mut bodies[k].1;
+            body[h] = true;
+            let mut stack = vec![q];
+            while let Some(x) = stack.pop() {
+                if body[x] {
+                    continue;
+                }
+                body[x] = true;
+                for &p in &blocks[x].preds {
+                    if !body[p] {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+    let mut depth = vec![0u32; n];
+    for (_, body) in &bodies {
+        for (b, &inside) in body.iter().enumerate() {
+            if inside {
+                depth[b] += 1;
+            }
+        }
+    }
+    depth
 }
 
 /// The root signature dwords the host spends on `l`'s bindings (`larp-gpu`'s `HostPipeline`):
@@ -1265,9 +1331,40 @@ fn root_dwords(l: &Lowered) -> u32 {
 /// The most root signature dwords ([`root_dwords`]) a program may reach with views read
 /// through root CBVs of their own: D3D12 allows 64 to a root signature, which a graphics
 /// pipeline's stages share (a vertex or mesh stage and a pixel stage, 30 each, with room for
-/// the quad mask stage's); a compute one has it alone.
+/// the quad mask stage's); a compute one has it alone (56).
+///
+/// `LARP_DIRECT_CBV_BUDGET` overrides a graphics stage's budget for A/B testing, clamped to
+/// `[1, 64]`. Compute keeps its full safe 56. Raising a graphics stage past [`GRAPHICS_DIRECT_BUDGET`]
+/// risks a linked MS+PS pair exceeding the 64-dword limit, which `pipeline/host.rs` then
+/// refuses, so the default stays conservative and the override is an explicit opt-in.
 fn direct_budget(stage: HwStage) -> u32 {
-    if stage == HwStage::Cs { 56 } else { 30 }
+    if stage == HwStage::Cs {
+        COMPUTE_DIRECT_BUDGET
+    } else {
+        direct_budget_override().unwrap_or(GRAPHICS_DIRECT_BUDGET)
+    }
+}
+
+/// The default graphics-stage root dwords: 30 + 30 for the two linked graphics
+/// stages, plus the quad mask stage's 4, fill the 64-dword root signature.
+const GRAPHICS_DIRECT_BUDGET: u32 = 30;
+/// Compute stages own the root signature alone, so they may take nearly all of it.
+const COMPUTE_DIRECT_BUDGET: u32 = 56;
+
+/// `LARP_DIRECT_CBV_BUDGET`, clamped to `[1, 64]` so a bogus or over-eager value
+/// can never make the host serialize an illegal root signature; `None` when unset.
+fn direct_budget_override() -> Option<u32> {
+    static V: OnceLock<Option<u32>> = OnceLock::new();
+    *V.get_or_init(|| parse_budget(std::env::var("LARP_DIRECT_CBV_BUDGET").ok().as_deref()))
+}
+
+/// Parses [`direct_budget_override`]'s value: unset, empty or unparseable keeps
+/// `None`; a value past 64 clamps to 64.
+fn parse_budget(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => s.parse::<u32>().ok().map(|n| n.clamp(1, 64)),
+    }
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -20139,5 +20236,66 @@ mod console_late_only_tests {
         for bit in [0, 1, 2, 6, 8] {
             assert!(console_late_only(&ps(1 << bit)), "bit {bit}");
         }
+    }
+}
+
+/// `direct_budget` and the `LARP_DIRECT_CBV_BUDGET` override: the per-stage
+/// direct-CBV budget must never let a linked MS+PS pair exceed the 64-dword
+/// D3D12 root signature limit.
+#[cfg(test)]
+mod direct_budget_tests {
+    use super::*;
+
+    #[test]
+    fn budget_defaults_leave_compute_full_headroom_and_graphics_pair_safe() {
+        assert_eq!(direct_budget(HwStage::Cs), 56);
+        for stage in [HwStage::Vs, HwStage::Ps, HwStage::Ms, HwStage::Gs, HwStage::Hs, HwStage::Ls, HwStage::Es] {
+            assert_eq!(direct_budget(stage), 30, "{stage:?}");
+        }
+        // Two linked graphics stages (30 + 30) plus the quad mask stage's 4
+        // dwords fill the 64-dword root signature exactly; compute fits too.
+        assert!(GRAPHICS_DIRECT_BUDGET * 2 + 4 <= 64);
+        assert!(COMPUTE_DIRECT_BUDGET <= 64);
+    }
+
+    #[test]
+    fn budget_override_clamps_to_the_64_dword_root_signature() {
+        // Unset, empty or unparseable keeps the default (None).
+        assert_eq!(parse_budget(None), None);
+        assert_eq!(parse_budget(Some("")), None);
+        assert_eq!(parse_budget(Some("  ")), None);
+        assert_eq!(parse_budget(Some("bogus")), None);
+        // A sane value passes through; past 64 clamps; below 1 clamps to 1.
+        assert_eq!(parse_budget(Some("44")), Some(44));
+        assert_eq!(parse_budget(Some("64")), Some(64));
+        assert_eq!(parse_budget(Some("999")), Some(64));
+        assert_eq!(parse_budget(Some("0")), Some(1));
+        // The override itself is always <= 64 (the hard D3D12 limit).
+        assert!(direct_budget_override().is_none_or(|b| b <= 64));
+    }
+
+    #[test]
+    fn loop_depths_rank_nested_loop_bodies() {
+        // entry(0) -> head1(1) -> head2(2) (self loop, back to head1) ; head1 -> exit(3).
+        let blocks = vec![
+            crate::ir::Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+            crate::ir::Block {
+                offset: 1,
+                preds: vec![0, 2],
+                phis: vec![],
+                insts: vec![],
+                exit: Exit::Branch { taken: 2, not_taken: 3 },
+            },
+            crate::ir::Block {
+                offset: 2,
+                preds: vec![1],
+                phis: vec![],
+                insts: vec![],
+                exit: Exit::Branch { taken: 2, not_taken: 1 },
+            },
+            crate::ir::Block { offset: 3, preds: vec![1], phis: vec![], insts: vec![], exit: Exit::End },
+        ];
+        let depths = loop_depths(&blocks);
+        assert_eq!(depths, vec![0, 1, 2, 0], "inner block nests one deeper than the outer header");
     }
 }
