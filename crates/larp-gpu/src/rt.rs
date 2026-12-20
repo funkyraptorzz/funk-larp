@@ -2666,7 +2666,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        let copy_positions = !share_range && from_range.is_some() && range.is_some();
+        let copy_positions = !crate::nvapi::rt_positions_elided() && !share_range && from_range.is_some() && range.is_some();
         let (pre_targets, pre_len) = pre_copy_uav_targets(
             &from_resource,
             &resource,
@@ -4357,8 +4357,8 @@ fn record_jobs(
     }
     l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
-    // The copies of the positions, from what the builds read.
-    if !writes.is_empty() {
+    // The copies of the positions, from what the builds read (elided under NVAPI op98).
+    if !writes.is_empty() && !crate::nvapi::rt_positions_elided() {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }

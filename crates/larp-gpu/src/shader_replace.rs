@@ -440,7 +440,6 @@ const RETIRED: &[&str] = &[
     "b461734931c923ed.compute",
     "87df99711607dd60.compute",
     "915ed81ea580a276.compute",
-    "43fc2af1f70920f1.pixel",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -1184,6 +1183,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     let base = entry(hash, stage)?;
     let o3_variant = pick_heap_variant(base);
+    if crate::nvapi::rt_positions_elided() && o3_variant.is_some_and(reads_positions) {
+        tracing::info!(hash, stage, "shader replacement skipped (reads RT positions pool; NVAPI copy elision active)");
+        return None;
+    }
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1379,7 +1382,12 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
-    interface_from_layout(file(hash, stage)?, hash, stage, native)
+    let f = file(hash, stage)?;
+    if crate::nvapi::rt_positions_elided() && reads_positions(f) {
+        tracing::info!(hash, stage, "shader replacement skipped (reads RT positions pool; NVAPI copy elision active)");
+        return None;
+    }
+    interface_from_layout(f, hash, stage, native)
 }
 
 /// [`without_translation`] for the replacement `file` of the folder; `None` when it has no
@@ -1661,7 +1669,6 @@ mod tests {
             "b461734931c923ed.compute.dxil",
             "87df99711607dd60.compute.dxil",
             "915ed81ea580a276.compute.dxil",
-            "43fc2af1f70920f1.pixel.dxil",
         ] {
             assert!(super::retired(name), "{name} should be retired");
         }

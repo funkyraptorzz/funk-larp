@@ -1178,8 +1178,17 @@ fn boot_self_test_rt_positions(device: &ID3D12Device) -> bool {
 }
 
 
+static RT_POSITIONS_ELIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn native_rt_requested() -> bool {
     crate::perf_flags::rt_nvapi_native()
+}
+
+/// True once the NVAPI op98 boot self-test has passed AND `LARP_RT_NVAPI_ELIDE_COPIES=1` is set.
+/// When true, `shader_replace` skips the 6 pool-reading compute replacements (falling back to
+/// native translation) and `rt.rs` skips BLAS position-pool copies.
+pub(crate) fn rt_positions_elided() -> bool {
+    RT_POSITIONS_ELIDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Called once by rt::make_ready after confirming inline ray queries (DXR 1.1).
@@ -1193,9 +1202,9 @@ pub(crate) fn qualify_rt_positions(device: &ID3D12Device) {
             larp_shader::emit::sites::TrianglePositions::NvapiOp98,
             false,
         );
-        // Keep pool copies until active shaders no longer require the positions pool.
         if crate::perf_flags::rt_nvapi_elide_copies() {
-            tracing::info!("NVAPI copy elision deferred: active shaders require the positions pool");
+            RT_POSITIONS_ELIDED.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!("perf: NVAPI op98 BLAS position-copy elision active (skipping pool-reading shader replacements)");
         }
     }
 }

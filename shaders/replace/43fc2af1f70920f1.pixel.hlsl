@@ -115,18 +115,10 @@ PSOutput main(PSInput input)
     float2 ignCoord = input.pos.xy + ignPhase * 5.58823776f;
     float ign = frac(52.9829178f * frac(0.0671105608f * ignCoord.x + 0.00583714992f * ignCoord.y));
 
-    uint matBase;
-    ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
-    uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    SamplerState samp82 = SamplerDescriptorHeap[82];
-    float lod = albedoTex.CalculateLevelOfDetail(samp82, tc);
-
+    // 1. Evaluate both fade tests first and reject fully dead quads before any
+    // material lookup, descriptor resolution, or CalculateLevelOfDetail texture work.
     float lodFade = f16tof32(input.tc0.y >> 16u);
-    if (ign > lodFade * lodFade)
-    {
-        discard;
-    }
+    bool reject = ign > lodFade * lodFade;
 
     // 2. Material CBV (tabC + 0) + depth fade dither #2.
     uint cbCBase;
@@ -137,10 +129,29 @@ PSOutput main(PSInput input)
     {
         float2 df = asfloat(frameBuf.Load2(raw_off(frameBase, 1512u)));
         float fade2 = saturate((input.pos.w - df.x) * df.y);
-        if (ign > fade2)
-        {
-            discard;
-        }
+        reject = reject || (ign > fade2);
+    }
+
+    // SM 6.6 equivalent of QuadAll(reject): skip material/LOD/sampling when all 4 lanes die.
+    uint r = reject ? 1u : 0u;
+    bool quadDead = (r & QuadReadAcrossX(r) & QuadReadAcrossY(r) & QuadReadAcrossDiagonal(r)) != 0u;
+    [branch]
+    if (quadDead)
+    {
+        discard;
+        return (PSOutput)0;
+    }
+
+    uint matBase;
+    ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
+    uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    SamplerState samp82 = SamplerDescriptorHeap[82];
+    float lod = albedoTex.CalculateLevelOfDetail(samp82, tc);
+
+    if (reject)
+    {
+        discard;
     }
 
     // 3. Sample albedo, normal map, and spec/roughness/metalness textures with
