@@ -231,6 +231,10 @@ struct Piece {
     /// again after the making (each fill). A `written` piece's bytes on the
     /// card are not the system copy's, so its version is not used.
     version: u64,
+    /// Uploads whose bytes have changed and are not yet enqueued on the copy
+    /// queue: a content tag is withheld while this is non-zero, and the new
+    /// version is published only when the upload is enqueued.
+    pending: u32,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -373,7 +377,7 @@ impl State {
         let mut off = 0u64;
         while cursor < end {
             let (a, p) = self.at(cursor)?;
-            if p.written {
+            if p.written || p.pending > 0 {
                 return None;
             }
             if n == 0 {
@@ -406,6 +410,37 @@ impl State {
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// Live piece addresses intersecting `[from, to)`, in address order: a
+    /// write that starts in a gap and runs into a piece marks that piece too.
+    fn intersecting(&self, from: u64, to: u64) -> Vec<u64> {
+        let mut hits = Vec::new();
+        let mut cursor = if let Some((&a, p)) = self.pieces.range(..=from).next_back() {
+            if from < a + p.len.max(UNIT) {
+                Some(a)
+            } else {
+                self.pieces
+                    .range((std::ops::Bound::Excluded(a), std::ops::Bound::Unbounded))
+                    .next()
+                    .map(|(&a, _)| a)
+            }
+        } else {
+            self.pieces.first_key_value().map(|(&a, _)| a)
+        };
+        while let Some(key) = cursor {
+            let Some((&a, _)) = self.pieces.get_key_value(&key) else { break };
+            if a >= to {
+                break;
+            }
+            hits.push(a);
+            cursor = self
+                .pieces
+                .range((std::ops::Bound::Excluded(a), std::ops::Bound::Unbounded))
+                .next()
+                .map(|(&a, _)| a);
+        }
+        hits
     }
 
     /// What waited for submissions that have now finished is free again.
@@ -786,6 +821,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             Piece {
                 id,
                 version: 0,
+                pending: 1,
                 slot,
                 offset,
                 len: plen,
@@ -812,7 +848,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    go_up(address, id, system, len, 0, false);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -850,9 +886,12 @@ pub fn ended(object: usize, system: usize) {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. `bump` (a fill) publishes a new content version
+/// once the upload is enqueued, never before: a tag is withheld while the
+/// piece's `pending` uploads are not on the copy queue yet.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, bump: bool) {
     if len == 0 {
+        settle_pending(address, id);
         return;
     }
     wait_for_room(len as u64);
@@ -861,6 +900,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(len as u64);
+        // The bytes did not go up: nothing changed on the card, so no new
+        // version, and the fill is not left pending for good.
+        settle_pending(address, id);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -870,11 +912,21 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
+    let Some(p) = s.pieces.get_mut(&address).filter(|p| p.id == id) else {
         s.bytes = s.bytes.saturating_sub(len as u64);
         return;
     };
+    let Some(to) = s.buffers.get(&p.slot).map(|b| (b.resource.clone(), p.offset)) else {
+        s.bytes = s.bytes.saturating_sub(len as u64);
+        p.pending = p.pending.saturating_sub(1);
+        return;
+    };
+    // The upload is enqueued: publish the new content version and clear its
+    // pending upload, in the one lock.
+    if bump {
+        p.version = p.version.wrapping_add(1);
+    }
+    p.pending = p.pending.saturating_sub(1);
     let (to, offset_in) = to;
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
@@ -885,6 +937,19 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: len as u64,
     });
     HAS_COPIES.store(true, Ordering::Release);
+}
+
+/// Clears one pending upload of the piece `id` at `address`, where its bytes
+/// did not go up (or none were to go): the piece keeps the version its card
+/// bytes have, and a content tag is no longer withheld for that upload.
+fn settle_pending(address: u64, id: u64) {
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    if let Some(p) = s.pieces.get_mut(&address) {
+        if p.id == id {
+            p.pending = p.pending.saturating_sub(1);
+        }
+    }
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -977,8 +1042,9 @@ pub(crate) fn filled(system: usize, len: usize) {
                 if to <= from {
                     return None;
                 }
-                // Its bytes change: a new content version (a tag changes).
-                p.version = p.version.wrapping_add(1);
+                // Its bytes change: mark the upload pending (the new content
+                // version is published only once the upload is enqueued).
+                p.pending = p.pending.saturating_add(1);
                 Some((address, p.id, from, to - from, (from - p.system) as u64))
             })
             .collect()
@@ -987,7 +1053,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, true);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1112,30 +1178,44 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
-/// addresses (`Shadow::gpu_writes`): the piece is the GPU's from now on.
-/// Counted by asker, kind and bind.
+/// addresses (`Shadow::gpu_writes`): every piece that range meets is the
+/// GPU's from now on. Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = address.saturating_add(len);
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    let hits = s.intersecting(address, end);
+    if hits.is_empty() {
         add(WRITES_NO_PIECE, 1);
         return;
-    };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    }
+    for &a in &hits {
+        if let Some(p) = s.pieces.get_mut(&a) {
+            p.written = true;
+        }
+    }
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
-        add(WRITES + p.kind as usize, 1);
         add(WRITE_BYTES, len);
-        let bind = p.bind;
+        let kinds: Vec<u16> = hits
+            .iter()
+            .filter_map(|a| s.pieces.get(a))
+            .map(|p| {
+                add(WRITES + p.kind as usize, 1);
+                p.bind
+            })
+            .collect();
         drop(g);
         let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        *binds.entry(bind).or_default() += 1;
+        for bind in kinds {
+            *binds.entry(bind).or_default() += 1;
+        }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = len;
 }
 
 /// A write the layer would make itself at a piece's address.
@@ -1640,6 +1720,7 @@ mod tests {
             Piece {
                 id,
                 version,
+                pending: 0,
                 slot: 0,
                 offset: 0,
                 len,
@@ -1714,5 +1795,74 @@ mod tests {
         // A change in either piece changes the whole range's tag.
         let s2 = state(vec![piece(1, 0, 0x1000, 256, false), piece(2, 1, 0x1100, 256, false)]);
         assert_ne!(a, s2.tag(0x1000, 512));
+    }
+
+    #[test]
+    fn a_pending_piece_refuses_tag_until_published() {
+        let mut s = state(vec![piece(1, 0, 0x1000, 4096, false)]);
+        // An upload pending (a fill, or the making) withholds the tag.
+        s.pieces.get_mut(&0x1000).unwrap().pending = 1;
+        assert!(s.tag(0x1000, 256).is_none());
+        // Published: the new version is bumped and the pending upload is
+        // cleared in the one lock, so the tag becomes visible again.
+        {
+            let p = s.pieces.get_mut(&0x1000).unwrap();
+            p.version = p.version.wrapping_add(1);
+            p.pending = p.pending.saturating_sub(1);
+        }
+        let tag = s.tag(0x1000, 256);
+        assert!(tag.is_some());
+        // The published tag is the new version, not the old one.
+        let s2 = state(vec![piece(1, 0, 0x1000, 4096, false)]);
+        let old = s2.tag(0x1000, 256).unwrap();
+        assert_ne!(tag, Some(old));
+    }
+
+    #[test]
+    fn intersecting_covers_every_piece_met_by_a_write() {
+        // Three pieces at 0x1000, 0x1100 and 0x1300 (256 bytes each), with a
+        // gap [0x1200, 0x1300).
+        let s = state(vec![
+            piece(1, 0, 0x1000, 256, false),
+            piece(2, 0, 0x1100, 256, false),
+            piece(3, 0, 0x1300, 256, false),
+        ]);
+        // A write wholly in the gap meets no piece.
+        assert!(s.intersecting(0x1200, 0x1280).is_empty());
+        // A write from the gap into the last piece meets that piece.
+        assert_eq!(s.intersecting(0x1280, 0x1380), vec![0x1300]);
+        // A write spanning two adjacent pieces meets both.
+        assert_eq!(s.intersecting(0x1080, 0x1180), vec![0x1000, 0x1100]);
+        // A write over all three meets all three.
+        assert_eq!(s.intersecting(0x1000, 0x1400), vec![0x1000, 0x1100, 0x1300]);
+        // A write starting exactly at a piece's end (in the gap) meets only
+        // the following piece.
+        assert_eq!(s.intersecting(0x1200, 0x1340), vec![0x1300]);
+    }
+
+    #[test]
+    fn gpu_written_marks_every_intersecting_piece() {
+        let s = state(vec![
+            piece(1, 0, 0x1000, 256, false),
+            piece(2, 0, 0x1100, 256, false),
+            piece(3, 0, 0x1300, 256, false),
+        ]);
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+        // A write starting in the gap [0x1200, 0x1300) and running into piece
+        // 3 marks piece 3, and only it.
+        gpu_written(0x1280, 0x100);
+        {
+            let g = super::state();
+            let s = g.as_ref().unwrap();
+            assert!(s.pieces[&0x1300].written);
+            assert!(!s.pieces[&0x1100].written);
+            assert!(!s.pieces[&0x1000].written);
+        }
+        // A write spanning pieces 1 and 2 marks both.
+        gpu_written(0x1080, 0x100);
+        let g = super::state();
+        let s = g.as_ref().unwrap();
+        assert!(s.pieces[&0x1000].written);
+        assert!(s.pieces[&0x1100].written);
     }
 }

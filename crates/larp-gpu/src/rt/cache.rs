@@ -158,11 +158,8 @@ const W_UNREADABLE: usize = 3;
 /// title memory is read and sampled; memory the GPU owns, and pieces with no valid tag
 /// (a written piece or a gap), are refused.
 fn fold_content(k: &mut Hasher, f: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
-    if let Some((a, b, c)) = crate::pieces::content_tag(at, len) {
-        k.word(a);
-        k.word(b);
-        k.word(c);
-        return Ok(());
+    if let Some(tag) = crate::pieces::content_tag(at, len) {
+        return fold_piece_tag(k, tag, full);
     }
     if crate::pieces::holds(at, len) || crate::regions::owned(at as usize, len as usize) {
         return Err(W_OWNED);
@@ -171,6 +168,19 @@ fn fold_content(k: &mut Hasher, f: &mut Hasher, at: u64, len: u64, full: bool) -
     if full {
         content(f, at, len, true)?;
     }
+    Ok(())
+}
+
+/// Folds a piece-backed range's content tag (its three words) into the key.
+/// In `verify` (`full`) mode the range's bytes cannot be independently
+/// hashed, so it is refused rather than folded into the key alone.
+fn fold_piece_tag(k: &mut Hasher, tag: (u64, u64, u64), full: bool) -> Result<(), usize> {
+    if full {
+        return Err(W_OWNED);
+    }
+    k.word(tag.0);
+    k.word(tag.1);
+    k.word(tag.2);
     Ok(())
 }
 
@@ -516,7 +526,7 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hasher, Key, content};
+    use super::{Hasher, Key, content, fold_piece_tag, W_OWNED};
 
     fn key(b: &[u8], full: bool) -> Key {
         let mut h = Hasher::new(1);
@@ -556,5 +566,17 @@ mod tests {
         assert_ne!(tag_key((1, 1, 0)), tag_key((1, 1, 1)));
         assert_ne!(tag_key((1, 1, 0)), tag_key((1, 2, 0)));
         assert_ne!(tag_key((1, 1, 0)), tag_key((2, 1, 0)));
+    }
+
+    #[test]
+    fn verify_mode_refuses_a_piece_backed_range() {
+        let tag = (1u64, 1u64, 0xfeed_face_cafe_beefu64);
+        // `report` mode folds the content tag into the key.
+        let mut k = Hasher::new(1);
+        assert!(fold_piece_tag(&mut k, tag, false).is_ok());
+        // `verify` mode cannot hash a piece-backed range's bytes
+        // independently: it refuses rather than folding the tag alone.
+        let mut k2 = Hasher::new(1);
+        assert_eq!(fold_piece_tag(&mut k2, tag, true), Err(W_OWNED));
     }
 }

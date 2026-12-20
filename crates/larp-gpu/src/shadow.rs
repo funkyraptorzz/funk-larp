@@ -1226,21 +1226,29 @@ pub(crate) trait WideJob: Send + Sync + 'static {
 /// How many contiguous jobs a worker claims at once ([`wide_typed`]).
 const WIDE_CHUNK: usize = 8;
 
-/// A type-erased source of contiguous jobs ([`TypedTask`]): claims and runs
-/// the next run of jobs, and says whether any are left.
+/// A type-erased source of contiguous jobs ([`TypedTask`]): claims a run of
+/// jobs, runs a claimed run, and says whether any are left.
 trait Claim: Send + Sync {
-    /// Claims and runs the next contiguous run of jobs; `true` if any ran.
-    /// `mine` is whether the claiming thread is the one that called
-    /// [`wide_typed`], for the per-worker timing split.
-    fn claim(&self, mine: bool) -> bool;
+    /// Under the queue lock: claims the next contiguous run of jobs, as
+    /// `[start, end)` indices into the store, or `None` if none remain.
+    /// Claiming under the one lock keeps several workers' claims disjoint
+    /// while the task stays in the queue for the rest.
+    fn claim_locked(&self) -> Option<(usize, usize)>;
 
-    /// Whether jobs remain to claim.
-    fn remaining(&self) -> bool;
+    /// Whether any job remains to claim.
+    fn unclaimed(&self) -> bool;
+
+    /// Runs the jobs `[start, end)`. `mine` is whether the running thread is
+    /// the one that called [`wide_typed`], for the per-worker timing split.
+    fn run(&self, start: usize, end: usize, mine: bool);
 }
 
-/// The jobs of one call of [`wide_typed`], claimed in runs.
+/// The jobs of one call of [`wide_typed`], claimed in runs and read by
+/// several workers at once; the caller takes the store back when all are
+/// done.
 struct TypedTask<T: WideJob> {
-    jobs: Arc<Vec<T>>,
+    jobs: RwLock<Vec<T>>,
+    len: usize,
     next: AtomicUsize,
     remaining: AtomicUsize,
     wake: (Mutex<()>, std::sync::Condvar),
@@ -1278,7 +1286,7 @@ struct State {
 /// The boxed or typed work a worker takes at once.
 enum WideWork {
     Boxed(Job),
-    Typed(TypedBatch),
+    Typed { claim: Arc<dyn Claim>, start: usize, end: usize },
 }
 
 /// Aggregate timing of one [`wide_typed`] call (zeroed without diagnostics):
@@ -1335,12 +1343,13 @@ impl WorkerTime {
 }
 
 impl<T: WideJob> TypedTask<T> {
-    fn new(jobs: Arc<Vec<T>>) -> Self {
-        let n = jobs.len();
+    fn new(jobs: Vec<T>) -> Self {
+        let len = jobs.len();
         TypedTask {
-            jobs,
+            jobs: RwLock::new(jobs),
+            len,
             next: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(n),
+            remaining: AtomicUsize::new(len),
             wake: (Mutex::new(()), std::sync::Condvar::new()),
             #[cfg(feature = "diagnostics")]
             times: TimesAcc::default(),
@@ -1349,20 +1358,30 @@ impl<T: WideJob> TypedTask<T> {
 }
 
 impl<T: WideJob> Claim for TypedTask<T> {
-    fn claim(&self, mine: bool) -> bool {
+    fn claim_locked(&self) -> Option<(usize, usize)> {
         let start = self.next.fetch_add(WIDE_CHUNK, Ordering::Relaxed);
-        if start >= self.jobs.len() {
-            return false;
+        if start >= self.len {
+            return None;
         }
-        let end = (start + WIDE_CHUNK).min(self.jobs.len());
+        Some((start, (start + WIDE_CHUNK).min(self.len)))
+    }
+
+    fn unclaimed(&self) -> bool {
+        self.next.load(Ordering::Acquire) < self.len
+    }
+
+    fn run(&self, start: usize, end: usize, mine: bool) {
         #[cfg(feature = "diagnostics")]
         let mut acc = WorkerTime::default();
-        for job in &self.jobs[start..end] {
-            #[cfg(feature = "diagnostics")]
-            let at = std::time::Instant::now();
-            job.run();
-            #[cfg(feature = "diagnostics")]
-            acc.note(at.elapsed().as_micros() as u64);
+        {
+            let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
+            for job in &jobs[start..end] {
+                #[cfg(feature = "diagnostics")]
+                let at = std::time::Instant::now();
+                job.run();
+                #[cfg(feature = "diagnostics")]
+                acc.note(at.elapsed().as_micros() as u64);
+            }
         }
         #[cfg(feature = "diagnostics")]
         self.times.add(acc, mine);
@@ -1373,11 +1392,6 @@ impl<T: WideJob> Claim for TypedTask<T> {
             let _guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
             self.wake.1.notify_all();
         }
-        true
-    }
-
-    fn remaining(&self) -> bool {
-        self.remaining.load(Ordering::Acquire) > 0
     }
 }
 
@@ -1413,6 +1427,23 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+/// Under the queue lock: claims the next chunk of the first typed task that
+/// has one left, removing the task once all its chunks are claimed. Returns
+/// the task's id (a caller tells its own from a foreign call), its claim and
+/// the `[start, end)` chunk to run. The task stays in the queue while chunks
+/// remain, so several workers claim and run it in parallel.
+fn claim_one(state: &mut State) -> Option<(u64, Arc<dyn Claim>, usize, usize)> {
+    for (pos, t) in state.typed.iter().enumerate() {
+        let Some((start, end)) = t.claim.claim_locked() else { continue };
+        let (id, claim) = (t.id, t.claim.clone());
+        if !claim.unclaimed() {
+            state.typed.remove(pos);
+        }
+        return Some((id, claim, start, end));
+    }
+    None
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1434,8 +1465,8 @@ fn workers() -> &'static Workers {
                             if let Some(job) = next_job(&mut state.jobs) {
                                 break WideWork::Boxed(job);
                             }
-                            if let Some(pos) = state.typed.iter().position(|t| t.claim.remaining()) {
-                                break WideWork::Typed(state.typed.remove(pos));
+                            if let Some((_id, claim, start, end)) = claim_one(&mut state) {
+                                break WideWork::Typed { claim, start, end };
                             }
                             state = workers.more.wait(state).unwrap_or_else(|e| e.into_inner());
                         }
@@ -1445,14 +1476,9 @@ fn workers() -> &'static Workers {
                             let _zone = larp_tracy::zone!("refresh job");
                             job();
                         }
-                        WideWork::Typed(batch) => {
+                        WideWork::Typed { claim, start, end } => {
                             let _zone = larp_tracy::zone!("refresh job");
-                            batch.claim.claim(false);
-                            if batch.claim.remaining() {
-                                let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
-                                state.typed.push(batch);
-                                workers.more.notify_all();
-                            }
+                            claim.run(start, end, false);
                         }
                     }
                 }
@@ -1546,8 +1572,7 @@ pub(crate) fn wide_typed<T: WideJob>(jobs: Vec<T>) -> (Vec<T>, WideTimes) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let jobs = Arc::new(jobs);
-    let task = Arc::new(TypedTask::new(jobs.clone()));
+    let task = Arc::new(TypedTask::new(jobs));
     {
         let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
         state.typed.push(TypedBatch { id, claim: task.clone() });
@@ -1556,25 +1581,16 @@ pub(crate) fn wide_typed<T: WideJob>(jobs: Vec<T>) -> (Vec<T>, WideTimes) {
     loop {
         let taken = {
             let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
-            match state.typed.iter().position(|t| t.claim.remaining()) {
-                Some(pos) => {
-                    let batch = state.typed.remove(pos);
-                    let mine = batch.id == id;
-                    Some((batch, mine))
-                }
-                None => None,
-            }
+            claim_one(&mut state).map(|(bid, claim, start, end)| {
+                let mine = bid == id;
+                (claim, start, end, mine)
+            })
         };
-        let Some((batch, mine)) = taken else { break };
+        let Some((claim, start, end, mine)) = taken else { break };
         if !mine {
             WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
         }
-        batch.claim.claim(mine);
-        if batch.claim.remaining() {
-            let mut state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.typed.push(batch);
-            workers.more.notify_all();
-        }
+        claim.run(start, end, mine);
     }
     let ran = started.elapsed();
     {
@@ -1592,10 +1608,11 @@ pub(crate) fn wide_typed<T: WideJob>(jobs: Vec<T>) -> (Vec<T>, WideTimes) {
     let times = task.times.load();
     #[cfg(not(feature = "diagnostics"))]
     let times = WideTimes::default();
-    drop(task);
-    let jobs = match Arc::try_unwrap(jobs) {
-        Ok(v) => v,
-        Err(_) => Vec::new(),
+    // Take the job store back with its capacity retained: every worker (and
+    // this thread) has finished its claims, so no one holds a read lock.
+    let jobs = {
+        let mut store = task.jobs.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *store)
     };
     (jobs, times)
 }
@@ -7347,5 +7364,58 @@ mod wide_typed_tests {
         let (one, _) = wide_typed(vec![AddJob { sum: sum.clone(), add: 5 }]);
         assert_eq!(one.len(), 1);
         assert_eq!(sum.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn typed_jobs_run_in_parallel_across_workers() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        struct ParallelJob {
+            active: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+            ids: Arc<Mutex<HashSet<ThreadId>>>,
+        }
+
+        impl WideJob for ParallelJob {
+            fn run(&self) {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                self.ids.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let n = 64usize;
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let ids = Arc::new(Mutex::new(HashSet::new()));
+        let jobs: Vec<ParallelJob> = (0..n)
+            .map(|_| ParallelJob { active: active.clone(), peak: peak.clone(), ids: ids.clone() })
+            .collect();
+        let (returned, _) = wide_typed(jobs);
+        assert_eq!(returned.len(), n);
+        assert!(peak.load(Ordering::SeqCst) >= 2, "jobs ran on more than one thread at once");
+        assert!(ids.lock().unwrap_or_else(|e| e.into_inner()).len() >= 3, "the caller and at least two workers ran jobs");
+    }
+
+    #[test]
+    fn wide_typed_returns_the_store_with_capacity_every_time() {
+        // The store is taken back whole (not rebuilt from scratch) even when
+        // workers are dropping their references around the completion wake.
+        for n in [WIDE_CHUNK + 1, 2 * WIDE_CHUNK, 4 * WIDE_CHUNK + 3] {
+            for _ in 0..4 {
+                let sum = Arc::new(AtomicU64::new(0));
+                let mut jobs: Vec<AddJob> = (0..n).map(|i| AddJob { sum: sum.clone(), add: i as u64 }).collect();
+                jobs.reserve(512);
+                let capacity = jobs.capacity();
+                let (returned, _) = wide_typed(jobs);
+                assert_eq!(returned.len(), n);
+                assert!(returned.capacity() >= capacity, "capacity retained for reuse (n={n})");
+            }
+        }
     }
 }
