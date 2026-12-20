@@ -421,16 +421,19 @@ impl Ahead {
             return;
         };
         let mut behind = self.head;
-        // Submit-ahead bypasses `sendprep::execute` (it detaches on the title
-        // thread and submits here): plan the cuts a live send would have made
-        // over the detached head, report-only, so the planner's invocation
-        // counts stay real without changing the execution order.
-        if let Some((taken, order)) = behind.as_ref() {
-            crate::host::sendprep::plan_detached(taken, order);
-        }
         let immediate = behind.is_some() && lock(&queue(this).held).is_empty();
         if immediate && let Some((taken, order)) = behind.take() {
-            host.execute_late(taken, order, self.to, [0; 2]);
+            // Send-as-prepared may split the detached head at closed
+            // boundaries and submit group 0 early; the head comes back whole
+            // when it cannot be split, and is sent as one then.
+            if let Some((taken, order)) = crate::host::sendprep::execute_detached(host, taken, order, self.to) {
+                host.execute_late(taken, order, self.to, [0; 2]);
+            }
+        } else if let Some((taken, order)) = behind.as_ref() {
+            // Behind held work the head runs whole once it drains: plan the
+            // cuts a live send would have made, report-only, so the planner's
+            // invocation counts stay real without changing the execution.
+            crate::host::sendprep::plan_detached(taken, order);
         }
         if behind.is_some() || !self.tail.is_empty() {
             let mut held = lock(&queue(this).held);
