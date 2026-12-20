@@ -2695,7 +2695,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             if let Some(lease) = &staging {
                 l4.CopyRaytracingAccelerationStructure(lease.gpu, from_gpu, how);
-                l4.ResourceBarrier(&[uav_barrier()]);
+                l4.ResourceBarrier(&[uav_barrier_for(&lease.resource)]);
                 l4.CopyRaytracingAccelerationStructure(gpu, lease.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
             } else {
                 l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -3803,6 +3803,11 @@ fn record_jobs(
         if !bound {
             ready.copies.instances.bind(l);
             l.keep(&ready.counts);
+            // Flush prior writes to `copies._pool` and any title compute-shader
+            // UAV writes to TLAS instance buffers once per batch, rather than
+            // emitting a global GPU UAV stall between every TLAS dispatch.
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
             bound = true;
         }
         l.hold(Box::new(array.clone()));
@@ -3822,10 +3827,6 @@ fn record_jobs(
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // Flush both prior writes to the instance array in `copies._pool` and any
-            // title compute-shader UAV writes to the TLAS `source` instance buffer
-            // before the instance-table pass reads `source`.
-            l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
