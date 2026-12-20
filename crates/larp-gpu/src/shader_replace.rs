@@ -431,6 +431,16 @@ const RETIRED: &[&str] = &[
     "72c739b61097456d.vertex",
     "f841ad74ec6e7367.mesh",
     "5bd95fdec765c0d6.mesh",
+    // Measured slower than the native translator on RTX 5070 Ti (2026-12-20 A/B profile):
+    // march_k=0 / incomplete-hoist / legacy heap_bab CS_Gather_Classified auto-lifts with 19-23
+    // in-loop WaveReadLaneFirst (8bbcbda6 was 9.2x slower: 3.34 ms -> 0.36 ms native), and
+    // 43fc2af1 hoisted CalculateLevelOfDetail above depth-fade discard (30% slower: 1.67 -> 1.04 ms).
+    "8bbcbda6008eaa37.compute",
+    "776d835da5ffa646.compute",
+    "b461734931c923ed.compute",
+    "87df99711607dd60.compute",
+    "915ed81ea580a276.compute",
+    "43fc2af1f70920f1.pixel",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -1646,6 +1656,12 @@ mod tests {
             "72c739b61097456d.vertex.dxil",
             "f841ad74ec6e7367.mesh.dxil",
             "5bd95fdec765c0d6.mesh.dxil",
+            "8bbcbda6008eaa37.compute.dxil",
+            "776d835da5ffa646.compute.dxil",
+            "b461734931c923ed.compute.dxil",
+            "87df99711607dd60.compute.dxil",
+            "915ed81ea580a276.compute.dxil",
+            "43fc2af1f70920f1.pixel.dxil",
         ] {
             assert!(super::retired(name), "{name} should be retired");
         }
@@ -1654,7 +1670,6 @@ mod tests {
             "64ea0f3428db6a24.pixel.dxil",
             "6539386abadf88c7.pixel.dxil",
             "43e24028d4a1faef.pixel.dxil",
-            "43fc2af1f70920f1.pixel.dxil",
             "2d0cace65bc05bb2.pixel.dxil",
             "0908c3a85098c08c.compute.dxil",
             "2dc364df5d3278b8.compute.dxil",
