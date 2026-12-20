@@ -3,8 +3,15 @@
 //! `CommandTape` of fixed-size `TapeEntry` slots, then `plan_merges` collapses
 //! the per-frame set of ~215 title lists into a small number of balanced,
 //! barrier-respecting merged D3D12 command-list ranges.
+//!
+//! Live shadow-recording (`LARP_MERGED_LISTS=1`) records real PSO binds, root
+//! signature binds, draws, dispatches, barriers, and list boundaries into a
+//! per-thread `CommandTape` for elision-verification and merge-plan validation
+//! before D3D12 replay emission.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::slice::Iter;
 
 #[repr(u8)]
@@ -116,6 +123,91 @@ impl CommandTape {
         self.entries.clear();
     }
 
+    /// Record a draw (non-indexed).
+    #[inline]
+    pub(crate) fn record_draw(&mut self, count: u32, instances: u32, start: u32, start_instance: u32) {
+        let mut e = TapeEntry::new(TapeOp::Draw);
+        e.h0 = u64::from(count);
+        e.h1 = u64::from(instances);
+        e.h2 = (u64::from(start) << 32) | u64::from(start_instance);
+        self.entries.push(e);
+    }
+
+    /// Record a draw-indexed.
+    #[inline]
+    pub(crate) fn record_draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: u32,
+        first_instance: u32,
+    ) {
+        let mut e = TapeEntry::new(TapeOp::DrawIndexed);
+        e.h0 = u64::from(indices);
+        e.h1 = u64::from(instances);
+        e.h2 = (u64::from(first) << 32) | u64::from(base);
+        e.h3 = u64::from(first_instance);
+        self.entries.push(e);
+    }
+
+    /// Record a dispatch.
+    #[inline]
+    pub(crate) fn record_dispatch(&mut self, x: u32, y: u32, z: u32) {
+        let mut e = TapeEntry::new(TapeOp::Dispatch);
+        e.h0 = u64::from(x);
+        e.h1 = u64::from(y);
+        e.h2 = u64::from(z);
+        self.entries.push(e);
+    }
+
+    /// Record a barrier.
+    #[inline]
+    pub(crate) fn record_barrier(&mut self) {
+        self.entries.push(TapeEntry::new(TapeOp::Barrier));
+    }
+
+    /// Record a list boundary with `list_id`.
+    #[inline]
+    pub(crate) fn record_list_boundary(&mut self, list_id: u64) {
+        let mut e = TapeEntry::new(TapeOp::ListBoundary);
+        e.h0 = list_id;
+        self.entries.push(e);
+    }
+
+    /// Validate tape ordering & state invariants for a dry-run replay.
+    ///
+    /// Checks:
+    /// - Tape is not empty (empty tape usually means recording didn't run).
+    /// - Every `ListBoundary` has a non-zero list id.
+    /// - No redundant consecutive `SetPso`/`SetRootSig` (same handle).
+    pub(crate) fn replay_dry_run(&self) -> Result<(), String> {
+        if self.entries.is_empty() {
+            return Err("tape is empty".to_owned());
+        }
+        for (i, entry) in self.entries.iter().enumerate() {
+            match entry.op {
+                TapeOp::ListBoundary => {
+                    if entry.h0 == 0 {
+                        return Err(format!("entry {i}: ListBoundary with zero list id"));
+                    }
+                }
+                TapeOp::SetPso | TapeOp::SetRootSig => {
+                    if let Some(next) = self.entries.get(i + 1) {
+                        if next.op == entry.op && next.h0 == entry.h0 {
+                            return Err(format!(
+                                "entry {i}: redundant consecutive {:?} (handle {:#x})",
+                                entry.op, entry.h0
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn push(&mut self, entry: TapeEntry) {
         match entry.op {
             TapeOp::SetPso | TapeOp::SetRootSig => {
@@ -138,6 +230,160 @@ impl CommandTape {
     #[inline]
     pub(crate) fn set_root_sig(&mut self, handle: u64) {
         self.push(TapeEntry::with_handle(TapeOp::SetRootSig, handle));
+    }
+}
+
+// ---------- LARP_MERGED_LISTS env-var gate ----------
+
+/// Parse `LARP_MERGED_LISTS` env-var into a bool. Accepts "1", "true", "yes"
+/// (case-insensitive); everything else is false.
+#[inline]
+pub(crate) fn parse_merged_lists_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether merged-list shadow recording is enabled (`LARP_MERGED_LISTS=1`).
+/// Uses `OnceLock` + `Relaxed` atomic so the first call pays one env lookup
+/// and every subsequent call is a single relaxed atomic load.
+#[inline]
+pub(crate) fn merged_lists_enabled() -> bool {
+    static ENABLED: OnceLock<AtomicBool> = OnceLock::new();
+    ENABLED
+        .get_or_init(|| {
+            let on = parse_merged_lists_env(
+                std::env::var_os("LARP_MERGED_LISTS")
+                    .as_deref()
+                    .and_then(|v| v.to_str()),
+            );
+            tracing::info!(
+                "LARP_MERGED_LISTS={on}: command-tape shadow recording {}",
+                if on { "ON" } else { "OFF" }
+            );
+            AtomicBool::new(on)
+        })
+        .load(Ordering::Relaxed)
+}
+
+// ---------- Live shadow-recording helpers (zero-overhead when off) ----------
+
+thread_local! {
+    /// Per-thread live shadow-recording tape. The `maybe_record_*` helpers
+    /// return before this TLS lookup when merged-lists is off, so the hot path
+    /// pays only the single relaxed `merged_lists_enabled()` load.
+    static LIVE_TAPE: std::cell::RefCell<CommandTape> =
+        std::cell::RefCell::new(CommandTape::new());
+}
+
+fn record_into(f: impl FnOnce(&mut CommandTape)) {
+    LIVE_TAPE.with(|tape| {
+        let mut t = tape.borrow_mut();
+        f(&mut t);
+    });
+}
+
+/// Shadow-record a root-signature bind (elides redundant consecutive binds).
+#[inline]
+pub(crate) fn maybe_record_root_sig(handle: u64) {
+    if merged_lists_enabled() {
+        record_into(|tape| tape.set_root_sig(handle));
+    }
+}
+
+/// Shadow-record a pipeline-state bind (elides redundant consecutive binds).
+#[inline]
+pub(crate) fn maybe_record_pso(handle: u64) {
+    if merged_lists_enabled() {
+        record_into(|tape| tape.set_pso(handle));
+    }
+}
+
+/// Shadow-record a non-indexed draw.
+#[inline]
+#[allow(dead_code)] // Wired into draw.rs in the next tier step.
+pub(crate) fn maybe_record_draw(count: u32, instances: u32, start: u32, start_instance: u32) {
+    if merged_lists_enabled() {
+        record_into(|tape| tape.record_draw(count, instances, start, start_instance));
+    }
+}
+
+/// Shadow-record a dispatch.
+#[inline]
+#[allow(dead_code)] // Wired into draw.rs in the next tier step.
+pub(crate) fn maybe_record_dispatch(x: u32, y: u32, z: u32) {
+    if merged_lists_enabled() {
+        record_into(|tape| tape.record_dispatch(x, y, z));
+    }
+}
+
+/// Shadow-record a command-list boundary for `list_id`.
+#[inline]
+#[allow(dead_code)] // Wired into draw.rs in the next tier step.
+pub(crate) fn maybe_record_list_boundary(list_id: u64) {
+    if merged_lists_enabled() {
+        record_into(|tape| tape.record_list_boundary(list_id));
+    }
+}
+
+// ---------- Per-list/frame tape summary counters ----------
+
+/// Per-list/frame counters emitted via `tracing::info!` when merged-lists is
+/// active. All fields are atomics so the recording hot path does relaxed adds.
+#[derive(Debug, Default)]
+pub(crate) struct TapeCounters {
+    pub entries_recorded: AtomicU64,
+    pub pso_elided: AtomicU64,
+    pub root_elided: AtomicU64,
+    pub draws: AtomicU64,
+    pub dispatches: AtomicU64,
+    pub barriers: AtomicU64,
+    pub list_boundaries: AtomicU64,
+    pub planned_merged_lists: AtomicU64,
+}
+
+impl TapeCounters {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn reset(&self) {
+        self.entries_recorded.store(0, Ordering::Relaxed);
+        self.pso_elided.store(0, Ordering::Relaxed);
+        self.root_elided.store(0, Ordering::Relaxed);
+        self.draws.store(0, Ordering::Relaxed);
+        self.dispatches.store(0, Ordering::Relaxed);
+        self.barriers.store(0, Ordering::Relaxed);
+        self.list_boundaries.store(0, Ordering::Relaxed);
+        self.planned_merged_lists.store(0, Ordering::Relaxed);
+    }
+
+    /// Log a one-line summary. Call after `plan_merges` or on frame boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_summary(&self, input_lists: usize, merged_ranges: usize) {
+        let entries = self.entries_recorded.load(Ordering::Relaxed);
+        let pso_elided = self.pso_elided.load(Ordering::Relaxed);
+        let root_elided = self.root_elided.load(Ordering::Relaxed);
+        let draws = self.draws.load(Ordering::Relaxed);
+        let dispatches = self.dispatches.load(Ordering::Relaxed);
+        let barriers = self.barriers.load(Ordering::Relaxed);
+        let lb = self.list_boundaries.load(Ordering::Relaxed);
+        let planned = self.planned_merged_lists.load(Ordering::Relaxed);
+        tracing::info!(
+            tape_entries = entries,
+            pso_elided,
+            root_elided,
+            draws,
+            dispatches,
+            barriers,
+            list_boundaries = lb,
+            planned_merged = planned,
+            input_lists,
+            merged_ranges,
+            "tape: frame summary"
+        );
     }
 }
 
@@ -327,6 +573,132 @@ mod tests {
         assert_eq!(tape.len(), 0);
         assert!(tape.is_empty());
         assert_eq!(tape.capacity(), capacity);
+    }
+
+    #[test]
+    fn record_draw_packs_fields() {
+        let mut tape = CommandTape::new();
+        tape.record_draw(256, 4, 0, 2);
+        assert_eq!(tape.len(), 1);
+        let e = &tape.entries[0];
+        assert_eq!(e.op, TapeOp::Draw);
+        assert_eq!(e.h0, 256);
+        assert_eq!(e.h1, 4);
+        assert_eq!(e.h2, 2);
+    }
+
+    #[test]
+    fn record_draw_indexed_packs_fields() {
+        let mut tape = CommandTape::new();
+        tape.record_draw_indexed(1024, 2, 100, 50, 3);
+        assert_eq!(tape.len(), 1);
+        let e = &tape.entries[0];
+        assert_eq!(e.op, TapeOp::DrawIndexed);
+        assert_eq!(e.h0, 1024);
+        assert_eq!(e.h1, 2);
+        assert_eq!(e.h2, (100u64 << 32) | 50);
+        assert_eq!(e.h3, 3);
+    }
+
+    #[test]
+    fn record_dispatch_packs_fields() {
+        let mut tape = CommandTape::new();
+        tape.record_dispatch(8, 4, 2);
+        assert_eq!(tape.len(), 1);
+        let e = &tape.entries[0];
+        assert_eq!(e.op, TapeOp::Dispatch);
+        assert_eq!(e.h0, 8);
+        assert_eq!(e.h1, 4);
+        assert_eq!(e.h2, 2);
+    }
+
+    #[test]
+    fn record_barrier_creates_entry() {
+        let mut tape = CommandTape::new();
+        tape.record_barrier();
+        assert_eq!(tape.len(), 1);
+        assert_eq!(tape.entries[0].op, TapeOp::Barrier);
+    }
+
+    #[test]
+    fn record_list_boundary_stores_id() {
+        let mut tape = CommandTape::new();
+        tape.record_list_boundary(42);
+        assert_eq!(tape.len(), 1);
+        assert_eq!(tape.entries[0].op, TapeOp::ListBoundary);
+        assert_eq!(tape.entries[0].h0, 42);
+    }
+
+    #[test]
+    fn replay_dry_run_valid_tape() {
+        let mut tape = CommandTape::new();
+        tape.record_list_boundary(1);
+        tape.set_pso(0xAAAA);
+        tape.set_root_sig(0xBBBB);
+        tape.record_draw(3, 1, 0, 0);
+        tape.record_barrier();
+        tape.record_dispatch(1, 1, 1);
+        tape.record_list_boundary(2);
+        assert!(tape.replay_dry_run().is_ok());
+    }
+
+    #[test]
+    fn replay_dry_run_rejects_empty_tape() {
+        let tape = CommandTape::new();
+        assert!(tape.replay_dry_run().is_err());
+    }
+
+    #[test]
+    fn replay_dry_run_rejects_zero_list_id() {
+        let mut tape = CommandTape::new();
+        tape.record_list_boundary(0);
+        assert!(tape.replay_dry_run().is_err());
+    }
+
+    #[test]
+    fn replay_dry_run_rejects_redundant_consecutive_pso() {
+        let mut tape = CommandTape::new();
+        tape.entries.push(TapeEntry::with_handle(TapeOp::SetPso, 0xAAAA));
+        tape.entries.push(TapeEntry::with_handle(TapeOp::SetPso, 0xAAAA));
+        assert!(tape.replay_dry_run().is_err());
+    }
+
+    #[test]
+    fn replay_dry_run_rejects_redundant_consecutive_root_sig() {
+        let mut tape = CommandTape::new();
+        tape.entries.push(TapeEntry::with_handle(TapeOp::SetRootSig, 7));
+        tape.entries.push(TapeEntry::with_handle(TapeOp::SetRootSig, 7));
+        assert!(tape.replay_dry_run().is_err());
+    }
+
+    #[test]
+    fn parse_merged_lists_env_accepts_truthy() {
+        assert!(parse_merged_lists_env(Some("1")));
+        assert!(parse_merged_lists_env(Some("true")));
+        assert!(parse_merged_lists_env(Some("yes")));
+        assert!(parse_merged_lists_env(Some("True")));
+        assert!(parse_merged_lists_env(Some("YES")));
+        assert!(parse_merged_lists_env(Some("TRUE")));
+    }
+
+    #[test]
+    fn parse_merged_lists_env_rejects_falsy() {
+        assert!(!parse_merged_lists_env(Some("0")));
+        assert!(!parse_merged_lists_env(Some("false")));
+        assert!(!parse_merged_lists_env(Some("no")));
+        assert!(!parse_merged_lists_env(Some("")));
+        assert!(!parse_merged_lists_env(None));
+    }
+
+    #[test]
+    fn tape_counters_reset() {
+        let counters = TapeCounters::new();
+        counters.entries_recorded.store(100, Ordering::Relaxed);
+        counters.draws.store(50, Ordering::Relaxed);
+        counters.reset();
+        assert_eq!(counters.entries_recorded.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.draws.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.barriers.load(Ordering::Relaxed), 0);
     }
 
     #[test]

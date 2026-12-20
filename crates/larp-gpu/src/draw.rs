@@ -86,6 +86,10 @@ thread_local! {
     };
 }
 
+// ---------- Tier 4.2 command-tape shadow recording ----------
+// Recording calls live in tape.rs (`maybe_record_pso`, `maybe_record_draw`, etc.)
+// gated on `crate::tape::merged_lists_enabled()` (zero overhead when off).
+
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
@@ -4117,6 +4121,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
+            crate::tape::maybe_record_root_sig(p.root.as_raw() as u64);
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -4128,6 +4133,10 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
+            crate::tape::maybe_record_pso(p.pso.as_raw() as u64);
+        } else if self.host_pipeline != 0 {
+            // Re-emit the same PSO into the tape (elision check inside).
+            crate::tape::maybe_record_pso(p.pso.as_raw() as u64);
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2-3x per draw.
