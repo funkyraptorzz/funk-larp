@@ -287,13 +287,13 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeSS at restart; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -317,6 +317,9 @@ pub fn status() -> String {
                 "Intel XeSS frame generation is on (LARP_XESS_FG, chosen at startup), waiting for the upscaler's frames.{cap} These entries count in a run without it."
             ),
         };
+    }
+    if ASKED_GENERATOR.load(Relaxed) == 5 {
+        return "Intel XeSS frame generation (xess) takes effect at restart via the launcher (or LARP_XESS_FG=2..4).".to_owned();
     }
     let asked = asked();
     if asked == 0 {
