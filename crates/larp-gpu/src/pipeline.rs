@@ -405,7 +405,7 @@ impl Shader {
             }
         }
         let container = self.bytes_for_translation("DXIL reload")?;
-        match host_code(&container, quad) {
+        match host_code(&container, quad, false) {
             Ok((host, _, _)) => Some(Arc::from(host.dxil)),
             Err(e) => {
                 tracing::warn!(
@@ -457,7 +457,7 @@ impl Shader {
         timed(cell, || {
             let container = self.bytes_for_translation("PSO fallback")?;
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&container, quad);
+            let done = translate(&container, quad, false);
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -516,7 +516,17 @@ impl Shader {
                 let container = self.bytes_for_translation("translation")?;
                 let container: &[u8] = &container;
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(container, false);
+                // A program with a replacement: start with `lists = false` when a
+                // replacement exists so Direct Root CBV-aware replacements (binding
+                // `cb128..cb135, space1`) can consume `LDC` Root CBVs natively, while
+                // legacy replacements that do not bind `cb128+` automatically
+                // reconcile back to the exact `lists = true` interface (0% impact on
+                // non-replaced shaders or existing replacements).
+                let has_replacement = crate::shader_replace::has(&self.hash, self.stage);
+                let mut done = translate(container, false, false);
+                if has_replacement && done.is_err() {
+                    done = translate(container, false, true);
+                }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -552,6 +562,45 @@ impl Shader {
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
                 match &mut done {
+                    Ok(t) if has_replacement && !without => {
+                        let lists_base = translate(container, false, true).ok().map(|l| l.host);
+                        let direct_orig_srvs = t.host.root_srvs.clone();
+                        let direct_orig_user_data = t.host.user_data.clone();
+                        let direct_orig_slot_views = t.host.slot_views.clone();
+                        if let Some(lb) = &lists_base {
+                            for &slot in &[larp_shader::emit::SLOT_TABLES, larp_shader::emit::SLOT_SHIFTS] {
+                                if lb.root_srvs.contains(&slot) && !t.host.root_srvs.contains(&slot) {
+                                    t.host.root_srvs.push(slot);
+                                }
+                            }
+                            restore_sparse_user_data(&mut t.host, lb);
+                            for &sv in &lb.slot_views {
+                                if !t.host.slot_views.contains(&sv) {
+                                    t.host.slot_views.push(sv);
+                                }
+                            }
+                        }
+                        let direct_orig_user_len = t.host.user_data.len();
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        t.replaced = applied.is_some();
+                        if applied.is_some() {
+                            let (bound_direct, binds_tables, binds_shifts) =
+                                psv0_direct_bindings(&t.host.dxil);
+                            reconcile_replaced_host(
+                                &mut t.host,
+                                &direct_orig_srvs,
+                                direct_orig_user_len,
+                                lists_base,
+                                &bound_direct,
+                                binds_tables,
+                                binds_shifts,
+                            );
+                        } else {
+                            t.host.user_data = direct_orig_user_data;
+                            t.host.root_srvs = direct_orig_srvs;
+                            t.host.slot_views = direct_orig_slot_views;
+                        }
+                    }
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
@@ -654,7 +703,7 @@ impl Shader {
                 let container = self.bytes_for_translation("quad mask variant")?;
                 let container: &[u8] = &container;
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(container, true);
+                let done = translate(container, true, false);
                 drop(zone);
                 match done {
                     Ok(mut t) => {
@@ -794,10 +843,11 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    let (host, programs, entry) = host_code(container, quad_masked)?;
+/// The translation of `container`, with `quad_masked` its quad mask variant
+/// (`larp_shader::emit::translate_quad_masked`), or with `lists` the one that reads every
+/// table constant view through the lists (`larp_shader::emit::translate_with_lists`).
+fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Translated, String> {
+    let (host, programs, entry) = host_code(container, quad_masked, lists)?;
     // (only what can be let go needs to be found again)
     let reload = entry.filter(|_| shed_dxil_enabled()).map(|entry| Reload::of(entry, &host.dxil));
     let mut t = native_half(host, programs);
@@ -816,6 +866,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 fn host_code(
     container: &[u8],
     quad_masked: bool,
+    lists: bool,
 ) -> Result<
     (larp_shader::emit::HostShader, Vec<larp_shader::NativeProgram>, Option<larp_pipeline::CacheKey>),
     String,
@@ -829,11 +880,13 @@ fn host_code(
         None => Vec::new(),
     };
     let (host, entry) = if quad_masked {
-        crate::shader_cache::host_shader_parsed(container, &c, &programs, true)?
+        crate::shader_cache::host_shader_parsed(container, &c, &programs, true, false)?
+    } else if lists {
+        crate::shader_cache::host_shader_parsed(container, &c, &programs, false, true)?
     } else if let Some(Ok(patched)) = crate::postfx::translate_if_stripped(container, &c, &programs) {
         (patched, None)
     } else {
-        crate::shader_cache::host_shader_parsed(container, &c, &programs, false)?
+        crate::shader_cache::host_shader_parsed(container, &c, &programs, false, false)?
     };
     Ok((host, programs, entry))
 }
@@ -1403,6 +1456,163 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// Inspects a DXIL container's `PSV0` resource table for promoted Direct Root
+/// CBV slots (`b128..b135, space1`) and table-list SRV slots (`t252`/`t253, space1`).
+/// Returns `(bound_direct_cbvs, binds_tables, binds_shifts)`.
+fn psv0_direct_bindings(dxil: &[u8]) -> (Vec<u8>, bool, bool) {
+    use larp_shader::emit::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, is_direct_constant_slot};
+    use larp_shader::{Container, FourCC};
+
+    let Ok(c) = Container::parse(dxil) else {
+        return (Vec::new(), false, false);
+    };
+    let Some(psv) = c.part(FourCC::PSV0).map(|p| p.data) else {
+        return (Vec::new(), false, false);
+    };
+    let word = |at: usize| -> Option<u32> {
+        psv.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+    };
+    let Some(info) = word(0).map(|v| v as usize) else {
+        return (Vec::new(), false, false);
+    };
+    let Some(count) = word(4 + info).map(|v| v as usize) else {
+        return (Vec::new(), false, false);
+    };
+    if count == 0 {
+        return (Vec::new(), false, false);
+    }
+    let Some(stride) = word(8 + info).map(|v| v as usize) else {
+        return (Vec::new(), false, false);
+    };
+    if stride < 16 {
+        return (Vec::new(), false, false);
+    }
+    let mut direct_cbvs = Vec::new();
+    let mut binds_tables = false;
+    let mut binds_shifts = false;
+    for i in 0..count {
+        let at = 12 + info + i * stride;
+        let (Some(kind), Some(space), Some(lower), Some(upper)) =
+            (word(at), word(at + 4), word(at + 8), word(at + 12))
+        else {
+            break;
+        };
+        if space != ROOT_CBV_SPACE || upper < lower || upper - lower >= 256 {
+            continue;
+        }
+        if kind == 2 {
+            for reg in lower..=upper {
+                if let Ok(slot) = u8::try_from(reg)
+                    && is_direct_constant_slot(slot)
+                    && !direct_cbvs.contains(&slot)
+                {
+                    direct_cbvs.push(slot);
+                }
+            }
+        } else if kind == 4 {
+            if (lower..=upper).contains(&u32::from(SLOT_TABLES)) {
+                binds_tables = true;
+            }
+            if (lower..=upper).contains(&u32::from(SLOT_SHIFTS)) {
+                binds_shifts = true;
+            }
+        }
+    }
+    (direct_cbvs, binds_tables, binds_shifts)
+}
+
+/// Restores uncompacted sparse console `b0` (`user_data`) dword indices from `lists_base`
+/// onto `host` before `shader_replace::apply`, while preserving any extra `lists = false`
+/// host words (`USER_DIRECT_SHIFTS`, `USER_VIEW_BIAS`, etc.) at the end of `lists_base`.
+/// Hand-written replacement HLSLs hardcode original sparse console indices (`ud[1]`, `ud[2]`).
+fn restore_sparse_user_data(
+    host: &mut larp_shader::emit::HostShader,
+    lists_base: &larp_shader::emit::HostShader,
+) {
+    let mut sparse = lists_base.user_data.clone();
+    for u in &host.user_data {
+        if !sparse
+            .iter()
+            .any(|e| e.root == u.root && e.slot == u.slot && e.dword == u.dword)
+        {
+            let index = sparse.iter().map(|e| e.index + 1).max().unwrap_or(0);
+            sparse.push(larp_shader::emit::UserData {
+                index,
+                slot: u.slot,
+                root: u.root,
+                dword: u.dword,
+            });
+        }
+    }
+    host.user_data = sparse;
+}
+
+/// Reconciles a replaced shader's `HostShader` interface after `shader_replace::apply`:
+/// - If the replacement binds NO `cb128..cb135, space1` slots (all legacy replacements),
+///   restores the exact `lists = true` interface (`lists_base`) while preserving the
+///   replacement DXIL and any `.views` additions (`USER_RTAS` re-indexed onto `lists_base`).
+/// - If the replacement DOES bind `cb128+` slots, retains ONLY the bound Direct Root CBVs
+///   and trims any `SLOT_TABLES`/`SLOT_SHIFTS` SRVs temporarily injected for probing that
+///   are not actually bound by the replacement DXIL.
+fn reconcile_replaced_host(
+    host: &mut larp_shader::emit::HostShader,
+    direct_orig_srvs: &[u8],
+    direct_orig_user_len: usize,
+    lists_base: Option<larp_shader::emit::HostShader>,
+    bound_direct: &[u8],
+    binds_tables: bool,
+    binds_shifts: bool,
+) {
+    use larp_shader::emit::{SLOT_SHIFTS, SLOT_TABLES, is_direct_constant_slot, sites};
+
+    if bound_direct.is_empty() {
+        if let Some(mut lb) = lists_base {
+            lb.dxil = std::mem::take(&mut host.dxil);
+            lb.half_views = std::mem::take(&mut host.half_views);
+            lb.half_accesses = host.half_accesses;
+            lb.slot_views = std::mem::take(&mut host.slot_views);
+            lb.lds_meetings = host.lds_meetings;
+            for u in host.user_data.iter().skip(direct_orig_user_len) {
+                if !lb.user_data.iter().any(|e| e.root == u.root) {
+                    let index = lb.user_data.iter().map(|e| e.index + 1).max().unwrap_or(0);
+                    lb.user_data.push(larp_shader::emit::UserData {
+                        index,
+                        slot: u.slot,
+                        root: u.root,
+                        dword: u.dword,
+                    });
+                }
+            }
+            for &s in &host.root_srvs {
+                if sites::is_rtas_slot(s) && !lb.root_srvs.contains(&s) {
+                    lb.root_srvs.push(s);
+                }
+            }
+            for &u in &host.root_uavs {
+                if !lb.root_uavs.contains(&u) {
+                    lb.root_uavs.push(u);
+                }
+            }
+            *host = lb;
+        }
+        return;
+    }
+
+    host.direct_constants.retain(|d| bound_direct.contains(&d.root_slot));
+    host.root_cbvs
+        .retain(|&s| !is_direct_constant_slot(s) || bound_direct.contains(&s));
+    host.root_srvs.retain(|&s| {
+        if s == SLOT_TABLES && !direct_orig_srvs.contains(&s) && !binds_tables {
+            return false;
+        }
+        if s == SLOT_SHIFTS && !direct_orig_srvs.contains(&s) && !binds_shifts {
+            return false;
+        }
+        true
+    });
+}
+
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
@@ -1602,6 +1812,7 @@ mod shed_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            direct_constants: Vec::new(),
         }
     }
 

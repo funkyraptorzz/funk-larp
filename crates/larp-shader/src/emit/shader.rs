@@ -96,6 +96,20 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// `b<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root CBV the host
+/// binds at `(va & !0xFF)` for a table's constant view the shader reads only
+/// at offsets fixed in its code ([`super::DirectConstant`]), with its 4-bit
+/// 16-byte row shift packed into [`USER_DIRECT_SHIFTS`]. Clear of the title's
+/// root parameters (below 64) and of every slot of ours above.
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a shader may take (8 × 4-bit shifts = 1 dword).
+pub const MAX_DIRECT_SLOTS: u8 = 8;
+
+/// Whether root CBV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
 pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
@@ -220,6 +234,10 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword packing eight 4-bit row shifts
+/// `((va & 0xFF) >> 4)` for [`SLOT_DIRECT_BASE`]..`SLOT_DIRECT_BASE + 8` Root CBVs
+/// so 16-byte-aligned constant views bind as 256-byte-aligned Root CBVs (`LDC`).
+pub const USER_DIRECT_SHIFTS: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -24,7 +24,7 @@ pub struct Done {
 pub fn translate(containers: Vec<Vec<u8>>, jobs: usize) -> usize {
     let translated = AtomicUsize::new(0);
     parallel(containers, jobs, |container| {
-        if super::host_code(&container, false).is_ok() {
+        if super::host_code(&container, false, false).is_ok() {
             translated.fetch_add(1, Relaxed);
         }
     });
