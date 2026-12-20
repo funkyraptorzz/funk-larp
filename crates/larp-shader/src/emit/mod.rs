@@ -105,6 +105,27 @@ mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, rules_for_parsed};
 pub mod sites;
+
+/// Recognize the reserved NVAPI counter UAV in the emitted PSV0 binding table.
+pub fn uses_nvapi_op98(dxil: &[u8]) -> bool {
+    let Ok(container) = Container::parse(dxil) else { return false };
+    let Some(part) = container.part(FourCC::PSV0) else { return false };
+    let word = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let Some(header) = part.data.get(..4) else { return false };
+    let Some(table) = part.data[4..].get(word(header)..) else { return false };
+    if table.len() < 8 {
+        return false;
+    }
+    let count = word(table);
+    let stride = word(&table[4..]);
+    if stride < 20 || count > (table.len() - 8) / stride {
+        return false;
+    }
+    let reg = sites::NVAPI_REGISTER;
+    let binding = [9, sites::NVAPI_SPACE, reg, reg, 12].map(u32::to_le_bytes);
+    table[8..].chunks_exact(stride).take(count).any(|row| row.starts_with(binding.as_flattened()))
+}
+
 mod container;
 mod counted;
 pub mod dxc_opt;

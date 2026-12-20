@@ -79,6 +79,66 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics")
 }
 
+/// Committed triangle source for a device-qualified translation profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrianglePositions { Pool, Sm610, NvapiOp98 }
+
+pub const NVAPI_REGISTER: u32 = 127;
+pub const NVAPI_SPACE: u32 = 99;
+const HOST_NVAPI_OP98: u8 = 16;
+const HOST_INITIALIZED: u8 = 1;
+const HOST_RAY_QUERIES: u8 = 2;
+const HOST_TRIANGLE_POSITIONS: u8 = 4;
+const HOST_COMMITTED_GUARD: u8 = 8;
+
+// Device capabilities are published together before the runtime makes cache keys.
+static HOST_RT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the selected device's capabilities for RT translation.
+pub fn set_host_rt(queries: bool, triangle_positions: bool, committed_guard: bool) {
+    set_host_rt_mode(queries, if triangle_positions { TrianglePositions::Sm610 } else { TrianglePositions::Pool }, committed_guard);
+}
+
+/// Selects an explicit source. The runtime must qualify the extension before publishing it.
+pub fn set_host_rt_mode(queries: bool, positions: TrianglePositions, committed_guard: bool) {
+    let bits = HOST_INITIALIZED
+        | (u8::from(queries) * HOST_RAY_QUERIES)
+        | (u8::from(queries && positions == TrianglePositions::Sm610) * HOST_TRIANGLE_POSITIONS)
+        | (u8::from(queries && positions == TrianglePositions::NvapiOp98) * HOST_NVAPI_OP98)
+        | (u8::from(queries && committed_guard) * HOST_COMMITTED_GUARD);
+    HOST_RT.store(bits, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether device selection has finished.
+pub fn host_rt_initialized() -> bool {
+    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_INITIALIZED != 0
+}
+
+/// Whether listed walks become host ray queries. Offline translation assumes tier 1.1
+/// and emits SM 6.6 unless an explicit device profile has been installed.
+pub fn host_ray_queries() -> bool {
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let software = *SOFTWARE.get_or_init(|| std::env::var("LARP_SOFTWARE_RT").is_ok_and(|v| matches!(v.trim(), "1" | "on")));
+    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
+    !software && (host & HOST_INITIALIZED == 0 || host & HOST_RAY_QUERIES != 0)
+}
+
+/// Whether extended RT translations fetch triangle positions from the acceleration structure.
+pub fn triangle_positions_6_10() -> bool {
+    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_TRIANGLE_POSITIONS != 0
+}
+
+/// Offline translation can explicitly request the NVIDIA ABI. A device
+/// profile, including a failed or unavailable probe, always takes precedence.
+pub fn nvapi_op98() -> bool {
+    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
+    if host & HOST_INITIALIZED != 0 {
+        return host & HOST_NVAPI_OP98 != 0;
+    }
+    static OFFLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFLINE.get_or_init(|| std::env::var("LARP_RT_NVAPI_NATIVE").is_ok_and(|v| v == "1"))
+}
+
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
@@ -118,6 +178,9 @@ pub(crate) enum Meaning {
     /// Committed: the register's value at E on a miss.
     BaryI,
     BaryJ,
+    /// Object-space corner component (three consecutive XYZ triples) on a committed hit.
+    #[allow(dead_code)] // The current site table has no vertex outputs.
+    TrianglePosition(u8),
 }
 
 impl Meaning {
@@ -478,6 +541,7 @@ fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
         Meaning::HitKind => 5,
         Meaning::BaryI => 6,
         Meaning::BaryJ => 7,
+        Meaning::TrianglePosition(i) => 8 + u64::from(i),
     };
     let field = |x: Field| match x {
         Field::InstanceId => 0,

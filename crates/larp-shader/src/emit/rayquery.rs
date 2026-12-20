@@ -342,6 +342,7 @@ impl Shader {
         run: V,
         rq: V,
         needs_bary: bool,
+        needs_positions: bool,
     ) -> (usize, Vec<V>) {
         let test = self.m.new_block();
         let read = self.m.new_block();
@@ -365,6 +366,10 @@ impl Shader {
             values.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
         }
         values.extend(self.query_fields(read, rq, true).into_iter().map(|v| (v, zero, zero)));
+        if needs_positions {
+            let positions = nvapi_op98_triangle_positions(self, read, rq);
+            values.extend(positions.map(|v| (v, no_t, no_t)));
+        }
         self.m.terminate(read, Term::Br(join));
 
         // Untraced lanes and misses use the same defaults, except that a
@@ -414,7 +419,7 @@ impl<'a> Lower<'a> {
                     self.as_int(if meaning == Meaning::BaryI { bi } else { bj })
                 }
                 Meaning::Zero => zero,
-                Meaning::CommittedTOrEntry => return Err("a candidate register the query cannot give"),
+                Meaning::CommittedTOrEntry | Meaning::TrianglePosition(_) => return Err("a candidate register the query cannot give"),
             };
             regs.push(Reg::V(reg));
             values.push((v, zero));
@@ -474,12 +479,16 @@ impl<'a> Lower<'a> {
             None => traced,
         };
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let (j, out) = self.s.committed_record(c, run, rq, needs_bary);
+        let needs_positions = site.outputs.iter().any(|o| matches!(o.1, Meaning::TrianglePosition(_)));
+        if needs_positions && !sites::nvapi_op98() {
+            return Err("committed triangle positions require NVAPI op98");
+        }
+        let (j, out) = self.s.committed_record(c, run, rq, needs_bary, needs_positions);
         self.cur = j;
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields = &out[4 + 2 * usize::from(needs_bary)..];
+        let (fields, positions) = out[4 + 2 * usize::from(needs_bary)..].split_at(usize::from(sites::FIELD_REGS));
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
@@ -503,6 +512,7 @@ impl<'a> Lower<'a> {
                     let v = bary[usize::from(meaning == Meaning::BaryJ)];
                     self.s.m.select(j, hit, v, e)
                 }
+                Meaning::TrianglePosition(i) => self.as_int(*positions.get(usize::from(i)).ok_or("invalid corner component")?),
                 Meaning::T => return Err("an output the committed hit cannot give"),
             };
             regs.push(Reg::V(reg));
@@ -665,8 +675,70 @@ fn emit_ray_valid(
     (valid, clamped_tmin)
 }
 
+// Console corner order 0x09 swaps the first two vertices.
+const CORNERS: [usize; 3] = [1, 0, 2];
+
+/// NvGetRayQueryCommittedTriangleObjectPosition: the counter result is the message
+/// index, then nine successive counter results carry the float bits in vertex order.
+fn nvapi_op98_triangle_positions(s: &mut crate::emit::shader::Shader, block: usize, rq: V) -> [V; 9] {
+    let (counter, stores) = s.nvapi_handles();
+    let inc = s.m.i8(1);
+    let flags = s.op(block, "rayQuery_StateScalar.i32", Attr::NoUnwind, s.t.i32, 195, &[rq]);
+    let index = s.op(block, "bufferUpdateCounter", Attr::NoUnwind, s.t.i32, 70, &[counter, inc]);
+    let undef = s.m.undef(s.t.i32);
+    let mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    let opcode = s.m.i32(98);
+    for (offset, value) in [(0, opcode), (76, flags)] {
+        let offset = s.m.i32(offset);
+        // The extension protocol requires the unmodified counter token as the index.
+        s.dx_op(block, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+            &[stores, index, offset, value, undef, undef, undef, mask, align]);
+    }
+    let positions: [V; 9] = std::array::from_fn(|_| {
+        let bits = s.op(block, "bufferUpdateCounter", Attr::NoUnwind, s.t.i32, 70, &[counter, inc]);
+        s.m.cast(block, Cast::Bitcast, bits, s.t.f32)
+    });
+    std::array::from_fn(|i| positions[CORNERS[i / 3] * 3 + i % 3])
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nvapi_positions_declare_a_counter_uav_and_keep_all_nine_results() {
+        let mut shader = Shader::new(false);
+        shader.threads = Some([1, 1, 1]);
+        let b = shader.entry;
+        let rq = shader.m.i32(0);
+        let (positions, ops) = recording(|| nvapi_op98_triangle_positions(&mut shader, b, rq));
+        assert_eq!(ops.iter().filter(|op| *op == "bufferUpdateCounter").count(), 10);
+        for (i, &v) in positions.iter().enumerate() {
+            assert!(shader.m.type_of(v) == shader.t.f32);
+            assert!(!positions[..i].contains(&v));
+        }
+        let output = shader.root_uav_handle(0);
+        let undef = shader.m.undef(shader.t.i32);
+        let mask = shader.m.i8(1);
+        let align = shader.m.i32(4);
+        for (i, v) in positions.into_iter().enumerate() {
+            let offset = shader.m.i32(4 * i as u32);
+            let word = shader.m.cast(b, Cast::Bitcast, v, shader.t.i32);
+            shader.op(b, "rawBufferStore.i32", Attr::NoUnwind, shader.t.void, 140,
+                &[output, offset, undef, word, undef, undef, undef, mask, align]);
+        }
+        shader.m.terminate(b, Term::Ret);
+        let blob = shader.finish();
+        assert!(crate::emit::uses_nvapi_op98(&blob));
+        let container = crate::Container::parse(&blob).unwrap();
+        let psv = container.part(crate::FourCC::PSV0).unwrap().data;
+        let table = &psv[4 + u32::from_le_bytes(psv[..4].try_into().unwrap()) as usize..];
+        assert_eq!(u32::from_le_bytes(table[..4].try_into().unwrap()), 2);
+        let types: Vec<_> = table[8..].chunks_exact(24).take(2)
+            .map(|r| u32::from_le_bytes(r[..4].try_into().unwrap())).collect();
+        assert_eq!(types, [7, 9], "raw output followed by counter UAV, in dx.resources order");
+        assert!(!crate::emit::uses_nvapi_op98(&[]));
+    }
+
     use super::*;
     use crate::emit::shader::{Shader, recording};
     use crate::emit::{HostShader, UserData, validator};
