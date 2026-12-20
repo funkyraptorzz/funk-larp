@@ -85,6 +85,10 @@ mod drivercache;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+#[allow(dead_code)]
+pub(crate) mod ser;
+#[allow(dead_code)]
+pub(crate) mod tape;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
