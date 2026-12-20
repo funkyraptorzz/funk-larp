@@ -440,6 +440,7 @@ const RETIRED: &[&str] = &[
     "b461734931c923ed.compute",
     "87df99711607dd60.compute",
     "915ed81ea580a276.compute",
+    "43fc2af1f70920f1.pixel",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -1669,6 +1670,7 @@ mod tests {
             "b461734931c923ed.compute.dxil",
             "87df99711607dd60.compute.dxil",
             "915ed81ea580a276.compute.dxil",
+            "43fc2af1f70920f1.pixel.dxil",
         ] {
             assert!(super::retired(name), "{name} should be retired");
         }
