@@ -41,20 +41,37 @@ fn mode() -> u8 {
         };
         if m != OFF {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
+            // The effective path depends on submit-ahead, which detaches and
+            // submits on its own thread and never reaches [`execute`].
+            let effective = if crate::submitahead::on() {
+                "submit ahead is on: groups are planned report-only, not split"
+            } else if m == REPORT {
+                "groups planned and timed, behaviour unchanged"
+            } else {
+                "each group of a submission goes to the queue once prepared"
+            };
             tracing::info!(
                 mode = name(m),
                 parts = parts(),
                 min_weight = MIN_WEIGHT,
-                "send as prepared: {}",
-                if m == REPORT {
-                    "groups planned and timed, behaviour unchanged"
-                } else {
-                    "each group of a submission goes to the queue once prepared"
-                }
+                "send as prepared: {effective}"
             );
         }
         m
     })
+}
+
+/// The effective path, for the report line.
+fn effective() -> &'static str {
+    if crate::submitahead::on() {
+        "report_only"
+    } else {
+        match mode() {
+            REPORT => "report",
+            LIVE => "live",
+            _ => "off",
+        }
+    }
 }
 
 fn name(m: u8) -> &'static str {
@@ -101,7 +118,10 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+/// Detached report-only plans ([`plan_detached`]), the submit-ahead path's
+/// counterpart of [`CALLS`].
+const DETACHED: usize = 21;
+const N: usize = 22;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -190,6 +210,19 @@ fn quick_weight(lists: &[This]) -> u64 {
             if total >= MIN_WEIGHT {
                 return total;
             }
+        }
+    }
+    total
+}
+
+/// [`quick_weight`] over the submit-ahead path's already-detached host lists.
+fn quick_weight_hosts(hosts: &[&super::HostList]) -> u64 {
+    let mut total = 0u64;
+    for &h in hosts {
+        let d = h.deferred();
+        total = weight_up_to(std::iter::once(total + 1).chain(d.copies.iter().map(step_weight)), MIN_WEIGHT);
+        if total >= MIN_WEIGHT {
+            return total;
         }
     }
     total
@@ -507,6 +540,41 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     true
 }
 
+/// Report-only planning for the submit-ahead path, which bypasses
+/// [`execute`]: plans the cuts a live send would have made over the already
+/// detached host lists (`taken`, in `order` run order), counts them, and
+/// changes nothing. Setup syncs are not visible once detached, so the plan
+/// is conservative about them.
+pub(crate) fn plan_detached(taken: &[crate::list::Detached], order: &[usize]) {
+    if mode() == OFF {
+        return;
+    }
+    line_due();
+    add(DETACHED, 1);
+    let hosts: Vec<&super::HostList> = order.iter().map(|&i| taken[i].host()).collect();
+    if hosts.len() < 2 || quick_weight_hosts(&hosts) < MIN_WEIGHT {
+        add(SMALL, 1);
+        return;
+    }
+    let planning = Instant::now();
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let summaries: Vec<Summary> = hosts
+        .iter()
+        .map(|h| summary(std::slice::from_ref(h), Some((&written, &by_copy))))
+        .collect();
+    let bounds = cut_bounds(&summaries, parts());
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    let groups = bounds.len() - 1;
+    add(GROUPS, groups as u64);
+    if groups > 1 {
+        add(SPLIT, 1);
+        add(EARLY, (groups - 1) as u64);
+    }
+}
+
 /// `Host::submit`, on entry.
 pub(super) fn begin() {
     if mode() == OFF {
@@ -655,16 +723,18 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
     tracing::info!(
-        "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
-         groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
+        "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: effective_planner={} frames={frames:.0} calls={} split_calls={} \
+         small_calls={} detached_plans={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
         name(mode()),
+        effective(),
         d[CALLS],
         d[SPLIT],
         d[SMALL],
+        d[DETACHED],
         per(d[GROUPS]),
         per(d[EARLY]),
         ms(d[ADVANCE_US]),
@@ -739,6 +809,18 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+    }
+
+    /// The detached quick count counts host lists and copy bytes exactly as
+    /// [`quick_weight`] does for title lists (one per host list, one plus the
+    /// 64 KiB units per copy).
+    #[test]
+    fn the_detached_quick_weight_counts_host_lists_and_copy_bytes() {
+        use crate::host::StepFrom;
+        let (host, _log) = crate::host::pix_test_support::mock_host_list();
+        assert_eq!(quick_weight_hosts(&[&host]), 1, "one per host list");
+        host.defer_copy(1 as *mut u8, 2 as *const u8, 3 << 16, StepFrom::CopyRegion);
+        assert_eq!(quick_weight_hosts(&[&host]), 1 + 1 + 3, "one, plus one, plus the bytes in 64 KiB units");
     }
 
     #[test]

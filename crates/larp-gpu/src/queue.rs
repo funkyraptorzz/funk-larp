@@ -421,6 +421,13 @@ impl Ahead {
             return;
         };
         let mut behind = self.head;
+        // Submit-ahead bypasses `sendprep::execute` (it detaches on the title
+        // thread and submits here): plan the cuts a live send would have made
+        // over the detached head, report-only, so the planner's invocation
+        // counts stay real without changing the execution order.
+        if let Some((taken, order)) = behind.as_ref() {
+            crate::host::sendprep::plan_detached(taken, order);
+        }
         let immediate = behind.is_some() && lock(&queue(this).held).is_empty();
         if immediate && let Some((taken, order)) = behind.take() {
             host.execute_late(taken, order, self.to, [0; 2]);
@@ -2105,5 +2112,21 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The detached submission a submit-ahead worker runs carries its queue,
+    /// host queue and list count, and is safe to hand to the worker thread.
+    #[test]
+    fn ahead_carries_its_parts_and_list_count_and_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Ahead>();
+        let ahead = Ahead {
+            queue: 1,
+            to: 2,
+            head: None,
+            tail: Vec::new(),
+            lists: 5,
+        };
+        assert_eq!(ahead.lists(), 5);
     }
 }
