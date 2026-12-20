@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{Container, HwStage, NativeProgram, RootType};
 
@@ -149,9 +149,10 @@ pub(crate) fn host_shader_parsed(
     c: &Container<'_>,
     programs: &[NativeProgram],
     quad_masked: bool,
+    lists: bool,
 ) -> Result<(HostShader, Option<CacheKey>), String> {
     interp_report_start();
-    host_shader_parsed_in(CACHE.get().map(|cache| (cache, build())), container, c, programs, quad_masked)
+    host_shader_parsed_in(CACHE.get().map(|cache| (cache, build())), container, c, programs, quad_masked, lists)
 }
 
 /// [`host_shader_parsed`] with `cache` and its translator's [`build`] digest, or none.
@@ -161,6 +162,7 @@ fn host_shader_parsed_in(
     c: &Container<'_>,
     programs: &[NativeProgram],
     quad_masked: bool,
+    lists: bool,
 ) -> Result<(HostShader, Option<CacheKey>), String> {
     use larp_shader::emit;
     let native = emit::translated_in(c, programs);
@@ -168,12 +170,20 @@ fn host_shader_parsed_in(
         let native = native.as_ref().map_err(|e| e.to_string())?;
         if quad_masked {
             emit::translate_quad_masked_native(c, native)
+        } else if lists {
+            emit::translate_with_lists_native(c, native)
         } else {
             emit::translate_native(c, native)
         }
         .map_err(|e| e.to_string())
     };
-    let id = if quad_masked { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let id = if quad_masked {
+        "shader-quad-mask.dxil"
+    } else if lists {
+        "shader-lists.dxil"
+    } else {
+        "shader.dxil"
+    };
     match cache {
         Some((cache, build)) => cached(
             cache,
@@ -410,6 +420,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -495,6 +511,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok()?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            end: r.word()?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -510,6 +536,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_constants,
     })
 }
 
@@ -588,6 +615,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            direct_constants: Vec::new(),
         }
     };
 
@@ -690,7 +718,7 @@ mod parse_once_tests {
                     larp_shader::emit::translate(&container)
                 }
                 .map_err(|e| e.to_string());
-                let got = host_shader_parsed_in(None, &container, &c, &programs, quad);
+                let got = host_shader_parsed_in(None, &container, &c, &programs, quad, false);
                 assert_eq!(got.as_ref().map(|(s, _)| s), want.as_ref(), "quad {quad}");
                 assert!(got.is_ok_and(|(_, entry)| entry.is_none()), "no cache, no entry");
             }
@@ -706,7 +734,7 @@ mod parse_once_tests {
             for quad in [false, true] {
                 // Cold: translated once, returned from memory, published to disk.
                 let (cold, entry) =
-                    host_shader_parsed_in(Some((&cache, &build)), &container, &c, &programs, quad).expect("translates");
+                    host_shader_parsed_in(Some((&cache, &build)), &container, &c, &programs, quad, false).expect("translates");
                 let entry = entry.expect("kept in an entry");
                 let on_disk = std::fs::read(cache.path_for(&entry)).expect("published");
                 assert_eq!(decode(&on_disk).as_ref(), Some(&cold), "returned == what a hit reads, quad {quad}");
@@ -729,7 +757,7 @@ mod parse_once_tests {
                 assert_eq!(legacy(&fresh, &build, &container, quad).as_ref(), Ok(&cold));
                 std::fs::remove_dir_all(fresh_dir).unwrap();
                 // Warm through the parse-once path too.
-                let warm = host_shader_parsed_in(Some((&cache, &build)), &container, &c, &programs, quad).unwrap();
+                let warm = host_shader_parsed_in(Some((&cache, &build)), &container, &c, &programs, quad, false).unwrap();
                 assert_eq!(warm, (cold.clone(), Some(entry)));
                 // Reload of the DXIL alone, as for DXIL let go after warm-up.
                 assert_eq!(reload_dxil_from(&cache, &entry).as_deref(), Some(&cold.dxil[..]));
@@ -738,7 +766,7 @@ mod parse_once_tests {
         // A gone entry does not reload (the caller translates again).
         let first = containers().swap_remove(0);
         let (c0, p0) = parsed(&first);
-        let (_, entry) = host_shader_parsed_in(Some((&cache, &build)), &first, &c0, &p0, false).unwrap();
+        let (_, entry) = host_shader_parsed_in(Some((&cache, &build)), &first, &c0, &p0, false, false).unwrap();
         let entry = entry.unwrap();
         std::fs::remove_file(cache.path_for(&entry)).unwrap();
         assert!(reload_dxil_from(&cache, &entry).is_none());
@@ -767,6 +795,7 @@ mod parse_once_tests {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            direct_constants: Vec::new(),
         }))
         .unwrap();
         bad.root_indexed_views.push(RootIndexedView {

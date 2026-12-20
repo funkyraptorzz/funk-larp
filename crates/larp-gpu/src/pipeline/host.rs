@@ -494,6 +494,9 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// The table constant views read through promoted Direct Root CBVs
+    /// (`host.direct_constants`).
+    pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
 }
 
 /// One table of a [`Plan`].
@@ -611,6 +614,7 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            direct: host.direct_constants.clone(),
         }
     }
 
@@ -2380,6 +2384,7 @@ mod replacement_fallback_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            direct_constants: Vec::new(),
         }
     }
 

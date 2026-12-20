@@ -484,6 +484,29 @@ impl Module {
         self.insts.iter().filter(|inst| matches!(&inst.op, Op::Call(func, _) if is_load(*func))).count()
     }
 
+    pub(crate) fn remap_user_at(&mut self, load_id: u32, row_v: V, ext_id: u32, new_idx: u32) {
+        let new_row_k = self.i32(new_idx / 4);
+        let new_row = match row_v {
+            V::Inst(ri) => {
+                if let Op::Bin(Bin::Add, _, zero) = self.insts[ri as usize].op {
+                    self.insts[ri as usize].op = Op::Bin(Bin::Add, new_row_k, zero);
+                    row_v
+                } else {
+                    new_row_k
+                }
+            }
+            _ => new_row_k,
+        };
+        if let Op::Call(_, ref mut args) = self.insts[load_id as usize].op
+            && args.len() >= 3
+        {
+            args[2] = new_row;
+        }
+        if let Op::Extract(src, _) = self.insts[ext_id as usize].op {
+            self.insts[ext_id as usize].op = Op::Extract(src, new_idx % 4);
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

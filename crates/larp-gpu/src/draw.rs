@@ -4235,6 +4235,20 @@ impl State {
             } else {
                 None
             };
+            // Resolve promoted `DirectConstant` Root CBVs first so their 4-bit 16-byte
+            // alignment row shifts `((va & 0xFF) >> 4)` pack into `USER_DIRECT_SHIFTS`
+            // before emitting stage user-data constants (`LDC` path).
+            let mut direct_gpus = [None; larp_shader::emit::MAX_DIRECT_SLOTS as usize];
+            let mut direct_shifts = 0u32;
+            for &d in &plan.direct {
+                let gpu = self.direct_constants(list, compute, d);
+                let idx = usize::from(d.root_slot - larp_shader::emit::SLOT_DIRECT_BASE);
+                if let Some(va) = gpu {
+                    debug_assert_eq!(va & 15, 0);
+                    direct_shifts |= (((va & 0xFF) >> 4) as u32) << (4 * idx);
+                }
+                direct_gpus[idx] = gpu;
+            }
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords: on the stack; more
                 // would use the scratch vector.)
@@ -4250,6 +4264,10 @@ impl State {
                     &mut heap_buf[..]
                 };
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(larp_shader::emit::USER_DIRECT_SHIFTS) {
+                        values[u.index as usize] = direct_shifts;
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -4356,6 +4374,18 @@ impl State {
                                 }
                             }
                         }
+                        continue;
+                    }
+                    if !srv && larp_shader::emit::is_direct_constant_slot(slot) {
+                        // Ours: table constant view promoted to Root CBV (`LDC`), bound at
+                        // 256-byte-aligned `va & !0xFF` with 4-bit row shift in `USER_DIRECT_SHIFTS`.
+                        let idx = usize::from(slot - larp_shader::emit::SLOT_DIRECT_BASE);
+                        let Some(va) = direct_gpus[idx].or_else(crate::shadow::zeros) else {
+                            return false;
+                        };
+                        // SAFETY: an open list; `va & !0xFF` stays within the 64 KiB-aligned
+                        // host resource (or zero buffer) and shader adds `(va & 0xFF) >> 4` rows.
+                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, va & !0xFF) };
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
@@ -6137,6 +6167,42 @@ impl State {
                 self.table_entry(list, u, compute);
             }
         }
+    }
+
+    /// Where a promoted Direct Root CBV (`larp_shader::emit::DirectConstant`) reads its table's
+    /// constant view: the GPU address of the bytes a table's list would read there, found once
+    /// per bind. None (the buffer of zeros) for no view, the null view, or no memory.
+    fn direct_constants(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        d: larp_shader::emit::DirectConstant,
+    ) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
+            return None;
+        };
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        let host = heap.host()?;
+        heap.index(table)?;
+        if d.entry >= entries_in(heap, table) {
+            return None;
+        }
+        let View::Constant(address, size) = crate::descriptor::view(table + u64::from(d.entry) * 32)? else {
+            return None;
+        };
+        if address == 0 || size == 0 {
+            return None;
+        }
+        let at = table_constants(list, host, &mut self.memo, address, size)?;
+        let (buffer, offset) = match at {
+            Constants::InHeap(units) => (crate::heapfeed::card_buffer()?.0, u64::from(units) * 16),
+            Constants::At(buffer, offset) => (buffer, offset),
+        };
+        // SAFETY: a live buffer.
+        Some(unsafe { buffer.GetGPUVirtualAddress() } + offset)
     }
 
     /// The view tables the stage of `t` reads, as lists of host view slots

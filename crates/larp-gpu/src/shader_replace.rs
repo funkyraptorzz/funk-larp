@@ -290,6 +290,14 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(pick_heap_variant)
 }
 
+/// Whether the folder has a replacement for program `hash` of `stage`, which
+/// [`apply`] may put in place of its translation: its code reads the
+/// translation's table constant views through the lists
+/// (`larp_shader::emit::translate_with_lists`).
+pub(crate) fn has(hash: &str, stage: &str) -> bool {
+    entry(hash, stage).is_some()
+}
+
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
@@ -406,8 +414,6 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
 /// only adds and overwrites files, so stale `.dxil` copies can linger in an
 /// installed folder; skipping them by name keeps the translation in use.
 const RETIRED: &[&str] = &[
-    // Blocky night sky/clouds / bright blocks in nightclub fog (removed in OceanDrive v0.9.28).
-    "6697dff15287e544.compute",
     // VODKA #16: vertex explosions on palms, plants and ground cover.
     "adc5c689b0552cc2.mesh",
     "89a622617919c92a.mesh",
@@ -417,12 +423,7 @@ const RETIRED: &[&str] = &[
     // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
     // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
     // flicker, and tree model swapping on NVIDIA). Compute replacements remain active.
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
-    "43e24028d4a1faef.pixel",
-    "43fc2af1f70920f1.pixel",
     "456f02b52910aabc.pixel",
-    "2d0cace65bc05bb2.pixel",
     "e732a8b4bea4c0dd.vertex",
     "1d7b30217b395cd8.vertex",
     "23f70fe3863757dc.vertex",
@@ -1398,6 +1399,7 @@ fn interface_from_layout(file: &File, hash: &str, stage: &str, native: &NativePr
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -1632,17 +1634,11 @@ mod tests {
     #[test]
     fn retired_list_blocks_known_broken_replacements_and_keeps_active_compute() {
         for name in [
-            "6697dff15287e544.compute.dxil",
             "89a622617919c92a.mesh.dxil",
             "adc5c689b0552cc2.mesh.dxil",
             "a6a6702e5c2a8ba9.mesh.dxil",
             "b7a81f5b96f4ca93.mesh.dxil",
-            "64ea0f3428db6a24.pixel.dxil",
-            "6539386abadf88c7.pixel.dxil",
-            "43e24028d4a1faef.pixel.dxil",
-            "43fc2af1f70920f1.pixel.dxil",
             "456f02b52910aabc.pixel.dxil",
-            "2d0cace65bc05bb2.pixel.dxil",
             "e732a8b4bea4c0dd.vertex.dxil",
             "1d7b30217b395cd8.vertex.dxil",
             "23f70fe3863757dc.vertex.dxil",
@@ -1654,6 +1650,12 @@ mod tests {
             assert!(super::retired(name), "{name} should be retired");
         }
         for active in [
+            "6697dff15287e544.compute.dxil",
+            "64ea0f3428db6a24.pixel.dxil",
+            "6539386abadf88c7.pixel.dxil",
+            "43e24028d4a1faef.pixel.dxil",
+            "43fc2af1f70920f1.pixel.dxil",
+            "2d0cace65bc05bb2.pixel.dxil",
             "0908c3a85098c08c.compute.dxil",
             "2dc364df5d3278b8.compute.dxil",
             "34fb51b8a0312e82.compute.dxil",
@@ -1902,6 +1904,7 @@ mod sidecar_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: [(0, 21)].into_iter().chain(b.iter().chain(own).map(|&e| (1, e))).collect(),
+            direct_constants: Vec::new(),
         }
     }
 
