@@ -137,3 +137,5 @@ Get-FileHash .\bin\larp.exe -Algorithm SHA256
 
 ## License
 GNU General Public License v3.0 or later — see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
+
+portwatch-verify-gjqtskvhzvhs
