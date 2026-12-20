@@ -41,7 +41,7 @@ type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`.
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+const TITLE: [Words; 26] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -67,6 +67,9 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    // The road decal sampler upgraded to 16x anisotropic (audit 1.6): the
+    // title's `0x14` at place 3, raised to `0x55` with anisotropy 16.
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
 /// Part of the name of every blob with static samplers ([`places`]). Bumped
@@ -289,6 +292,19 @@ mod tests {
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
+    }
+
+    /// The upgraded road-decal sampler (audit 1.6) is listed, so the two
+    /// projected-decal compute pipelines keep a stable blob place instead of
+    /// a run-own one, and it is appended so every earlier place stays.
+    #[test]
+    fn the_road_decal_upgrade_has_a_listed_place() {
+        let original = [0x14, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000];
+        let upgraded = [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000];
+        assert_eq!(words(&sampler(&upgraded)), upgraded, "round-trips");
+        assert_eq!(TITLE[3], original, "the original stays at place 3");
+        let place = TITLE.iter().position(|w| *w == upgraded);
+        assert_eq!(place, Some(TITLE.len() - 1), "appended, so existing places keep");
     }
 
     /// A blob written by larp 1.2.2 to 1.2.6-rc.1 was named by

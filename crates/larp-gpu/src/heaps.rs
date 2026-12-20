@@ -910,6 +910,10 @@ fn upload_stock() -> usize {
     })
 }
 
+/// The small card-tiles-fixed reserve made ahead at start (`1`): two 4 MiB
+/// heaps, enough for the ray tracing structures' and positions' first tiles.
+const FIXED_TILE_RESERVE: usize = 2;
+
 /// A make counts "in play" after this long since the first heap of any
 /// kind (start-up, world load and warp come before).
 const WARM_MS: u64 = 150_000;
@@ -1191,6 +1195,7 @@ fn ahead_worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     upload_prestock();
+    extra_prestock();
     let mut last = std::time::Instant::now();
     let mut last_cut = [0u64; KINDS];
     loop {
@@ -1364,6 +1369,84 @@ fn upload_prestock() {
         note_held(pool, Kind::Upload);
     }
 }
+
+/// The worker's start (`1`): beyond the upload stock, one shared heap and a
+/// small card-tiles-fixed reserve, made ahead so their first allocations do
+/// not fall on a frame thread (F8: 18-23 ms). Gated on RAM headroom and, for
+/// the reserve, the card's target: under pressure they are made on demand as
+/// today.
+fn extra_prestock() {
+    if !extra_prestock_room(ram_headroom()) {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    prestock_one(&host.device, Kind::Shared, heap_size_for(Kind::Shared));
+    if card_room(crate::cardmem::figures(), FIXED_TILE_HEAP) {
+        for _ in 0..FIXED_TILE_RESERVE {
+            prestock_one(&host.device, Kind::CardTilesFixed, FIXED_TILE_HEAP);
+        }
+    }
+}
+
+/// Whether the PC has RAM headroom for the start-up extra prestock: commit
+/// and physical both at least 2 GiB free. `None` (cannot sample): no.
+fn extra_prestock_room(headroom: Option<(u64, u64)>) -> bool {
+    headroom.is_some_and(|h| !ram_pressure(false, Some(h)))
+}
+
+/// Whether a card has `bytes` of headroom under its target for the start-up
+/// fixed-tile reserve: with no figures (or a zero budget) it does; otherwise
+/// the use plus `bytes` stays at or under the target.
+fn card_room(figures: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+    match figures {
+        None => true,
+        Some(f) => f.budget == 0 || f.used.saturating_add(bytes) <= f.target(),
+    }
+}
+
+/// Makes one empty heap of `kind` (`size` bytes) and installs it, if its
+/// kind can grow and none is being made; whether it was made.
+fn prestock_one(device: &ID3D12Device, kind: Kind, size: u64) -> bool {
+    {
+        let pools = pools();
+        if !pools[kind as usize].growth.allowed(crate::host::now_ms()) {
+            return false;
+        }
+    }
+    let _making = {
+        let mut m = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if m[kind as usize] {
+            return false;
+        }
+        m[kind as usize] = true;
+        MakingGuard(kind as usize)
+    };
+    let desc = heap_desc(kind, size);
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.ok().and(heap) else { return false };
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
+    crate::residency::set_heap(
+        device,
+        &heap,
+        if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
+    crate::host::name(&heap, || "a heap of placed buffers (stocked at start)".into());
+    let mut free = BTreeMap::new();
+    free.insert(0, size);
+    let made = Heap { heap, size, free, free_bytes: size, empty_since: Some(crate::host::now_ms()) };
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => pool.heaps[i] = Some(made),
+        None => pool.heaps.push(Some(made)),
+    }
+    note_held(pool, kind);
+    true
+}
+
 static PRESTOCK: AtomicU64 = AtomicU64::new(0);
 static PRESTOCK_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -1501,6 +1584,30 @@ pub(crate) mod tests {
         assert_eq!(parse_ahead_mode(None, Some(HEAP_AHEAD_AUTO_MIN_VRAM - 1)), Some(0));
         assert_eq!(parse_ahead_mode(None, Some(HEAP_AHEAD_AUTO_MIN_VRAM)), Some(2));
         assert_eq!(parse_ahead_mode(Some("  "), Some(16 * GIB)), Some(2));
+    }
+
+    #[test]
+    fn the_extra_prestock_wants_2_gib_of_commit_and_physical_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert!(!extra_prestock_room(None), "cannot sample: no prestock");
+        assert!(!extra_prestock_room(Some((GIB, 4 * GIB))), "commit under 2 GiB: no");
+        assert!(!extra_prestock_room(Some((4 * GIB, GIB))), "physical under 2 GiB: no");
+        assert!(extra_prestock_room(Some((2 * GIB, 2 * GIB))));
+        assert!(extra_prestock_room(Some((3 * GIB, 4 * GIB))));
+    }
+
+    #[test]
+    fn the_fixed_tile_reserve_needs_card_headroom_under_the_target() {
+        const GIB: u64 = 1 << 30;
+        let f = |budget, used| crate::cardmem::Figures { budget, system: budget, used };
+        // No figures (or a zero budget): allowed.
+        assert!(card_room(None, FIXED_TILE_HEAP));
+        assert!(card_room(Some(f(0, 0)), FIXED_TILE_HEAP));
+        // A 16 GiB card: the target is 15 GiB.
+        assert_eq!(f(16 * GIB, 0).target(), 15 * GIB);
+        assert!(card_room(Some(f(16 * GIB, 15 * GIB - FIXED_TILE_HEAP)), FIXED_TILE_HEAP));
+        assert!(!card_room(Some(f(16 * GIB, 15 * GIB - FIXED_TILE_HEAP + 1)), FIXED_TILE_HEAP));
+        assert!(!card_room(Some(f(16 * GIB, 15 * GIB)), FIXED_TILE_HEAP));
     }
 
     #[test]

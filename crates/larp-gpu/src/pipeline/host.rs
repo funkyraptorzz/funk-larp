@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
-use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, StaticSampler};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -938,6 +938,57 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The two projected-decal resolve compute shaders whose immediate sampler
+/// `s0` the host upgrades (audit 1.6): `CS_ProjDecalResolve_Scalarized` and
+/// `CS_ProjDecalResolve_Vectorized`.
+fn projected_decal(hash: &str) -> bool {
+    matches!(hash, "e4a9f58e3acfcf7b" | "c4183d3cbee28e8e")
+}
+
+/// The title's road decal sampler `s0` as the console words decode it: an
+/// isotropic bilinear filter with point mips (`0x14`, no comparison/min/max
+/// reduction) and a mip range above base level. At shallow camera angles the
+/// 1x isotropic filter picks a distant mip and point mips snap to level 0
+/// about three metres ahead; the host upgrades it to 16x anisotropic.
+fn projected_decal_sampler(s: &StaticSampler) -> bool {
+    s.filter == 0x14 && s.max_lod > 0.0
+}
+
+/// `LARP_ANISO_16` off (`0`, `off` or `false`) is 0; unset, `1` or `on` is
+/// 16. The same switch `crate::sampler` reads for heap samplers, here for
+/// static samplers.
+fn aniso_16(text: Option<&str>) -> u32 {
+    match text.map(str::trim) {
+        Some(t) if t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => {
+            0
+        }
+        _ => 16,
+    }
+}
+
+/// The `LARP_ANISO_16` floor, read once.
+fn aniso_16_floor() -> u32 {
+    static FLOOR: OnceLock<u32> = OnceLock::new();
+    *FLOOR.get_or_init(|| aniso_16(std::env::var("LARP_ANISO_16").ok().as_deref()))
+}
+
+/// The static sampler `s` at register `n` of shader `hash`, upgraded to
+/// `D3D12_FILTER_ANISOTROPIC` (`0x55`) with `MaxAnisotropy = 16` when it is
+/// the road decal sampler `s0` of a projected-decal shader and the
+/// `LARP_ANISO_16` floor (`at_least`) is on. Addressing, LOD bias and LOD
+/// bounds stay as the title made them.
+fn decal_sampler_upgraded(hash: &str, n: usize, s: StaticSampler, at_least: u32) -> StaticSampler {
+    if at_least != 0 && n == 0 && projected_decal(hash) && projected_decal_sampler(&s) {
+        StaticSampler {
+            filter: 0x55,
+            max_anisotropy: 16,
+            ..s
+        }
+    } else {
+        s
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1221,8 +1272,18 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // The stage's static samplers, with the road decal sampler upgraded
+            // when `LARP_ANISO_16` asks for it (audit 1.6). `places` names the
+            // blob by the same samplers the root signature declares, so a
+            // cached pipeline never mismatches.
+            let stage_samplers: Vec<StaticSampler> = t
+                .static_samplers
+                .iter()
+                .enumerate()
+                .map(|(n, &s)| decal_sampler_upgraded(&shader.hash, n, s, aniso_16_floor()))
+                .collect();
+            places.extend(super::samplers::places(device, &stage_samplers));
+            for (n, s) in stage_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -2556,5 +2617,72 @@ mod replacement_fallback_tests {
         assert!(!should_retry_without_replacement(false, true));
         assert!(!should_retry_without_replacement(true, false));
         assert!(should_retry_without_replacement(true, true));
+    }
+}
+
+#[cfg(test)]
+mod decal_sampler_tests {
+    use super::*;
+
+    /// The road decal sampler `s0` of the two projected-decal compute
+    /// shaders, exactly as the console words decode (`from_words`).
+    fn road_decal() -> StaticSampler {
+        StaticSampler::from_words([0x92, 0x00c00000, 0x14500000, 0])
+    }
+
+    #[test]
+    fn both_target_hashes_upgrade_s0_to_16x_anisotropic() {
+        for hash in ["e4a9f58e3acfcf7b", "c4183d3cbee28e8e"] {
+            let s = road_decal();
+            assert_eq!(s.filter, 0x14);
+            assert_eq!(s.max_anisotropy, 1);
+            let u = super::decal_sampler_upgraded(hash, 0, s, 16);
+            assert_eq!(u.filter, 0x55);
+            assert_eq!(u.max_anisotropy, 16);
+            // Everything else stays verbatim.
+            assert_eq!(u.address, s.address);
+            assert_eq!(u.mip_lod_bias, s.mip_lod_bias);
+            assert_eq!(u.comparison, s.comparison);
+            assert_eq!(u.border, s.border);
+            assert_eq!(u.min_lod, s.min_lod);
+            assert_eq!(u.max_lod, s.max_lod);
+        }
+    }
+
+    #[test]
+    fn unrelated_shaders_are_untouched() {
+        for hash in ["df4b2c7798c14c90", "a6a6702e5c2a8ba9", "915ed81ea580a276"] {
+            let s = road_decal();
+            assert_eq!(super::decal_sampler_upgraded(hash, 0, s, 16), s, "{hash}");
+        }
+    }
+
+    #[test]
+    fn disabled_override_leaves_the_sampler_isotropic() {
+        let s = road_decal();
+        assert_eq!(super::decal_sampler_upgraded("e4a9f58e3acfcf7b", 0, s, 0), s);
+    }
+
+    #[test]
+    fn mismatched_samplers_are_untouched() {
+        // Not the road decal filter (0x15 trilinear instead of 0x14).
+        let trilinear = StaticSampler { filter: 0x15, ..road_decal() };
+        assert_eq!(super::decal_sampler_upgraded("e4a9f58e3acfcf7b", 0, trilinear, 16), trilinear);
+        // No mip range (max_lod == 0): base level only.
+        let base = StaticSampler { max_lod: 0.0, ..road_decal() };
+        assert_eq!(super::decal_sampler_upgraded("e4a9f58e3acfcf7b", 0, base, 16), base);
+        // A different register: only `s0` upgrades.
+        let s = road_decal();
+        assert_eq!(super::decal_sampler_upgraded("e4a9f58e3acfcf7b", 1, s, 16), s);
+    }
+
+    #[test]
+    fn aniso_16_switch_parses_like_the_sampler_floor() {
+        assert_eq!(super::aniso_16(None), 16);
+        assert_eq!(super::aniso_16(Some("1")), 16);
+        assert_eq!(super::aniso_16(Some(" ON ")), 16);
+        assert_eq!(super::aniso_16(Some("0")), 0);
+        assert_eq!(super::aniso_16(Some(" Off ")), 0);
+        assert_eq!(super::aniso_16(Some("false")), 0);
     }
 }
