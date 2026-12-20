@@ -626,7 +626,7 @@ pub const PRESETS: &[Preset] = &[
     // PS5 Pro: balanced ray tracing over a High quality base for 12-16 GB
     // GPUs. DLSS Quality + Ray Reconstruction + 2x frame generation with
     // Reflex boost; the resolution and frame cap are left to the monitor and
-    // the user (desired_fps keeps the 30 FPS target).
+    // the user (frame_rate keeps the 30 FPS target).
     Preset {
         id: "ps5_pro",
         label: "PS5 Pro",
@@ -638,7 +638,7 @@ pub const PRESETS: &[Preset] = &[
             ("frame_generation", "2x"),
             ("frame_generator", "dlss"),
             ("reflex", "boost"),
-            ("desired_fps", "30"),
+            ("frame_rate", "30"),
             ("aniso_16", "on"),
             ("rt_ultra", "off"),
             ("vrs_enabled", "off"),

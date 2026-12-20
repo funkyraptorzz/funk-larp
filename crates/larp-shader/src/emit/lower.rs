@@ -1334,9 +1334,10 @@ fn root_dwords(l: &Lowered) -> u32 {
 /// the quad mask stage's); a compute one has it alone (56).
 ///
 /// `LARP_DIRECT_CBV_BUDGET` overrides a graphics stage's budget for A/B testing, clamped to
-/// `[1, 64]`. Compute keeps its full safe 56. Raising a graphics stage past [`GRAPHICS_DIRECT_BUDGET`]
+/// `[1, 30]`. Compute keeps its full safe 56. Raising a graphics stage past [`GRAPHICS_DIRECT_BUDGET`]
 /// risks a linked MS+PS pair exceeding the 64-dword limit, which `pipeline/host.rs` then
-/// refuses, so the default stays conservative and the override is an explicit opt-in.
+/// refuses, so the override stays clamped to the conservative per-stage ceiling until
+/// linked-stage-aware budgeting exists.
 fn direct_budget(stage: HwStage) -> u32 {
     if stage == HwStage::Cs {
         COMPUTE_DIRECT_BUDGET
@@ -1351,19 +1352,19 @@ const GRAPHICS_DIRECT_BUDGET: u32 = 30;
 /// Compute stages own the root signature alone, so they may take nearly all of it.
 const COMPUTE_DIRECT_BUDGET: u32 = 56;
 
-/// `LARP_DIRECT_CBV_BUDGET`, clamped to `[1, 64]` so a bogus or over-eager value
-/// can never make the host serialize an illegal root signature; `None` when unset.
+/// `LARP_DIRECT_CBV_BUDGET`, clamped to `[1, 30]` so a bogus or over-eager value
+/// can never make the host serialize an illegal linked root signature; `None` when unset.
 fn direct_budget_override() -> Option<u32> {
     static V: OnceLock<Option<u32>> = OnceLock::new();
     *V.get_or_init(|| parse_budget(std::env::var("LARP_DIRECT_CBV_BUDGET").ok().as_deref()))
 }
 
 /// Parses [`direct_budget_override`]'s value: unset, empty or unparseable keeps
-/// `None`; a value past 64 clamps to 64.
+/// `None`; a value past the graphics ceiling clamps to [`GRAPHICS_DIRECT_BUDGET`].
 fn parse_budget(raw: Option<&str>) -> Option<u32> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
-        Some(s) => s.parse::<u32>().ok().map(|n| n.clamp(1, 64)),
+        Some(s) => s.parse::<u32>().ok().map(|n| n.clamp(1, GRAPHICS_DIRECT_BUDGET)),
     }
 }
 
@@ -20259,19 +20260,22 @@ mod direct_budget_tests {
     }
 
     #[test]
-    fn budget_override_clamps_to_the_64_dword_root_signature() {
+    fn budget_override_clamps_graphics_to_the_linked_safe_limit() {
         // Unset, empty or unparseable keeps the default (None).
         assert_eq!(parse_budget(None), None);
         assert_eq!(parse_budget(Some("")), None);
         assert_eq!(parse_budget(Some("  ")), None);
         assert_eq!(parse_budget(Some("bogus")), None);
-        // A sane value passes through; past 64 clamps; below 1 clamps to 1.
-        assert_eq!(parse_budget(Some("44")), Some(44));
-        assert_eq!(parse_budget(Some("64")), Some(64));
-        assert_eq!(parse_budget(Some("999")), Some(64));
+        // A sane value passes through; past the graphics ceiling clamps to 30;
+        // below 1 clamps to 1.
+        assert_eq!(parse_budget(Some("24")), Some(24));
+        assert_eq!(parse_budget(Some("30")), Some(30));
+        assert_eq!(parse_budget(Some("44")), Some(30));
+        assert_eq!(parse_budget(Some("64")), Some(30));
+        assert_eq!(parse_budget(Some("999")), Some(30));
         assert_eq!(parse_budget(Some("0")), Some(1));
-        // The override itself is always <= 64 (the hard D3D12 limit).
-        assert!(direct_budget_override().is_none_or(|b| b <= 64));
+        // The override itself is always <= the graphics safe budget (30).
+        assert!(direct_budget_override().is_none_or(|b| b <= GRAPHICS_DIRECT_BUDGET));
     }
 
     #[test]

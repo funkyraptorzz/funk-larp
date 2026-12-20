@@ -160,13 +160,10 @@ PSOutput main(PSInput input)
     float globalAlpha = asfloat(alphaBuf.Load(raw_off(alphaBase, 628u)));
 
     // 5. Alpha test / alpha-to-coverage dither #3 (evaluated early before normal/lighting work).
-    // The clamped LOD (for the mip-0 decision) is rebuilt from the gradients above,
-    // matching CalculateLevelOfDetail's dither-vs-reference choice.
-    uint albedoW, albedoH, albedoMips;
-    albedoTex.GetDimensions(0u, albedoW, albedoH, albedoMips);
-    float2 gdx = dx * float2(albedoW, albedoH);
-    float2 gdy = dy * float2(albedoW, albedoH);
-    float  lod = 0.5f * log2(max(max(dot(gdx, gdx), dot(gdy, gdy)), 1e-10f));
+    // The dither-vs-reference choice follows the sampler-aware clamped LOD (mip bias,
+    // LOD clamps and anisotropic selection included); the gradients above keep SampleGrad
+    // from recomputing derivatives.
+    float lod = albedoTex.CalculateLevelOfDetail(samp82, tc);
     bool   lodLeZero = (lod <= 0.0f);
 
     float alpha = saturate(cbC176.z * albedo.a * globalAlpha);
