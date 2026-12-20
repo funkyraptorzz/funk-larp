@@ -124,24 +124,26 @@ pub(crate) fn probe(device: &ID3D12Device) -> SerSupport {
 }
 
 /// The device's highest shader model (raw `D3D_SHADER_MODEL` value), 0 when
-/// `D3D12_FEATURE_SHADER_MODEL` is refused.
+/// `D3D12_FEATURE_SHADER_MODEL` is refused. Queries 6.9 first (D3D12 treats
+/// the input as the maximum requested model) and falls back to 6.6 on refusal.
 fn highest_shader_model(device: &ID3D12Device) -> u32 {
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
-    };
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_SHADER_MODEL,
-            (&raw mut model).cast(),
-            size_of_val(&model) as u32,
-        )
-    };
-    if asked.is_ok() {
-        model.HighestShaderModel.0.max(0) as u32
-    } else {
-        0
+    for candidate in [D3D_SHADER_MODEL_6_9, D3D_SHADER_MODEL_6_6] {
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: candidate,
+        };
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+        };
+        if asked.is_ok() {
+            return model.HighestShaderModel.0.max(0) as u32;
+        }
     }
+    0
 }
 
 /// The device's ray-tracing tier (raw `D3D12_RAYTRACING_TIER` value), 0 when

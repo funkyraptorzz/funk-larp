@@ -103,7 +103,10 @@ PSOutput main(PSInput input)
     const float2 dx = ddx_coarse(tc);
     const float2 dy = ddy_coarse(tc);
 
-    // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
+    // 1. Temporal Interleaved Gradient Noise + sampler-aware LOD calculation.
+    // Keep CalculateLevelOfDetail before the very first divergent discard so
+    // quad derivatives remain well-defined; dx/dy above keep SampleGrad from
+    // recomputing derivatives later.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
     uint frameIdx = frameBuf.Load(raw_off(frameBase, 1520u));
@@ -112,25 +115,23 @@ PSOutput main(PSInput input)
     float2 ignCoord = input.pos.xy + ignPhase * 5.58823776f;
     float ign = frac(52.9829178f * frac(0.0671105608f * ignCoord.x + 0.00583714992f * ignCoord.y));
 
-    float lodFade = f16tof32(input.tc0.y >> 16u);
-    if (ign > lodFade * lodFade)
-    {
-        discard;
-    }
-
-    // 2. Material CBV (tabC + 0) + depth fade dither #2. Compute sampler-aware
-    // LOD before the divergent discard so quad derivatives remain well-defined;
-    // the gradients above keep SampleGrad from recomputing derivatives later.
-    uint cbCBase;
-    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
-
     uint matBase;
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
     uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
     Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
     SamplerState samp82 = SamplerDescriptorHeap[82];
     float lod = albedoTex.CalculateLevelOfDetail(samp82, tc);
+
+    float lodFade = f16tof32(input.tc0.y >> 16u);
+    if (ign > lodFade * lodFade)
+    {
+        discard;
+    }
+
+    // 2. Material CBV (tabC + 0) + depth fade dither #2.
+    uint cbCBase;
+    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
+    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
 
     if (depthFadeEnabled != 0u)
     {

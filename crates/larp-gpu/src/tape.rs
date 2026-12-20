@@ -278,9 +278,17 @@ thread_local! {
         std::cell::RefCell::new(CommandTape::new());
 }
 
+/// Upper bound on diagnostic shadow-recording entries per thread so a
+/// long-running recording thread with `LARP_MERGED_LISTS=1` cannot grow
+/// memory without bound before the replay path drains the tape.
+const MAX_LIVE_TAPE_ENTRIES: usize = 65_536;
+
 fn record_into(f: impl FnOnce(&mut CommandTape)) {
     LIVE_TAPE.with(|tape| {
         let mut t = tape.borrow_mut();
+        if t.len() >= MAX_LIVE_TAPE_ENTRIES {
+            t.clear();
+        }
         f(&mut t);
     });
 }

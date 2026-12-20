@@ -676,9 +676,8 @@ pub(crate) fn execute_detached(
         return Some((taken, order));
     }
     if m == REPORT {
-        add(GROUPS, groups as u64);
-        add(SPLIT, 1);
-        add(EARLY, (groups - 1) as u64);
+        add(PLANNED_GROUPS, groups as u64);
+        add(PLANNED_SPLIT, 1);
         return Some((taken, order));
     }
     // LIVE: route each detached host list to its group and send the groups
