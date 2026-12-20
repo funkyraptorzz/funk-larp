@@ -795,6 +795,93 @@ impl Module {
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+        if crate::emit::by_hash::current_hash() == 0xd4f7_cbbb_f181_e452 {
+            self.road_normal_gradients();
+        }
+    }
+
+    /// The four conditional layers of the road material (`d4f7cbbbf181e452`)
+    /// select between the same two parallax-corrected UV pairs. Adjacent pixels
+    /// can have zero weight for different layers. An implicit gradient in such
+    /// a branch can use a missing neighbour, producing isolated steep normals
+    /// (headlight road speckles).
+    ///
+    /// Differentiate both pairs at their common dominating join, then use each
+    /// layer's uniform UV selector for the gradients too. Keep sampling
+    /// conditional: no speculative descriptor reads, extra taps, or changes
+    /// to mip bias. Ported from `vodka#1566`.
+    fn road_normal_gradients(&mut self) {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return };
+        let mut joins: FxHashMap<V, usize> = FxHashMap::default();
+        let mut masks: FxHashMap<u32, u32> = FxHashMap::default();
+        for (block, b) in self.blocks.iter().enumerate() {
+            for &id in &b.phis {
+                joins.insert(V::Inst(id), block);
+            }
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(value), channel @ 0..=3) = self.insts[id as usize].op {
+                    *masks.entry(value).or_default() |= 1 << channel;
+                }
+            }
+        }
+
+        // Match the RG-only reads (GFX10 image_sample dmask:3). Neither
+        // register numbers nor block indices survive the different backends.
+        let mut sites = Vec::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            for &id in &b.body {
+                let Op::Call(f, a) = &self.insts[id as usize].op else { continue };
+                if *f != sample || a.len() != 11 || masks.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (V::Inst(i3), V::Inst(i4)) = (a[3], a[4]) else { continue };
+                let (&Op::Select(cond, u, s), &Op::Select(other, v, t)) =
+                    (&self.insts[i3 as usize].op, &self.insts[i4 as usize].op)
+                else { continue };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else { continue };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, id, cond, join, uv));
+                }
+            }
+        }
+        let [(.., join, uv), _, _, _] = sites.as_slice() else { return };
+        let (join, uv) = (*join, *uv);
+        let tree = self.dominator_tree();
+        if !sites.iter().all(|&(block, _, _, b, xy)| {
+            b == join && xy == uv && tree.dominates(join, block) && block != join
+        }) {
+            return;
+        }
+        let (float, int) = (self.float(), self.int(32));
+        let ty = self.func_ty(float, vec![int, float]);
+        let unary = self.function("dx.op.unary.f32", ty, Some(Attr::ReadNone), false);
+        let gradients = [85, 86].map(|opcode| {
+            let code = self.i32(opcode);
+            uv.map(|x| self.call(join, unary, vec![code, x]))
+        });
+        let TypeDef::Func(ret, mut params) = self.types[self.funcs[sample as usize].ty.0 as usize].clone() else {
+            unreachable!()
+        };
+        params.extend([float; 6]);
+        let ty = self.func_ty(ret, params);
+        let V::Func(grad) = self.function("dx.op.sampleGrad.f32", ty, Some(Attr::ReadOnly), false) else {
+            unreachable!()
+        };
+        let opcode = self.i32(63);
+        let unused = self.undef(float);
+        for (block, id, cond, _, _) in sites {
+            let pos = self.blocks[block].body.iter().position(|&i| i == id).unwrap();
+            let rest = self.blocks[block].body.split_off(pos);
+            let xy = gradients.map(|[u, v, s, t]| {
+                [self.select(block, cond, u, s), self.select(block, cond, v, t), unused]
+            });
+            self.blocks[block].body.extend(rest);
+            let Op::Call(f, args) = &mut self.insts[id as usize].op else { unreachable!() };
+            *f = grad;
+            args[0] = opcode;
+            args.splice(10..10, xy.into_iter().flatten());
+        }
     }
 
     /// Per function: what a call of it does.
