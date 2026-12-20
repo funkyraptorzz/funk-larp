@@ -478,6 +478,9 @@ pub(super) enum Class {
     PoolLow,
     Relay,
     Lander,
+    /// The submission worker that runs the title's queued queue calls in
+    /// order (`larp-submit-ahead`).
+    SubmitAhead,
     Helper,
     /// A title thread of the trampoline with a known entry that is no frame
     /// thread (audio, watchdog, pollers, streaming, movies...).
@@ -494,7 +497,7 @@ pub(super) enum Class {
     LayerUnknown,
 }
 
-const CLASSES: [Class; 16] = [
+const CLASSES: [Class; 17] = [
     Class::Main,
     Class::Render,
     Class::Recorder,
@@ -505,6 +508,7 @@ const CLASSES: [Class; 16] = [
     Class::PoolLow,
     Class::Relay,
     Class::Lander,
+    Class::SubmitAhead,
     Class::Helper,
     Class::OtherTitle,
     Class::TitleTask,
@@ -512,6 +516,11 @@ const CLASSES: [Class; 16] = [
     Class::Unknown,
     Class::LayerUnknown,
 ];
+
+/// The serial submission worker's fixed preferred P-core slot: an index into
+/// the hybrid plan's P-core mask (resolved by `placement`'s `nth_set_bit`). A
+/// dedicated slot, kept out of the frame threads' rotating round-robin.
+const SUBMIT_AHEAD_P_CORE_SLOT: u64 = 0;
 
 impl Class {
     fn name(self) -> &'static str {
@@ -526,6 +535,7 @@ impl Class {
             Class::PoolLow => "low pool",
             Class::Relay => "relay",
             Class::Lander => "lander",
+            Class::SubmitAhead => "submit-ahead",
             Class::Helper => "layer helpers",
             Class::OtherTitle => "other title",
             Class::TitleTask => "layer-run title",
@@ -542,6 +552,13 @@ impl Class {
 
     fn unrecognised(self) -> bool {
         matches!(self, Class::Unknown | Class::LayerUnknown)
+    }
+
+    /// The submission worker's dedicated preferred P-core slot, an index into
+    /// the hybrid plan's P-core mask (`placement` turns it into a soft
+    /// ideal-processor hint); `None` for classes without one.
+    pub(super) fn preferred_p_core_slot(self) -> Option<u64> {
+        (self == Class::SubmitAhead).then_some(SUBMIT_AHEAD_P_CORE_SLOT)
     }
 
     /// What `1`'s `priority` sets (relative to the process's class): the
@@ -696,6 +713,7 @@ pub(super) fn frame_thread_class() -> Class {
     match current.name() {
         Some("larp-relay") => Class::Relay,
         Some("larp-land") => Class::Lander,
+        Some("larp-submit-ahead") => Class::SubmitAhead,
         Some("larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer") => Class::Helper,
         Some(name) if name.starts_with("larp-wide-") => Class::Helper,
         // (`LARP_URGENT_THREADS=1`: the urgent pipeline threads bind as frame threads.)
@@ -721,9 +739,9 @@ struct Known {
 static THREADS: Mutex<Option<HashMap<u32, Known>>> = Mutex::new(None);
 
 /// Per class: threads seen, the title's priority calls, its affinity calls.
-static SEEN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static PRIORITY_CALLS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static AFFINITY_CALLS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static SEEN: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static PRIORITY_CALLS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static AFFINITY_CALLS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 /// The title's calls on threads not sorted (made before the switch saw them).
 static UNSORTED_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Must be zero under `1`.
@@ -1189,4 +1207,67 @@ pub(super) fn start() {
     }
     // SAFETY: registers a function of ours with the C runtime.
     unsafe { atexit(at_crt_exit) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The class the calling thread's name sorts into.
+    fn class_in(name: &'static str) -> Class {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(frame_thread_class)
+            .expect("spawn")
+            .join()
+            .expect("join")
+    }
+
+    #[test]
+    fn frame_thread_class_recognises_the_submit_ahead_worker() {
+        assert_eq!(class_in("larp-submit-ahead"), Class::SubmitAhead);
+    }
+
+    #[test]
+    fn frame_thread_class_keeps_the_other_frame_thread_names() {
+        assert_eq!(class_in("larp-relay"), Class::Relay);
+        assert_eq!(class_in("larp-land"), Class::Lander);
+        assert_eq!(class_in("larp-frame-pacer"), Class::Helper);
+        assert_eq!(class_in("larp-wide-3"), Class::Helper);
+        assert_eq!(class_in("larp-pipelines-urgent-1"), Class::Helper);
+    }
+
+    #[test]
+    fn frame_thread_class_marks_unknown_layer_names_unrecognised() {
+        assert_eq!(class_in("larp-something-else"), Class::LayerUnknown);
+    }
+
+    #[test]
+    fn submit_ahead_is_a_recognised_frame_class_with_its_own_p_core_slot() {
+        let class = Class::SubmitAhead;
+        assert!(class.frame());
+        assert!(!class.unrecognised());
+        assert_eq!(class.name(), "submit-ahead");
+        // Its priority is left alone; placement only gives it a soft P-core hint.
+        assert_eq!(class.mapped_priority(), None);
+        assert_eq!(class.preferred_p_core_slot(), Some(SUBMIT_AHEAD_P_CORE_SLOT));
+    }
+
+    #[test]
+    fn only_the_submit_ahead_class_has_a_preferred_p_core_slot() {
+        for class in [Class::Relay, Class::Lander, Class::Helper, Class::Render, Class::Recorder] {
+            assert_eq!(class.preferred_p_core_slot(), None, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn every_class_indexes_the_per_class_counters() {
+        for class in CLASSES {
+            let i = class as usize;
+            assert!(i < SEEN.len(), "{class:?}");
+            assert!(i < PRIORITY_CALLS.len(), "{class:?}");
+            assert!(i < AFFINITY_CALLS.len(), "{class:?}");
+        }
+        assert_eq!(CLASSES.len(), 17);
+    }
 }

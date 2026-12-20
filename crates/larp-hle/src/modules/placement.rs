@@ -554,10 +554,9 @@ fn bind_class(thread: *mut c_void, side: Side, class: recordside::Class) {
     }
 }
 
-/// Sets a soft P-core ideal processor hint on `thread` for a specific P-core
-/// slot without restricting its affinity mask.
-fn hint_ideal_slot(thread: *mut c_void, p_cores: usize, slot: u64, side: Side) -> Option<u32> {
-    let cpu = nth_set_bit(p_cores, slot)?;
+/// Sets a soft ideal-processor hint on `thread` to `cpu` without restricting
+/// its affinity mask; `false` where the host refused.
+fn set_ideal(thread: *mut c_void, cpu: u32, side: Side) -> bool {
     let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
     if set_ideal(thread, cpu) == u32::MAX {
         if BOUND_THREADS[4].fetch_add(1, Relaxed) == 0 {
@@ -567,10 +566,17 @@ fn hint_ideal_slot(thread: *mut c_void, p_cores: usize, slot: u64, side: Side) -
                 "thread placement: SetThreadIdealProcessor refused"
             );
         }
-        return None;
+        return false;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
-    Some(cpu)
+    true
+}
+
+/// Sets a soft P-core ideal processor hint on `thread` for a specific P-core
+/// slot without restricting its affinity mask.
+fn hint_ideal_slot(thread: *mut c_void, p_cores: usize, slot: u64, side: Side) -> Option<u32> {
+    let cpu = nth_set_bit(p_cores, slot)?;
+    set_ideal(thread, cpu, side).then_some(cpu)
 }
 
 /// Sets a soft P-core ideal processor hint on `thread` without restricting its
@@ -579,6 +585,18 @@ fn hint_ideal_slot(thread: *mut c_void, p_cores: usize, slot: u64, side: Side) -
 fn hint_ideal(thread: *mut c_void, p_cores: usize, side: Side) {
     let slot = IDEAL_NEXT.fetch_add(1, Relaxed);
     let _ = hint_ideal_slot(thread, p_cores, slot, side);
+}
+
+/// The serial submission worker's distinct preferred P-core, resolved from
+/// the plan: `Some(cpu)` under a hybrid topology, `None` where no preferred
+/// core is available (a non-hybrid plan, or a hybrid plan with no P-core
+/// processor), in which case the worker keeps its ordinary placement.
+fn submit_ahead_ideal(plan: Plan) -> Option<u32> {
+    let slot = recordside::Class::SubmitAhead.preferred_p_core_slot()?;
+    match plan {
+        Plan::Hybrid { p_cores, .. } => nth_set_bit(p_cores, slot),
+        _ => None,
+    }
 }
 
 fn current_thread() -> *mut c_void {
@@ -663,13 +681,26 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
-    if recordside::on() {
+    let class = if recordside::on() {
         let class = recordside::frame_thread_class();
         recordside::register(current_thread(), class, 0, false);
         if recordside::live_mask(class).is_some() {
             bind_class(current_thread(), Side::Layer, class);
             return;
         }
+        Some(class)
+    } else {
+        None
+    };
+    // The serial submission worker keeps a soft ideal-processor hint on its
+    // own preferred P-core in hybrid mode (never an affinity mask). Where that
+    // core is unavailable or the host refuses it, it falls through to ordinary
+    // placement below.
+    if class == Some(recordside::Class::SubmitAhead)
+        && let Some(cpu) = submit_ahead_ideal(plan())
+        && set_ideal(current_thread(), cpu, Side::Layer)
+    {
+        return;
     }
     match plan() {
         Plan::BindFast { fast, .. } => {
@@ -1581,6 +1612,27 @@ mod topology_tests {
         assert_eq!(hybrid_focused_slot(0x3FFF), None);
         assert_eq!(hybrid_focused_slot(0), None);
         assert_eq!(hybrid_focused_slot(1 << 15), None);
+    }
+
+    #[test]
+    fn submit_ahead_gets_a_preferred_p_core_only_in_hybrid_mode() {
+        let p_mask: usize = 0b1100_0000_0011_1100_0011;
+        let allowed: usize = 0xF_FFFF;
+        let hybrid = Plan::Hybrid { p_cores: p_mask, e_cores: allowed & !p_mask, allowed };
+        assert_eq!(submit_ahead_ideal(hybrid), Some(0), "the first P-core is its distinct slot");
+        assert_eq!(submit_ahead_ideal(Plan::Free), None);
+        assert_eq!(
+            submit_ahead_ideal(Plan::BindFast { fast: p_mask, background: None }),
+            None
+        );
+    }
+
+    #[test]
+    fn submit_ahead_preferred_p_core_falls_back_when_unavailable() {
+        // A hybrid plan with no P-cores has no processor to prefer.
+        let empty = Plan::Hybrid { p_cores: 0, e_cores: 0xF_FFFF, allowed: 0xF_FFFF };
+        assert_eq!(submit_ahead_ideal(empty), None);
+        assert_eq!(submit_ahead_ideal(Plan::Free), None);
     }
 }
 
