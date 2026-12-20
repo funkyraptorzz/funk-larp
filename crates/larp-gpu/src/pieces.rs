@@ -177,6 +177,19 @@ pub fn holds(at: u64, len: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
+/// The content tag of `[at, at + len)` when the whole range is in live pieces
+/// whose CPU content is reliably known (no program was declared to write
+/// them): a stable `(first, last, fold)` over the covering pieces' identities
+/// and versions, the byte offset of `at` in its piece, and `len`. It changes
+/// when the bytes do (a piece made again, filled, or released) and is `None`
+/// for a written piece, a gap, or a range not all in pieces. No allocation.
+pub(crate) fn content_tag(at: u64, len: u64) -> Option<(u64, u64, u64)> {
+    if len == 0 || !holds(at, len) {
+        return None;
+    }
+    state().as_ref()?.tag(at, len)
+}
+
 /// The classes of buffer objects a piece is counted by: the vtables of a
 /// buffer placed in a streamed resource (`gbuf_place_from_resource`) and of
 /// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex
@@ -214,6 +227,10 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
+    /// The CPU content's version: how many times its bytes have gone up
+    /// again after the making (each fill). A `written` piece's bytes on the
+    /// card are not the system copy's, so its version is not used.
+    version: u64,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -330,10 +347,53 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+/// One fold of a content tag's 64-bit mix.
+#[inline]
+fn mix(h: u64, w: u64) -> u64 {
+    (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
+    }
+
+    /// The content tag of `[at, at + len)` when every byte of it is in a live
+    /// piece no program was declared to write: a stable value that changes
+    /// when the bytes do (a piece made again, a fill, a release). `None`
+    /// where not (a written piece, a gap, a range that is not all in pieces).
+    fn tag(&self, at: u64, len: u64) -> Option<(u64, u64, u64)> {
+        let end = at.checked_add(len)?;
+        let mut cursor = at;
+        let mut first = 0u64;
+        let mut last = 0u64;
+        let mut fold = 0u64;
+        let mut n = 0u64;
+        let mut off = 0u64;
+        while cursor < end {
+            let (a, p) = self.at(cursor)?;
+            if p.written {
+                return None;
+            }
+            if n == 0 {
+                first = p.id;
+                off = cursor - *a;
+            }
+            last = p.id;
+            fold = mix(fold, p.id);
+            fold = mix(fold, p.version);
+            n += 1;
+            let next = *a + p.len.max(UNIT);
+            if next <= cursor {
+                return None;
+            }
+            cursor = next;
+        }
+        fold = mix(fold, off);
+        fold = mix(fold, len);
+        fold = mix(fold, n);
+        Some((first, last, fold))
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
@@ -725,6 +785,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                version: 0,
                 slot,
                 offset,
                 len: plen,
@@ -913,7 +974,12 @@ pub(crate) fn filled(system: usize, len: usize) {
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
+                if to <= from {
+                    return None;
+                }
+                // Its bytes change: a new content version (a tag changes).
+                p.version = p.version.wrapping_add(1);
+                Some((address, p.id, from, to - from, (from - p.system) as u64))
             })
             .collect()
     };
@@ -1561,5 +1627,92 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(id: u64, version: u64, address: u64, len: u64, written: bool) -> (u64, Piece) {
+        (
+            address,
+            Piece {
+                id,
+                version,
+                slot: 0,
+                offset: 0,
+                len,
+                system: address as usize,
+                used: len as usize,
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        )
+    }
+
+    fn state(pieces: Vec<(u64, Piece)>) -> State {
+        State { pieces: pieces.into_iter().collect(), ..State::default() }
+    }
+
+    #[test]
+    fn unmodified_piece_range_has_a_stable_tag() {
+        let s = state(vec![piece(1, 0, 0x1000, 4096, false)]);
+        let a = s.tag(0x1000, 256);
+        let b = s.tag(0x1000, 256);
+        assert!(a.is_some());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_fill_changes_the_tag() {
+        let mut s = state(vec![piece(1, 0, 0x1000, 4096, false)]);
+        let before = s.tag(0x1000, 256).unwrap();
+        s.pieces.get_mut(&0x1000).unwrap().version += 1;
+        let after = s.tag(0x1000, 256).unwrap();
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn a_dropped_piece_has_no_tag() {
+        let mut s = state(vec![piece(1, 0, 0x1000, 4096, false)]);
+        assert!(s.tag(0x1000, 256).is_some());
+        s.pieces.remove(&0x1000);
+        assert!(s.tag(0x1000, 256).is_none());
+    }
+
+    #[test]
+    fn a_written_piece_has_no_tag() {
+        let s = state(vec![piece(1, 0, 0x1000, 4096, true)]);
+        assert!(s.tag(0x1000, 256).is_none());
+    }
+
+    #[test]
+    fn a_partial_or_gappy_range_has_no_tag() {
+        // A piece of 256 bytes at 0x1000; a range past its end, and one before it.
+        let s = state(vec![piece(1, 0, 0x1000, 256, false)]);
+        assert!(s.tag(0x1000, 512).is_none());
+        assert!(s.tag(0x900, 256).is_none());
+    }
+
+    #[test]
+    fn different_offsets_of_one_piece_tag_apart() {
+        let s = state(vec![piece(1, 0, 0x1000, 4096, false)]);
+        assert_ne!(s.tag(0x1000, 256).unwrap(), s.tag(0x1100, 256).unwrap());
+    }
+
+    #[test]
+    fn a_range_over_several_pieces_tags_stably() {
+        let s = state(vec![piece(1, 0, 0x1000, 256, false), piece(2, 0, 0x1100, 256, false)]);
+        let a = s.tag(0x1000, 512);
+        assert_eq!(a, s.tag(0x1000, 512));
+        // A change in either piece changes the whole range's tag.
+        let s2 = state(vec![piece(1, 0, 0x1000, 256, false), piece(2, 1, 0x1100, 256, false)]);
+        assert_ne!(a, s2.tag(0x1000, 512));
     }
 }

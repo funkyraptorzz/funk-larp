@@ -16,11 +16,12 @@
 //! those, with the buffers' addresses left out (a reload elsewhere matches),
 //! and made cheap by sampling the buffers' bytes: a buffer up to 8 KiB whole,
 //! else its first and last 4 KiB and 32 runs of 256 bytes spread evenly
-//! between (at most 16 KiB read per buffer, from title memory). Not keyed
-//! (counted, built as before): top levels, structures built with
-//! `ALLOW_UPDATE` (an update would write the shared one), buffers in memory
-//! the GPU owns or in a piece (their bytes are not in title memory),
-//! unreadable descriptions.
+//! between (at most 16 KiB read per buffer, from title memory). A buffer in
+//! pieces is keyed by the pieces' content tag ([`crate::pieces::content_tag`])
+//! instead of its bytes (not in title memory). Not keyed (counted, built as
+//! before): top levels, structures built with `ALLOW_UPDATE` (an update would
+//! write the shared one), buffers in memory the GPU owns, pieces with no valid
+//! tag (a written piece or a gap), unreadable descriptions.
 //!
 //! `report`: keys are kept as `1` would keep them (same bound and age); the
 //! rehydrates whose key was kept are counted with their MB (what `1` would
@@ -151,14 +152,24 @@ const W_UPDATE: usize = 1;
 const W_OWNED: usize = 2;
 const W_UNREADABLE: usize = 3;
 
-/// The title memory `[at, at + len)` of a geometry's buffer, readable from title memory:
-/// not a piece, not memory the GPU owns.
-fn readable(at: u64, len: u64) -> Result<(), usize> {
-    if len == 0 {
+/// Folds a buffer's bytes `[at, at + len)` into the key `k` and (in `verify`) the full hash
+/// `f`. A piece-backed range whose content is known folds its content tag
+/// ([`crate::pieces::content_tag`]) instead of the bytes (which are not in title memory);
+/// title memory is read and sampled; memory the GPU owns, and pieces with no valid tag
+/// (a written piece or a gap), are refused.
+fn fold_content(k: &mut Hasher, f: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
+    if let Some((a, b, c)) = crate::pieces::content_tag(at, len) {
+        k.word(a);
+        k.word(b);
+        k.word(c);
         return Ok(());
     }
     if crate::pieces::holds(at, len) || crate::regions::owned(at as usize, len as usize) {
         return Err(W_OWNED);
+    }
+    content(k, at, len, false)?;
+    if full {
+        content(f, at, len, true)?;
     }
     Ok(())
 }
@@ -253,11 +264,7 @@ fn key_of(d: u64) -> Result<Keyed, usize> {
             } else {
                 (desc.vb, len)
             };
-            readable(at, len)?;
-            content(&mut k, at, len, false)?;
-            if full {
-                content(&mut f, at, len, true)?;
-            }
+            fold_content(&mut k, &mut f, at, len, full)?;
         }
         let indices = match desc.index_format {
             0 => 0,
@@ -269,11 +276,7 @@ fn key_of(d: u64) -> Result<Keyed, usize> {
             if indices == 0 {
                 return Err(W_UNREADABLE);
             }
-            readable(desc.ib, indices)?;
-            content(&mut k, desc.ib, indices, false)?;
-            if full {
-                content(&mut f, desc.ib, indices, true)?;
-            }
+            fold_content(&mut k, &mut f, desc.ib, indices, full)?;
         }
     }
     Ok(Keyed { key: k.finish(), places: places.finish().0[0], full: full.then(|| f.finish()) })
@@ -521,6 +524,15 @@ mod tests {
         h.finish()
     }
 
+    // What `fold_content` folds for a piece-backed range: the content tag's three words.
+    fn tag_key(tag: (u64, u64, u64)) -> Key {
+        let mut k = Hasher::new(1);
+        k.word(tag.0);
+        k.word(tag.1);
+        k.word(tag.2);
+        k.finish()
+    }
+
     #[test]
     fn sampled_key_reads_the_ends_and_runs_and_full_reads_all() {
         let a = vec![7u8; 64 << 10];
@@ -535,5 +547,14 @@ mod tests {
         assert_ne!(key(&a, true), key(&c, true));
         // small buffers are read whole
         assert_ne!(key(&a[..8 << 10], false), key(&c[..8 << 10], false));
+    }
+
+    #[test]
+    fn a_piece_content_tag_folds_stably_and_tells_tags_apart() {
+        let tag = (1u64, 1u64, 0x1234_5678_9abc_def0u64);
+        assert_eq!(tag_key(tag), tag_key(tag));
+        assert_ne!(tag_key((1, 1, 0)), tag_key((1, 1, 1)));
+        assert_ne!(tag_key((1, 1, 0)), tag_key((1, 2, 0)));
+        assert_ne!(tag_key((1, 1, 0)), tag_key((2, 1, 0)));
     }
 }
