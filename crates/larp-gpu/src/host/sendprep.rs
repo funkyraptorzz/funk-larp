@@ -149,7 +149,11 @@ const DEP_UNSENT: usize = 20;
 /// Detached plans ([`plan_detached`] and [`execute_detached`]), the
 /// submit-ahead path's counterpart of [`CALLS`].
 const DETACHED: usize = 21;
-const N: usize = 22;
+/// Report-only planned groups and split calls of [`plan_detached`]: held work
+/// that runs whole, so these are never sent early ([`GROUPS`], [`SPLIT`]).
+const PLANNED_GROUPS: usize = 22;
+const PLANNED_SPLIT: usize = 23;
+const N: usize = 24;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -584,6 +588,10 @@ pub(crate) fn plan_detached(taken: &[crate::list::Detached], order: &[usize]) {
         add(SMALL, 1);
         return;
     }
+    if repeated(order) {
+        add(CUT_TWICE, 1);
+        return;
+    }
     let planning = Instant::now();
     let (written, by_copy) = {
         let line = super::line();
@@ -603,10 +611,9 @@ pub(crate) fn plan_detached(taken: &[crate::list::Detached], order: &[usize]) {
     let bounds = cut_bounds(&summaries, parts(total));
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = bounds.len() - 1;
-    add(GROUPS, groups as u64);
+    add(PLANNED_GROUPS, groups as u64);
     if groups > 1 {
-        add(SPLIT, 1);
-        add(EARLY, (groups - 1) as u64);
+        add(PLANNED_SPLIT, 1);
     }
 }
 
@@ -881,7 +888,8 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
     tracing::info!(
         "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: effective_planner={} frames={frames:.0} calls={} split_calls={} \
-         small_calls={} detached_plans={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
+         small_calls={} detached_plans={} planned_groups_per_frame={:.2} planned_split_calls_per_frame={:.2} \
+         groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
@@ -892,6 +900,8 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[SPLIT],
         d[SMALL],
         d[DETACHED],
+        per(d[PLANNED_GROUPS]),
+        per(d[PLANNED_SPLIT]),
         per(d[GROUPS]),
         per(d[EARLY]),
         ms(d[ADVANCE_US]),

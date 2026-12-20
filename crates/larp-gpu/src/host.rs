@@ -807,16 +807,20 @@ fn direct_piece_limits() -> (u64, u64) {
 /// existing fast-path gate (`LARP_DIRECT_COPY_KB > 0` and a direct send is
 /// allowed); `large_async` is true when a larger copy (buffer object /
 /// taken / heap) must still go to the async copy queue and so force a
-/// copy-fence wait for this submission; `per_piece` and `batch_cap` are
-/// [`direct_piece_limits`]; `lens` are the pieces' byte lengths.
+/// copy-fence wait for this submission; `early_sent_pieces` is true when an
+/// earlier async piece copy was already kicked onto the copy queue for this
+/// submission, whose destination bytes the inline upload would race; `per_piece`
+/// and `batch_cap` are [`direct_piece_limits`]; `lens` are the pieces' byte
+/// lengths.
 fn direct_piece_inlinable(
     direct_on: bool,
     large_async: bool,
+    early_sent_pieces: bool,
     per_piece: u64,
     batch_cap: u64,
     lens: impl IntoIterator<Item = u64>,
 ) -> bool {
-    if !direct_on || large_async {
+    if !direct_on || large_async || early_sent_pieces {
         return false;
     }
     let mut any = false;
@@ -843,37 +847,45 @@ mod direct_piece_tests {
 
     #[test]
     fn tiny_piece_batch_is_inlined_when_no_large_copy_exists() {
-        assert!(direct_piece_inlinable(true, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
+        assert!(direct_piece_inlinable(true, false, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
     }
 
     #[test]
     fn a_piece_over_the_per_piece_cap_stays_async() {
-        assert!(!direct_piece_inlinable(true, false, PER_PIECE, BATCH, [65 * 1024u64]));
+        assert!(!direct_piece_inlinable(true, false, false, PER_PIECE, BATCH, [65 * 1024u64]));
     }
 
     #[test]
     fn a_batch_over_the_batch_cap_stays_async() {
-        assert!(!direct_piece_inlinable(true, false, PER_PIECE, BATCH, [64 * 1024u64; 9]));
+        assert!(!direct_piece_inlinable(true, false, false, PER_PIECE, BATCH, [64 * 1024u64; 9]));
     }
 
     #[test]
     fn a_large_async_copy_keeps_pieces_on_the_copy_queue() {
-        assert!(!direct_piece_inlinable(true, true, PER_PIECE, BATCH, [11 * 1024u64; 20]));
+        assert!(!direct_piece_inlinable(true, true, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
     }
 
     #[test]
     fn direct_copy_off_never_inlines_pieces() {
-        assert!(!direct_piece_inlinable(false, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
+        assert!(!direct_piece_inlinable(false, false, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
     }
 
     #[test]
     fn an_empty_batch_is_not_inlined() {
-        assert!(!direct_piece_inlinable(true, false, PER_PIECE, BATCH, std::iter::empty()));
+        assert!(!direct_piece_inlinable(true, false, false, PER_PIECE, BATCH, std::iter::empty()));
     }
 
     #[test]
     fn a_batch_exactly_at_the_caps_is_inlined() {
-        assert!(direct_piece_inlinable(true, false, PER_PIECE, BATCH, [PER_PIECE; 8]));
+        assert!(direct_piece_inlinable(true, false, false, PER_PIECE, BATCH, [PER_PIECE; 8]));
+    }
+
+    #[test]
+    fn early_sent_pieces_prevent_inlining() {
+        // A piece already kicked onto the copy queue for this submission means
+        // the later fill must also go through the async copy path: inlining it
+        // onto the graphics prelude could race the same destination bytes.
+        assert!(!direct_piece_inlinable(true, false, true, PER_PIECE, BATCH, [11 * 1024u64; 20]));
     }
 }
 
@@ -9520,7 +9532,9 @@ impl Host {
         // direct limit must still go to the async copy queue, forcing a
         // copy-fence wait for this submission. Tiny pieces are only inlined
         // when no such copy exists, so a direct pieces copy can never race or
-        // duplicate async copy-queue work.
+        // duplicate async copy-queue work. An early async piece copy already
+        // pending for this submission forces the rest through the async copy
+        // queue too, so a later fill of the same bytes cannot race it.
         let up_bytes = up
             .iter()
             .fold(0u64, |acc, s| acc.saturating_add(s.len).saturating_add(s.tail));
@@ -9532,6 +9546,7 @@ impl Host {
         let inline_pieces = direct_piece_inlinable(
             can_direct && direct_limit > 0,
             large_async,
+            early_sent_pieces,
             per_piece,
             batch_cap,
             pieces.iter().map(|c| c.len),
@@ -9634,7 +9649,7 @@ impl Host {
                     });
                 }
             }
-            if can_direct && direct_limit > 0 && total_bytes <= direct_limit {
+            if can_direct && direct_limit > 0 && !early_sent_pieces && total_bytes <= direct_limit {
                 self.direct_copy_send_refs(number, &copies, true, prelude.as_deref_mut());
             } else {
                 if !pieces_handled_direct && !pieces.is_empty() {
