@@ -1187,6 +1187,8 @@ void frag_main()
                     rdx_mapped = rdx_tonemap_renodrt(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else if (rdx_tone_map == 5u)
                     rdx_mapped = rdx_tonemap_neutwo(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tone_map == 7u)
+                    rdx_mapped = rdx_tonemap_psychov35(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else
                     rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
 

@@ -351,6 +351,9 @@ pub fn run(
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     // Co-op's script tick and natives (`LARP_COOP=1`; unset: nothing placed).
     crate::coop_natives::install(&hash, image.base());
+    // Self Radio (music\ beside the title) and the opt-in 60s benchmark CSV.
+    crate::self_radio::install(&title_dir.join("music"));
+    crate::benchmark::install(cfg.cache_dir.clone());
     // Static Arrow Lake / non-AMD Zen 2 ISA patcher (byte-verified against 1.0.2.1; opt-out LARP_PATCH_ZEN2=0).
     apply_zen2_patches(&image);
     // Last of the hooks in the title's code, so that its byte checks see

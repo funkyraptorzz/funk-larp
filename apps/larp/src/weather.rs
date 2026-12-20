@@ -12,18 +12,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};
 
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
-
-const POST_MISSION_GRACE_SEC: f32 = 15.0;
-const POST_SAVE_GRACE_SEC: f32 = 30.0;
-const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
-const RECENT_WINDOW: Duration = Duration::from_secs(600);
-const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
 
 struct At {
     w: Weather,
@@ -69,41 +62,15 @@ static DAY0_WRAPS_FIXED: AtomicU32 = AtomicU32::new(0);
 // Game-thread state.
 static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
 
+// Game-thread bookkeeping for Fix 6 (monotonic season reconciliation): the
+// last story minimum rank, so a story progression re-arms the season sync.
 struct WatchdogState {
     last_story_rank: i32,
-    prev_on_mission: u8,
-    prev_active_presets: u32,
-    mission_ended_at: Option<Instant>,
-    last_save_at: Option<Instant>,
-    last_clock_sec_key: i32,
-    last_clock_adv_at: Option<Instant>,
-    last_tick_at: Option<Instant>,
-    lock_accum_sec: f32,
-    tracked_lock_type: i32,
-    tracked_frozen: u8,
-    last_released_force_type: i32,
-    last_released_at: Option<Instant>,
-    suppressed_force_type: i32,
 }
 
 impl Default for WatchdogState {
     fn default() -> Self {
-        Self {
-            last_story_rank: -2,
-            prev_on_mission: 0,
-            prev_active_presets: 0,
-            mission_ended_at: None,
-            last_save_at: None,
-            last_clock_sec_key: -1,
-            last_clock_adv_at: None,
-            last_tick_at: None,
-            lock_accum_sec: 0.0,
-            tracked_lock_type: -2,
-            tracked_frozen: 0,
-            last_released_force_type: -2,
-            last_released_at: None,
-            suppressed_force_type: -2,
-        }
+        Self { last_story_rank: -2 }
     }
 }
 
@@ -854,11 +821,7 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
 extern "system" fn hook_weather_clock_save(save_buf: usize) -> i64 {
     let orig: extern "system" fn(usize) -> i64 =
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_SAVE.load(Ordering::Acquire)) };
-    let ret = orig(save_buf);
-    if let Ok(mut wd) = watchdog().lock() {
-        wd.last_save_at = Some(Instant::now());
-    }
-    ret
+    orig(save_buf)
 }
 
 extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
@@ -866,35 +829,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
-    if let Ok(mut wd) = watchdog().lock() {
-        wd.lock_accum_sec = 0.0;
-        wd.mission_ended_at = None;
-    }
     ret
-}
-
-unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
-    unsafe {
-        t.lock_mutex();
-        let g = &t.w.globals;
-        let old_force = get::<i32>(t.g(g.force_type_idx));
-        let old_freeze = get::<u8>(t.g(g.freeze_weather));
-
-        put::<u8>(t.g(g.freeze_weather), 0);
-        put::<i32>(t.g(g.override_type_idx), -1);
-        put::<u8>(t.g(g.release_pending), 0);
-        if get::<i32>(t.g(g.over_type_idx)) != -1 && get::<u8>(t.g(g.persist_after_over)) == 1 {
-            put::<u8>(t.g(g.persist_after_over), 0);
-        }
-        if get::<i32>(t.g(g.force_type_idx)) >= 0 {
-            hook_clear_weather_persist();
-            if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                t.clear_forced_weather();
-            }
-        }
-        t.unlock_mutex();
-        tracing::info!("weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}) — {reason}");
-    }
 }
 
 unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
@@ -928,8 +863,7 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
     }
 }
 
-/// Fix 3b (stale hold timer), Fix 6 (monotonic season sync), and Fix 7
-/// (free-roam orphaned-lock watchdog).
+/// Fix 3b (stale hold timer) and Fix 6 (monotonic season sync).
 extern "system" fn hook_update_dynamic() {
     let t = at();
 
@@ -974,14 +908,10 @@ extern "system" fn hook_update_dynamic() {
         // Prime the runtime `DayPattern` map once tables are populated.
         let _ = ensure_season_map(t);
 
-        let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
-        let pers_after = get::<u8>(t.g(g.persist_after_over));
-        let rel_pending = get::<u8>(t.g(g.release_pending));
         let frozen = get::<u8>(t.g(g.freeze_weather));
         let script_prev = get::<i32>(t.g(g.script_trans_prev));
         let script_next = get::<i32>(t.g(g.script_trans_next));
@@ -990,38 +920,11 @@ extern "system" fn hook_update_dynamic() {
         let cur_rank = (cur_ci * 2 + cur_si) as i32;
         let story_min_rank = query_story_min_rank(t);
 
-        let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
 
-        let mut release_reason: Option<&'static str> = None;
         let mut sync_target: Option<i32> = None;
 
         if let Ok(mut wd) = watchdog().lock() {
-            let elapsed_sec = wd
-                .last_tick_at
-                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.25))
-                .unwrap_or(0.0);
-            wd.last_tick_at = Some(now);
-
-            let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
-
-            if (wd.prev_on_mission != 0 && on_mission == 0)
-                || (wd.prev_active_presets > 0 && active_presets == 0)
-            {
-                wd.mission_ended_at = Some(now);
-                wd.lock_accum_sec = 0.0;
-            }
-            wd.prev_on_mission = on_mission;
-            wd.prev_active_presets = active_presets;
-
             if story_min_rank != wd.last_story_rank {
                 if wd.last_story_rank >= 0 && story_min_rank > wd.last_story_rank {
                     PENDING_SEASON_SYNC.store(true, Ordering::Release);
@@ -1044,72 +947,10 @@ extern "system" fn hook_update_dynamic() {
                     sync_target = Some(story_min_rank);
                 }
             }
-
-            // Fix 7: Free-roam orphaned-lock / freeze watchdog.
-            let has_lock = force_type >= 0 || frozen != 0;
-            let in_freeroam =
-                on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
-            if has_lock && in_freeroam {
-                // If an active game script re-asserts the exact same forced weather
-                // right after we released it, back off instead of fighting the sky
-                // every 30 seconds.
-                if force_type >= 0
-                    && force_type == wd.last_released_force_type
-                    && wd.last_released_at.is_some_and(|t0| now.saturating_duration_since(t0) < Duration::from_secs(60))
-                {
-                    wd.suppressed_force_type = force_type;
-                    wd.last_released_at = None;
-                }
-                if force_type >= 0 && force_type == wd.suppressed_force_type && frozen == 0 {
-                    wd.lock_accum_sec = 0.0;
-                } else {
-                    if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
-                        wd.tracked_lock_type = force_type;
-                        wd.tracked_frozen = frozen;
-                        wd.lock_accum_sec = 0.0;
-                    }
-                    let recent_mission = wd
-                        .mission_ended_at
-                        .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                    let recent_save = wd
-                        .last_save_at
-                        .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                    let (target_sec, why) = if recent_mission {
-                        (POST_MISSION_GRACE_SEC, "post-mission grace elapsed")
-                    } else if recent_save {
-                        (POST_SAVE_GRACE_SEC, "post-save grace elapsed")
-                    } else {
-                        (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")
-                    };
-                    if clock_running {
-                        wd.lock_accum_sec += elapsed_sec;
-                        if wd.lock_accum_sec >= target_sec {
-                            wd.lock_accum_sec = 0.0;
-                            wd.tracked_lock_type = -2;
-                            wd.tracked_frozen = 0;
-                            wd.mission_ended_at = None;
-                            wd.last_save_at = None;
-                            wd.last_released_force_type = force_type;
-                            wd.last_released_at = Some(now);
-                            release_reason = Some(why);
-                        }
-                    }
-                }
-            } else {
-                wd.lock_accum_sec = 0.0;
-                wd.tracked_lock_type = -2;
-                wd.tracked_frozen = 0;
-                if force_type < 0 {
-                    wd.suppressed_force_type = -2;
-                }
-            }
         }
 
         if let Some(target_rank) = sync_target {
             sync_season_on_game_thread(t, target_rank);
-        }
-        if let Some(why) = release_reason {
-            release_weather_lock_on_game_thread(t, why);
         }
     }
 }

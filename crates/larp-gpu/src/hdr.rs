@@ -486,12 +486,15 @@ pub enum ToneMap {
     RenoDrt = 1,
     Neutwo = 5,
     ExpRolloff = 6,
+    /// hdr-larp's PsychoV35 perceptual curve (finite cone response).
+    PsychoV35 = 7,
 }
 
 impl ToneMap {
-    pub const ALL: [(ToneMap, &'static str); 4] = [
+    pub const ALL: [(ToneMap, &'static str); 5] = [
         (ToneMap::RenoDrt, "renodrt"),
         (ToneMap::Neutwo, "neutwo"),
+        (ToneMap::PsychoV35, "psychov35"),
         (ToneMap::ExpRolloff, "exprolloff"),
         (ToneMap::VanillaPlus, "vanilla+"),
     ];
@@ -598,9 +601,17 @@ pub enum RenoDx {
     WhiteClip,
     /// As a share of the peak.
     ShoulderStart,
+    /// PsychoV35's cone response exponent.
+    PsychovConeExponent,
+    /// PsychoV35's knee, as a share of the peak.
+    PsychovAdaptiveAnchor,
+    /// PsychoV35's gamut compression (0..1).
+    PsychovGamutCompression,
+    /// PsychoV35's target gamut (0 BT.709, 1 BT.2020).
+    PsychovTargetGamut,
 }
 
-const RENODX_VALUES: usize = RenoDx::ShoulderStart as usize + 1;
+const RENODX_VALUES: usize = RenoDx::PsychovTargetGamut as usize + 1;
 
 impl RenoDx {
     /// hdr-larp's defaults and sliders, but for the vignette and the screen
@@ -622,6 +633,9 @@ impl RenoDx {
             RenoDx::GradeStrength | RenoDx::Vignette | RenoDx::Gradient => (1.0, 0.0, 1.0),
             RenoDx::WhiteClip => (0.0, 4.0, 50.0),
             RenoDx::ShoulderStart => (0.0, 0.15, 0.80),
+            RenoDx::PsychovConeExponent => (2.0, 0.1, 4.0),
+            RenoDx::PsychovAdaptiveAnchor => (0.18, 0.0, 1.0),
+            RenoDx::PsychovGamutCompression | RenoDx::PsychovTargetGamut => (1.0, 0.0, 1.0),
         }
     }
 
@@ -688,8 +702,8 @@ pub(crate) fn renodx_pass_made(output: bool, ours: bool) {
     }
 }
 
-/// Dwords of the live values' buffer; the shaders' list names 21.
-const RENODX_WORDS: usize = 24;
+/// Dwords of the live values' buffer; the shaders' list names 25.
+const RENODX_WORDS: usize = 26;
 
 /// The live values as `renodx_constants.hlsli` lists them. All zeros when not
 /// `live`, which the shaders take as off.
@@ -730,6 +744,10 @@ fn renodx_words(live: bool, true_black: bool, strip: u32, display_peak: f32) -> 
         (16, ui),
         (17, value(RenoDx::WhiteClip)),
         (18, value(RenoDx::ShoulderStart)),
+        (21, value(RenoDx::PsychovConeExponent)),
+        (22, value(RenoDx::PsychovAdaptiveAnchor)),
+        (23, value(RenoDx::PsychovGamutCompression)),
+        (24, value(RenoDx::PsychovTargetGamut)),
     ];
     for (at, v) in floats {
         words[at] = v.to_bits();
@@ -826,10 +844,15 @@ mod tests {
 
         let at = |w: &[u32; RENODX_WORDS], i: usize| f32::from_bits(w[i]);
         let on = renodx_words(true, true, 0b010, 1500.0);
-        assert_eq!((on[0], on[19], on[20], on[21..].iter().sum::<u32>()), (1, 0b010, 1, 0));
+        assert_eq!((on[0], on[19], on[20], on[25..].iter().sum::<u32>()), (1, 0b010, 1, 0));
         assert_eq!((at(&on, 2), at(&on, 3), at(&on, 12)), (1500.0, 203.0, 0.75));
         assert!((4..10).chain(13..16).all(|i| at(&on, i) == 1.0));
         assert!([10, 11, 17, 18].iter().all(|&i| at(&on, i) == 0.0));
+        // PsychoV35's defaults (cone exponent, anchor, gamut, target gamut).
+        assert_eq!(
+            (at(&on, 21), at(&on, 22), at(&on, 23), at(&on, 24)),
+            (2.0, 0.18, 1.0, 1.0)
+        );
         // The display's peak is held to what the curves take.
         assert_eq!(at(&renodx_words(true, false, 0, 10_000.0), 2), 4000.0);
         assert_eq!(at(&renodx_words(true, false, 0, 0.0), 2), 200.0);
@@ -859,8 +882,8 @@ mod tests {
             .filter(|l| l.starts_with("static "))
             .map(|l| l.split_once("// [").unwrap().1.split_once(']').unwrap().0.parse().unwrap())
             .collect();
-        assert_eq!(listed, (0..21).collect::<Vec<_>>());
-        for (which, name) in [("rdx_peak_nits;", 2), ("rdx_hue_correction;", 12), ("rdx_ui_nits;", 16), ("rdx_strip;", 19)] {
+        assert_eq!(listed, (0..25).collect::<Vec<_>>());
+        for (which, name) in [("rdx_peak_nits;", 2), ("rdx_hue_correction;", 12), ("rdx_ui_nits;", 16), ("rdx_strip;", 19), ("rdx_psychov_cone_exponent;", 21), ("rdx_psychov_target_gamut;", 24)] {
             assert!(source.lines().any(|l| l.contains(which) && l.contains(&format!("// [{name}]"))), "{which}");
         }
     }

@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod benchmark;
 mod census;
 // Co-op client (`LARP_COOP=1`); its script-thread tick is driven from `coop_natives.rs`.
 #[allow(dead_code)]
@@ -35,6 +36,7 @@ mod pieces;
 mod precompile;
 mod rain;
 mod run;
+mod self_radio;
 mod shader;
 mod subrender;
 #[cfg(windows)]
