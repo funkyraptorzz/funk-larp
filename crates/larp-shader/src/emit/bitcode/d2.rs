@@ -29,6 +29,7 @@
 //! - A group counts as one wave only where the program declares its wave size.
 
 use std::hash::BuildHasherDefault;
+use std::sync::OnceLock;
 
 use super::super::{
     Bin, Cast, Const, FxHashMap, FxHasher, Module, Op, Term, TypeDef, V, for_each_operand, pred,
@@ -69,16 +70,61 @@ const DXOP_UMIN: u64 = 40;
 const DXOP_UBFE: u64 = 52;
 
 // Occupancy-protective hoisting caps for D2-4 (`DESCHOIST`).
+/// Distinct SSA values a loop may have live into it before `DESCHOIST` gives
+/// up on it. Left conservative: a loop with more live-ins than this already
+/// risks VGPR spilling on non-Blackwell GPUs, so it is never hoisted from.
 const MAX_LOOP_LIVE_IN: usize = 48;
-const MAX_HOIST_PER_LOOP: usize = 16;
-/// The uniform registers a loop's live-ins and hoists may come to (NVIDIA's
-/// Blackwell has 63).
-const MAX_LOOP_UNIFORM_REGS: usize = 44;
+/// The default number of instructions `DESCHOIST` may hoist out of one loop,
+/// raised for Ada/Blackwell (`LARP_DESCHOIST_MAX_HOIST` overrides it, clamped).
+const DEFAULT_MAX_HOIST_PER_LOOP: usize = 28;
+/// The default uniform registers a loop's live-ins and hoists may come to
+/// (NVIDIA's Blackwell has 63; 56 leaves headroom on Ada). `LARP_DESCHOIST_MAX_UNIFORM`
+/// overrides it, clamped to the 63 the hardware has.
+const DEFAULT_MAX_LOOP_UNIFORM_REGS: usize = 56;
 /// Loops of this many instructions hoist only what feeds a handle, a size or
 /// a constant buffer row, and nothing where [`MEGA_LOOP_LIVE_IN`] values are
 /// live into them.
 const MEGA_LOOP_INSTS: usize = 1500;
 const MEGA_LOOP_LIVE_IN: usize = 28;
+
+/// Parses an unsigned `usize` override, clamped to `[min, max]`: a missing,
+/// empty or unparseable value keeps `default`, and a value past the bound
+/// clamps, so a bogus `LARP_*` can never panic or push the register budget
+/// past what the hardware has.
+fn parse_capped(raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => default,
+        Some(s) => s.parse::<usize>().map_or(default, |n| n.clamp(min, max)),
+    }
+}
+
+/// [`DEFAULT_MAX_HOIST_PER_LOOP`] or `LARP_DESCHOIST_MAX_HOIST`, clamped to
+/// `[1, 64]` (the SIM hoist path already stops at 64 hoisted instructions).
+fn max_hoist_per_loop() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        parse_capped(
+            std::env::var("LARP_DESCHOIST_MAX_HOIST").ok().as_deref(),
+            DEFAULT_MAX_HOIST_PER_LOOP,
+            1,
+            64,
+        )
+    })
+}
+
+/// [`DEFAULT_MAX_LOOP_UNIFORM_REGS`] or `LARP_DESCHOIST_MAX_UNIFORM`, clamped to
+/// `[1, 63]` (Blackwell's uniform register file).
+fn max_loop_uniform_regs() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        parse_capped(
+            std::env::var("LARP_DESCHOIST_MAX_UNIFORM").ok().as_deref(),
+            DEFAULT_MAX_LOOP_UNIFORM_REGS,
+            1,
+            63,
+        )
+    })
+}
 
 // ---- Structural classification helpers ----
 
@@ -2054,6 +2100,9 @@ impl Module {
         }
         let effects = self.effects();
         let unif = self.uniformity(&tree, ctx);
+        // The env-overridable caps, read once per pass (see [`max_hoist_per_loop`]).
+        let max_uniform_regs = max_loop_uniform_regs();
+        let max_hoist = max_hoist_per_loop();
 
         // Map each instruction to its defining block.
         let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -2110,7 +2159,7 @@ impl Module {
                 .map(|&u| ur_width(self, u))
                 .sum();
             let mut ur_budget_used = ur_live_in;
-            if ur_budget_used >= MAX_LOOP_UNIFORM_REGS {
+            if ur_budget_used >= max_uniform_regs {
                 continue;
             }
 
@@ -2142,12 +2191,12 @@ impl Module {
             // Iteratively hoist invariant descriptor handles, resource-size queries,
             // cbuffer loads, and uniform pure address arithmetic feeding them.
             for _ in 0..4 {
-                if hoisted_count >= MAX_HOIST_PER_LOOP {
+                if hoisted_count >= max_hoist {
                     break;
                 }
                 let mut round_hoisted = false;
                 for &b in &loop_blocks {
-                    if hoisted_count >= MAX_HOIST_PER_LOOP {
+                    if hoisted_count >= max_hoist {
                         break;
                     }
                     let guaranteed_exec =
@@ -2169,8 +2218,8 @@ impl Module {
                             } else {
                                 0
                             };
-                            if (!is_anchor || hoisted_count < MAX_HOIST_PER_LOOP)
-                                && ur_budget_used + inst_ur_cost <= MAX_LOOP_UNIFORM_REGS
+                            if (!is_anchor || hoisted_count < max_hoist)
+                                && ur_budget_used + inst_ur_cost <= max_uniform_regs
                                 && self.can_hoist_inst(
                                     i,
                                     guaranteed_exec,
@@ -2202,8 +2251,8 @@ impl Module {
                             } else {
                                 0
                             };
-                            if hoisted_count < MAX_HOIST_PER_LOOP
-                                && ur_budget_used + inst_ur_cost <= MAX_LOOP_UNIFORM_REGS
+                            if hoisted_count < max_hoist
+                                && ur_budget_used + inst_ur_cost <= max_uniform_regs
                                 && self.can_hoist_inst(
                                     i,
                                     guaranteed_exec,
@@ -3156,6 +3205,68 @@ mod tests {
         assert_eq!(deschoisted(0), [true; 4]);
         assert_eq!(deschoisted(600), [true; 4]);
         assert_eq!(deschoisted(MEGA_LOOP_INSTS), [false; 4]);
+    }
+
+    #[test]
+    fn deschoist_caps_default_to_the_blackwell_budget_and_clamp_the_override() {
+        // The raised defaults for Ada/Blackwell headroom.
+        assert_eq!(DEFAULT_MAX_LOOP_UNIFORM_REGS, 56);
+        assert_eq!(DEFAULT_MAX_HOIST_PER_LOOP, 28);
+        // `MAX_LOOP_LIVE_IN` stays conservative so non-Blackwell VGPRs do not spill.
+        assert_eq!(MAX_LOOP_LIVE_IN, 48);
+        // The env override parser: missing/empty/bogus keeps the default; past-bound
+        // clamps (never above Blackwell's 63 uniform registers, nor the SIM hoist ceiling).
+        assert_eq!(parse_capped(None, 56, 1, 63), 56);
+        assert_eq!(parse_capped(Some(""), 56, 1, 63), 56);
+        assert_eq!(parse_capped(Some("44"), 56, 1, 63), 44);
+        assert_eq!(parse_capped(Some("0"), 56, 1, 63), 1);
+        assert_eq!(parse_capped(Some("9999"), 56, 1, 63), 63);
+        assert_eq!(parse_capped(Some("bogus"), 56, 1, 63), 56);
+        assert_eq!(parse_capped(Some("16"), 28, 1, 64), 16);
+        assert_eq!(parse_capped(Some("128"), 28, 1, 64), 64);
+        assert_eq!(parse_capped(Some("-3"), 28, 1, 64), 28);
+    }
+
+    #[test]
+    fn deschoist_hoists_more_than_sixteen_invariant_handles_by_default() {
+        let (mut m, pre) = base_module();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let (zero, one, limit, op218, no) = (m.i32(0), m.i32(1), m.i32(4), m.i32(218), m.bool(false));
+        let head = m.new_block();
+        let exit = m.new_block();
+        m.terminate(pre, Term::Br(head));
+        let iv = m.phi(head, i32t);
+        let acc = m.phi(head, i32t);
+        // 20 invariant handles: more than the old 16 cap, under the raised 28.
+        let handles: Vec<V> = (0..20)
+            .map(|k| {
+                let slot = m.i32(k);
+                m.call(head, heap, vec![op218, slot, no, no])
+            })
+            .collect();
+        let mut t = acc;
+        for &h in &handles {
+            t = m.bin(head, Bin::Xor, t, h);
+        }
+        let next = m.bin(head, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, pre), (next, head)]);
+        m.set_phi(acc, vec![(zero, pre), (t, head)]);
+        let cont = m.cmp(head, pred::IULT, next, limit);
+        m.terminate(head, Term::CondBr(cont, head, exit));
+        m.terminate(exit, Term::Ret);
+        let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+        m.deschoist_loops(&ctx);
+        let hoisted = m.blocks[pre]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if m.dx_name(f) == "createHandleFromHeap"))
+            .count();
+        assert_eq!(hoisted, 20, "all 20 invariant handles hoist under the raised default");
+        m.write();
     }
 
     #[test]
