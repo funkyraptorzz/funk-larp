@@ -1,5 +1,5 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
+//! Most optimizations default to ON. Set `<FLAG>=0` or `<FLAG>=off` to
 //! disable it for A/B testing without rebuilding.
 
 use std::sync::OnceLock;
@@ -71,6 +71,18 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
         "LARP_OPT_SKIP_UNTOUCHED_LISTS",
         "skip submitting untouched title command lists",
     )
+}
+
+/// Probe native triangle fetch. Default OFF until larp-shader emits NvapiOp98.
+pub(crate) fn rt_nvapi_native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_RT_NVAPI_NATIVE", "NVAPI RT triangle fetch probe")
+}
+
+/// Request only. Never skip position copies based on this flag alone.
+pub(crate) fn rt_nvapi_elide_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_RT_NVAPI_ELIDE_COPIES", "request NVAPI RT position copy elision")
 }
 
 /// `LARP_RT_FAST_READ` (default ON; from larp-more-better, GPL-3.0): a builder call's records in
@@ -259,5 +271,32 @@ mod tests {
         assert_eq!(parse_direct_copy_limit(Some(OsStr::new("all"))), u64::MAX);
         assert_eq!(parse_direct_copy_limit(Some(OsStr::new("MAX"))), u64::MAX);
         assert_eq!(parse_direct_copy_limit(Some(OsStr::new("garbage"))), DEFAULT_DIRECT_COPY_BYTES);
+    }
+
+    #[test]
+    fn nvapi_flags_are_independent_opt_ins() {
+        // Each case needs fresh OnceLocks without mutating the parallel test runner's environment.
+        const CASE: &str = "TEST_NVAPI_EXPECTED";
+        if let Ok(expected) = std::env::var(CASE) {
+            assert_eq!(super::rt_nvapi_native(), expected == "native");
+            assert_eq!(super::rt_nvapi_elide_copies(), expected == "copies");
+            return;
+        }
+        for (native, copies, expected) in [
+            (None, None, "off"),
+            (Some(" off "), Some("invalid"), "off"),
+            (Some(" On "), Some("0"), "native"),
+            (Some("false"), Some(" TRUE "), "copies"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "perf_flags::tests::nvapi_flags_are_independent_opt_ins"]).env(CASE, expected);
+            for (key, value) in [("LARP_RT_NVAPI_NATIVE", native), ("LARP_RT_NVAPI_ELIDE_COPIES", copies)] {
+                child.env_remove(key);
+                if let Some(value) = value {
+                    child.env(key, value);
+                }
+            }
+            assert!(child.status().unwrap().success());
+        }
     }
 }
