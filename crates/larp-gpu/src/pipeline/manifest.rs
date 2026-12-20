@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 149] = [
+const RUNTIME_ONLY: [&str; 148] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -253,7 +253,6 @@ const RUNTIME_ONLY: [&str; 149] = [
     "LARP_SPILL_GUARD",
     "LARP_BUFOBJ_DIRTY_UPLOAD",
     "LARP_SWAPCHAIN_BUFFERS",
-    "LARP_ANISO_16",
     // v1.7.0 Finisher Pack (Tequila draw memos/IA dedup + Bogdy AMD night barrier):
     "LARP_BUFFER_SEQ_ISOLATE",
     "LARP_IA_DEDUP",
@@ -1288,6 +1287,15 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+    }
+
+    /// `LARP_ANISO_16` changes the decal `s0` static sampler, so it changes the
+    /// serialized static sampler and the PSO blob identity: it must not be
+    /// treated as a runtime-only knob that the warm manifest can ignore.
+    #[test]
+    fn aniso_16_is_not_runtime_only_and_changes_the_identity() {
+        assert!(!RUNTIME_ONLY.contains(&"LARP_ANISO_16"), "LARP_ANISO_16 is listed as runtime-only");
+        assert!(affects_blobs(OsStr::new("LARP_ANISO_16")), "LARP_ANISO_16 is left out of the identity");
     }
 
     fn name(n: u8) -> [u8; 16] {

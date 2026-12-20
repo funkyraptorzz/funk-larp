@@ -1930,34 +1930,16 @@ fn code_slice(dxil: Option<&Arc<[u8]>>) -> &[u8] {
     dxil.map_or(&[], |d| &d[..])
 }
 
-/// `LARP_ROOT_CBV_VOLATILE` (`1`, `on`, `true`, `yes`) keeps the promoted
-/// Direct Root CBVs (`b<SLOT_DIRECT_BASE + k>`, `cb128..cb135`) `DATA_VOLATILE`
-/// instead of static. Anything else (unset included) lets them be
-/// `DATA_STATIC_WHILE_SET_AT_EXECUTE`.
-fn root_cbv_volatile_value(text: Option<&str>) -> bool {
-    text.is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-/// The `LARP_ROOT_CBV_VOLATILE` override, read once.
-fn root_cbv_volatile() -> bool {
-    static VOLATILE: OnceLock<bool> = OnceLock::new();
-    *VOLATILE.get_or_init(|| root_cbv_volatile_value(std::env::var("LARP_ROOT_CBV_VOLATILE").ok().as_deref()))
-}
-
 /// Root-descriptor flags for a non-tabled root parameter:
 /// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
 ///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` (their entries cannot mutate while an
 ///   executing command list reads them without racing the descriptor heap itself),
 ///   letting drivers cache metadata loads without volatile coherence overhead.
-/// - Promoted Direct Root CBVs (`b<SLOT_DIRECT_BASE + k>`) use
-///   `DATA_STATIC_WHILE_SET_AT_EXECUTE` too: they are bound at a 256-byte-aligned
-///   upload-heap address (`va & !0xFF`, `crate::draw`) that the GPU never writes,
-///   so drivers may prefetch them across draws. `LARP_ROOT_CBV_VOLATILE=1` opts
-///   out to the old volatile behavior.
-/// - Title root CBVs (any other `CBV` slot) stay `DATA_VOLATILE` because
-///   256B-aligned title CBVs can bind GPU-owned `shadow.buffer` memory written
-///   by compute/copies while graphics root CBVs stay bound across `Sent`
-///   deduplication.
+/// - Root CBVs (title `CBV` slots and promoted Direct Root CBVs
+///   `b<SLOT_DIRECT_BASE + k>` alike) stay `DATA_VOLATILE`: `direct_constants()`
+///   calls `table_constants()`, which can return a GPU-owned, writable
+///   `shadow.buffer` that compute or copies may update while the root CBV stays
+///   bound across `Sent` deduplication.
 /// - `SLOT_MEMORY` stays `DATA_VOLATILE` because `memory.rs` mutates the shared
 ///   CPU-mapped directory buffer concurrently while earlier lists run.
 /// - Title root SRVs, ray-tracing TLAS SRVs (`SLOT_RTAS + k`), and all UAVs
@@ -1967,11 +1949,6 @@ fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> D3D12_ROO
     match kind {
         D3D12_ROOT_PARAMETER_TYPE_SRV
             if matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS) =>
-        {
-            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-        }
-        D3D12_ROOT_PARAMETER_TYPE_CBV
-            if !root_cbv_volatile() && larp_shader::emit::is_direct_constant_slot(slot) =>
         {
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
         }
@@ -2797,19 +2774,20 @@ mod root_sig_tests {
     use windows::Win32::Graphics::Direct3D12::*;
 
     #[test]
-    fn root_descriptor_flags_direct_cbvs_are_static_unless_volatile() {
-        // Promoted Direct Root CBVs (`cb128..cb135`) are upload-heap immutable
-        // (bound at `va & !0xFF`, never GPU-written) and so static by default.
+    fn root_descriptor_flags_keep_all_root_cbvs_volatile() {
+        // Promoted Direct Root CBVs (`cb128..cb135`) stay DATA_VOLATILE:
+        // `direct_constants()` calls `table_constants()`, which can return a
+        // GPU-owned, writable `shadow.buffer` that may change while the root
+        // CBV stays bound across `Sent` deduplication.
         for slot in larp_shader::emit::SLOT_DIRECT_BASE..larp_shader::emit::SLOT_DIRECT_BASE + larp_shader::emit::MAX_DIRECT_SLOTS
         {
             assert_eq!(
                 root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
-                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                 "cb{slot}"
             );
         }
-        // Title root CBVs (below `SLOT_DIRECT_BASE`) stay volatile: they can
-        // bind GPU-owned `shadow.buffer` memory across `Sent` deduplication.
+        // Title root CBVs (below `SLOT_DIRECT_BASE`) stay volatile too.
         for slot in [0u8, 1, 7, 15, 63, 127, 136] {
             assert_eq!(
                 root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
@@ -2843,20 +2821,6 @@ mod root_sig_tests {
                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
             );
         }
-    }
-
-    #[test]
-    fn root_cbv_volatile_override_parses_opt_out() {
-        assert!(!root_cbv_volatile_value(None));
-        assert!(!root_cbv_volatile_value(Some("")));
-        assert!(!root_cbv_volatile_value(Some("0")));
-        assert!(!root_cbv_volatile_value(Some("off")));
-        assert!(!root_cbv_volatile_value(Some("false")));
-        assert!(!root_cbv_volatile_value(Some("no")));
-        assert!(root_cbv_volatile_value(Some("1")));
-        assert!(root_cbv_volatile_value(Some(" on ")));
-        assert!(root_cbv_volatile_value(Some("TRUE")));
-        assert!(root_cbv_volatile_value(Some("yes")));
     }
 
     #[test]
