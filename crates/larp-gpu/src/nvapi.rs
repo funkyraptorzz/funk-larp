@@ -1188,9 +1188,12 @@ pub(crate) fn qualify_rt_positions(device: &ID3D12Device) {
         return;
     }
     if boot_self_test_rt_positions(device) {
-        // Future larp_shader::emit::sites hook, before translation and BLAS creation:
-        // sites::set_host_rt_mode(true, sites::TrianglePositions::NvapiOp98, false);
-        // Keep pool copies until both shader emission and live BLAS builds support op98.
+        larp_shader::emit::sites::set_host_rt_mode(
+            true,
+            larp_shader::emit::sites::TrianglePositions::NvapiOp98,
+            false,
+        );
+        // Keep pool copies until active shaders no longer require the positions pool.
         if crate::perf_flags::rt_nvapi_elide_copies() {
             tracing::info!("NVAPI copy elision deferred: active shaders require the positions pool");
         }

@@ -1402,6 +1402,15 @@ impl HostPipeline {
                     // blob outlives the call.
                     |cached| unsafe {
                         let _slot = super::drivercomp::admit(demand);
+                        let _nvapi = if larp_shader::emit::uses_nvapi_op98(dxil(0)) {
+                            Some(crate::nvapi::enter_extn_slot_space(
+                                device,
+                                larp_shader::emit::sites::NVAPI_REGISTER,
+                                larp_shader::emit::sites::NVAPI_SPACE,
+                            )?)
+                        } else {
+                            None
+                        };
                         device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                     },
                 )
@@ -1587,6 +1596,15 @@ impl HostPipeline {
                 // blob outlives the call.
                 |cached| unsafe {
                     let _slot = super::drivercomp::admit(demand);
+                    let _nvapi = if dxils.iter().flatten().any(|bytes| larp_shader::emit::uses_nvapi_op98(bytes)) {
+                        Some(crate::nvapi::enter_extn_slot_space(
+                            device,
+                            larp_shader::emit::sites::NVAPI_REGISTER,
+                            larp_shader::emit::sites::NVAPI_SPACE,
+                        )?)
+                    } else {
+                        None
+                    };
                     device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
                 },
             )
