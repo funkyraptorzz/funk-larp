@@ -1381,7 +1381,7 @@ fn extra_prestock() {
     }
     let Some(host) = crate::host::host() else { return };
     prestock_one(&host.device, Kind::Shared, heap_size_for(Kind::Shared));
-    if card_room(crate::cardmem::figures(), FIXED_TILE_HEAP) {
+    if card_room(crate::cardmem::figures(), fixed_tile_reserve_bytes()) {
         for _ in 0..FIXED_TILE_RESERVE {
             prestock_one(&host.device, Kind::CardTilesFixed, FIXED_TILE_HEAP);
         }
@@ -1402,6 +1402,12 @@ fn card_room(figures: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
         None => true,
         Some(f) => f.budget == 0 || f.used.saturating_add(bytes) <= f.target(),
     }
+}
+
+/// The card headroom the fixed-tile reserve needs: the whole reserve (two
+/// heaps of [`FIXED_TILE_HEAP`]), not one heap.
+fn fixed_tile_reserve_bytes() -> u64 {
+    FIXED_TILE_HEAP.saturating_mul(FIXED_TILE_RESERVE as u64)
 }
 
 /// Makes one empty heap of `kind` (`size` bytes) and installs it, if its
@@ -1608,6 +1614,21 @@ pub(crate) mod tests {
         assert!(card_room(Some(f(16 * GIB, 15 * GIB - FIXED_TILE_HEAP)), FIXED_TILE_HEAP));
         assert!(!card_room(Some(f(16 * GIB, 15 * GIB - FIXED_TILE_HEAP + 1)), FIXED_TILE_HEAP));
         assert!(!card_room(Some(f(16 * GIB, 15 * GIB)), FIXED_TILE_HEAP));
+    }
+
+    #[test]
+    fn the_fixed_tile_reserve_checks_headroom_for_the_whole_reserve() {
+        const GIB: u64 = 1 << 30;
+        // The reserve is two 4 MiB heaps: the check must use all 8 MiB.
+        assert_eq!(fixed_tile_reserve_bytes(), FIXED_TILE_HEAP * 2);
+        let f = |budget, used| crate::cardmem::Figures { budget, system: budget, used };
+        let reserve = fixed_tile_reserve_bytes();
+        assert!(card_room(Some(f(16 * GIB, 15 * GIB - reserve)), reserve));
+        // One MiB over the line refuses.
+        assert!(!card_room(Some(f(16 * GIB, 15 * GIB - reserve + 1)), reserve));
+        // A card with only one heap of headroom (4 MiB) must refuse: the
+        // reserve is two heaps.
+        assert!(!card_room(Some(f(16 * GIB, 15 * GIB - FIXED_TILE_HEAP)), reserve));
     }
 
     #[test]
