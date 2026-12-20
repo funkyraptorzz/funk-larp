@@ -781,6 +781,102 @@ fn retire_copy_batch(
     }
 }
 
+/// Opt-in per-piece cap (in bytes) for inlining tiny `pieces` uploads onto
+/// the graphics prelude copy list (`LARP_DIRECT_PIECE_KB`, default 64 KiB).
+/// The per-batch cap is eight times the per-piece cap (default 512 KiB).
+/// Only honoured while the direct fast path itself is on
+/// (`LARP_DIRECT_COPY_KB > 0`); `LARP_DIRECT_PIECE_KB=0` disables pieces
+/// inlining without turning off the buffer-object fast path.
+fn direct_piece_limits() -> (u64, u64) {
+    static LIMITS: OnceLock<(u64, u64)> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        const DEFAULT_PIECE_KB: u64 = 64;
+        let kb = std::env::var_os("LARP_DIRECT_PIECE_KB")
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .map(str::trim)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_PIECE_KB);
+        let per_piece = kb.saturating_mul(1024);
+        (per_piece, per_piece.saturating_mul(8))
+    })
+}
+
+/// Whether a batch of `pieces` uploads should be inlined onto the graphics
+/// prelude copy list rather than the async copy queue. `direct_on` is the
+/// existing fast-path gate (`LARP_DIRECT_COPY_KB > 0` and a direct send is
+/// allowed); `large_async` is true when a larger copy (buffer object /
+/// taken / heap) must still go to the async copy queue and so force a
+/// copy-fence wait for this submission; `per_piece` and `batch_cap` are
+/// [`direct_piece_limits`]; `lens` are the pieces' byte lengths.
+fn direct_piece_inlinable(
+    direct_on: bool,
+    large_async: bool,
+    per_piece: u64,
+    batch_cap: u64,
+    lens: impl IntoIterator<Item = u64>,
+) -> bool {
+    if !direct_on || large_async {
+        return false;
+    }
+    let mut any = false;
+    let mut total = 0u64;
+    for len in lens {
+        if len > per_piece {
+            return false;
+        }
+        any = true;
+        total = total.saturating_add(len);
+        if total > batch_cap {
+            return false;
+        }
+    }
+    any
+}
+
+#[cfg(test)]
+mod direct_piece_tests {
+    use super::direct_piece_inlinable;
+
+    const PER_PIECE: u64 = 64 * 1024;
+    const BATCH: u64 = 512 * 1024;
+
+    #[test]
+    fn tiny_piece_batch_is_inlined_when_no_large_copy_exists() {
+        assert!(direct_piece_inlinable(true, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
+    }
+
+    #[test]
+    fn a_piece_over_the_per_piece_cap_stays_async() {
+        assert!(!direct_piece_inlinable(true, false, PER_PIECE, BATCH, [65 * 1024u64]));
+    }
+
+    #[test]
+    fn a_batch_over_the_batch_cap_stays_async() {
+        assert!(!direct_piece_inlinable(true, false, PER_PIECE, BATCH, [64 * 1024u64; 9]));
+    }
+
+    #[test]
+    fn a_large_async_copy_keeps_pieces_on_the_copy_queue() {
+        assert!(!direct_piece_inlinable(true, true, PER_PIECE, BATCH, [11 * 1024u64; 20]));
+    }
+
+    #[test]
+    fn direct_copy_off_never_inlines_pieces() {
+        assert!(!direct_piece_inlinable(false, false, PER_PIECE, BATCH, [11 * 1024u64; 20]));
+    }
+
+    #[test]
+    fn an_empty_batch_is_not_inlined() {
+        assert!(!direct_piece_inlinable(true, false, PER_PIECE, BATCH, std::iter::empty()));
+    }
+
+    #[test]
+    fn a_batch_exactly_at_the_caps_is_inlined() {
+        assert!(direct_piece_inlinable(true, false, PER_PIECE, BATCH, [PER_PIECE; 8]));
+    }
+}
+
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -9420,6 +9516,26 @@ impl Host {
         } else {
             0
         };
+        // A larger copy (buffer object / taken / heap) that does not fit the
+        // direct limit must still go to the async copy queue, forcing a
+        // copy-fence wait for this submission. Tiny pieces are only inlined
+        // when no such copy exists, so a direct pieces copy can never race or
+        // duplicate async copy-queue work.
+        let up_bytes = up
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.len).saturating_add(s.tail));
+        let heap_bytes = heap
+            .as_ref()
+            .map_or(0, |(q, _)| q.iter().fold(0u64, |acc, x| acc.saturating_add(x.len)));
+        let large_async = up_bytes.saturating_add(heap_bytes) > direct_limit;
+        let (per_piece, batch_cap) = direct_piece_limits();
+        let inline_pieces = direct_piece_inlinable(
+            can_direct && direct_limit > 0,
+            large_async,
+            per_piece,
+            batch_cap,
+            pieces.iter().map(|c| c.len),
+        );
         let mut pieces_handled_direct = false;
         if !pieces.is_empty() {
             crate::sparse::send(self);
@@ -9444,6 +9560,25 @@ impl Host {
                 drop(piece_refs);
                 crate::pieces::sent(&pieces);
                 COPY_DIRECT_STATS[TILES_DIRECT].fetch_add(1, Ordering::Relaxed);
+                pieces_handled_direct = true;
+            } else if inline_pieces {
+                // Tiny `pieces` uploads inline onto the graphics prelude copy
+                // list so they stop forcing an async copy-queue round-trip and
+                // its `Wait(copy_fence)` on the graphics queue.
+                let piece_refs: Vec<CopyRef<'_>> = pieces
+                    .iter()
+                    .map(|c| CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    })
+                    .collect();
+                self.direct_copy_send_refs(number, &piece_refs, false, prelude.as_deref_mut());
+                drop(piece_refs);
+                crate::pieces::sent(&pieces);
                 pieces_handled_direct = true;
             }
         }
