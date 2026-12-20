@@ -82,7 +82,8 @@ pub(crate) fn on() -> bool {
         }
         tracing::info!(
             "submit ahead (LARP_SUBMIT_AHEAD, default on): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+             ExecuteCommandLists returns once host lists are detached; send-as-prepared (LARP_SEND_AS_PREPARED) group \
+             splitting is bypassed and planned report-only instead"
         );
         true
     })

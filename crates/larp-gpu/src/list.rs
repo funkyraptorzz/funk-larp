@@ -717,6 +717,81 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+/// A detached title list's host lists: contiguous in `taken` ([`detach`]) or
+/// in one entry's `taken` ([`detach_parts`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Range {
+    first: usize,
+    count: usize,
+}
+
+/// How many distinct lists a submission names before a map is worth making:
+/// below it the look-up is a linear scan of an inline array.
+const INLINE_SEEN: usize = 8;
+
+/// Pointer-keyed look-up of the lists detached so far: a small submission is
+/// looked for inline; a larger one falls back to `map`, which the caller
+/// keeps between calls. `map` stays empty while the inline array holds the
+/// entries, so `get` checks the inline array first.
+struct Seen<'a, T> {
+    inline: [(usize, T); INLINE_SEEN],
+    len: usize,
+    map: &'a mut crate::host::FastMap<usize, T>,
+    in_map: bool,
+}
+
+impl<'a, T: Copy + Default> Seen<'a, T> {
+    fn new(map: &'a mut crate::host::FastMap<usize, T>) -> Self {
+        Seen {
+            inline: [(0, T::default()); INLINE_SEEN],
+            len: 0,
+            map,
+            in_map: false,
+        }
+    }
+
+    fn get(&self, key: usize) -> Option<T> {
+        for &(k, v) in &self.inline[..self.len] {
+            if k == key {
+                return Some(v);
+            }
+        }
+        if self.in_map {
+            self.map.get(&key).copied()
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: usize, value: T) {
+        if !self.in_map && self.len < INLINE_SEEN {
+            self.inline[self.len] = (key, value);
+            self.len += 1;
+            return;
+        }
+        if !self.in_map {
+            for &(k, v) in &self.inline[..self.len] {
+                self.map.insert(k, v);
+            }
+            self.len = 0;
+            self.in_map = true;
+        }
+        self.map.insert(key, value);
+    }
+}
+
+thread_local! {
+    /// Scratch look-up reused between calls to [`detach`]: a title list's
+    /// address to its range in `taken`.
+    static DETACH_SEEN: std::cell::RefCell<crate::host::FastMap<usize, Range>> =
+        std::cell::RefCell::new(crate::host::FastMap::default());
+    /// Scratch look-up reused between calls to [`detach_parts`]: a title
+    /// list's address to the entry its range sits in, or none for a list
+    /// that waits for memory values (a repeat of it is dropped).
+    static PARTS_SEEN: std::cell::RefCell<crate::host::FastMap<usize, Option<(usize, Range)>>> =
+        std::cell::RefCell::new(crate::host::FastMap::default());
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// leaving each list hostless until its next [`reset`] or repeated submission,
 /// as [`detach`] does. What comes back is in the order the queue runs it: a
@@ -728,77 +803,92 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// it has no wait and its host lists are in the entry being filled;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its host lists are (entry, places), or none
-    // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
-            match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            "command lists: a list named twice by a submission that waits for memory values runs once \
-                             (said once)"
-                        )
-                    });
+    let mut parts: Parts = vec![(
+        Vec::new(),
+        Vec::with_capacity(lists.len()),
+        Vec::with_capacity(lists.len()),
+    )];
+    PARTS_SEEN.with(|scratch| {
+        let mut map = scratch.borrow_mut();
+        crate::host::Reuse::reuse(&mut *map);
+        // The lists taken: where its host lists are (entry, range), or none
+        // for a list with a wait.
+        let mut seen = Seen::new(&mut *map);
+        for &this in lists {
+            if this.is_null() {
+                continue;
+            }
+            let key = this as usize;
+            if let Some(at) = seen.get(key) {
+                match at {
+                    Some((entry, range)) if entry + 1 == parts.len() => {
+                        parts[entry].2.extend(range.first..range.first + range.count)
+                    }
+                    _ => {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!(
+                                "command lists: a list named twice by a submission that waits for memory values runs once \
+                                 (said once)"
+                            )
+                        });
+                    }
                 }
+                continue;
             }
-            continue;
-        }
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = take_host(list, spare_list) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
-            if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
+            // SAFETY: one of our lists, closed and submitted: nothing records
+            // into it until the title resets it.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            let Some(host) = take_host(list, spare_list) else {
+                continue;
+            };
+            taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+            let earlier = std::mem::take(&mut list.earlier);
+            let gate = std::mem::take(&mut list.gate);
+            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let spare = spare_state();
+            let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+            let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
+            let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+                .into_iter()
+                .map(|part| {
+                    (
+                        part.waits,
+                        Detached {
+                            host: part.host,
+                            _uploads: Vec::new(),
+                            _state: None,
+                        },
+                    )
+                })
+                .collect();
+            pieces.push((
+                gate,
+                Detached {
+                    host,
+                    _uploads: uploads,
+                    _state: Some(state),
+                },
+            ));
+            let mut first = 0;
+            let mut count = 0;
+            let mut entry = 0;
+            for (waits, detached) in pieces {
+                if !waits.is_empty() {
+                    parts.push((waits, Vec::new(), Vec::new()));
+                }
+                entry = parts.len() - 1;
+                let (_, taken, order) = &mut parts[entry];
+                if count == 0 {
+                    first = taken.len();
+                }
+                order.push(taken.len());
+                taken.push(detached);
+                count += 1;
             }
-            let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
-            let place = taken.len();
-            order.push(place);
-            taken.push(detached);
-            places.push(place);
+            seen.insert(key, single.then(|| (entry, Range { first, count })));
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
-    }
+    });
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
@@ -846,47 +936,51 @@ fn take_host(
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
-            continue;
-        }
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = take_host(list, spare_list) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
-        for part in earlier {
-            places.push(taken.len());
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    DETACH_SEEN.with(|scratch| {
+        let mut map = scratch.borrow_mut();
+        crate::host::Reuse::reuse(&mut *map);
+        // The lists taken, with the range of their host lists in `taken`.
+        let mut seen = Seen::new(&mut *map);
+        for &this in lists {
+            if this.is_null() {
+                continue;
+            }
+            let key = this as usize;
+            if let Some(range) = seen.get(key) {
+                order.extend(range.first..range.first + range.count);
+                continue;
+            }
+            // SAFETY: one of our lists, closed and submitted: nothing records
+            // into it until the title resets it.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            let Some(host) = take_host(list, spare_list) else {
+                continue;
+            };
+            taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+            let earlier = std::mem::take(&mut list.earlier);
+            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let spare = spare_state();
+            let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+            let first = taken.len();
+            let count = earlier.len() + 1;
+            for part in earlier {
+                taken.push(Detached {
+                    host: part.host,
+                    _uploads: Vec::new(),
+                    _state: None,
+                });
+            }
             taken.push(Detached {
-                host: part.host,
-                _uploads: Vec::new(),
-                _state: None,
+                host,
+                _uploads: uploads,
+                _state: Some(state),
             });
+            order.extend(first..first + count);
+            seen.insert(key, Range { first, count });
         }
-        places.push(taken.len());
-        taken.push(Detached {
-            host,
-            _uploads: uploads,
-            _state: Some(state),
-        });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
-    }
+    });
     (taken, order)
 }
 
@@ -3560,5 +3654,124 @@ mod pix_table_tests {
         // A hostless list that was never taken does not request a spare.
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(super::take_host(&mut list, |_| panic!("spare for hostless list")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+    use crate::host::pix_test_support::mock_host_list;
+
+    fn test_list(host: crate::host::HostList) -> Box<List> {
+        Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: Some(host),
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            night_cull: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn value_wait(address: u64) -> ValueWait {
+        ValueWait { address, comparison: 3, reference: 1, mask: None }
+    }
+
+    #[test]
+    fn detach_of_no_lists_is_empty() {
+        let (taken, order) = detach(&[]);
+        assert!(taken.is_empty());
+        assert!(order.is_empty());
+        // Null lists are skipped, not taken.
+        let (taken, order) = detach(&[std::ptr::null()]);
+        assert!(taken.is_empty());
+        assert!(order.is_empty());
+    }
+
+    #[test]
+    fn detach_repeats_a_named_list_without_taking_it_twice() {
+        let (h0, _) = mock_host_list();
+        let (h1, _) = mock_host_list();
+        let mut l0 = test_list(h0);
+        let mut l1 = test_list(h1);
+        let a: This = std::ptr::from_mut::<List>(&mut *l0).cast();
+        let b: This = std::ptr::from_mut::<List>(&mut *l1).cast();
+        let (taken, order) = detach(&[a, b, a]);
+        assert_eq!(taken.len(), 2, "the repeated list is not taken again");
+        assert_eq!(order, vec![0, 1, 0], "its range runs again, in place");
+    }
+
+    #[test]
+    fn detach_keeps_contiguous_ranges_for_lists_cut_at_writes() {
+        // A list with two earlier parts (cut at bottom-of-pipe writes) detaches
+        // three host lists at once: its range is contiguous.
+        let (h0, _) = mock_host_list();
+        let (h1, _) = mock_host_list();
+        let (h2, _) = mock_host_list();
+        let mut list = test_list(h2);
+        list.earlier.push(Part { waits: Vec::new(), host: h0 });
+        list.earlier.push(Part { waits: Vec::new(), host: h1 });
+        let a: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let (taken, order) = detach(&[a, a]);
+        assert_eq!(taken.len(), 3, "three host lists: two earlier parts and the last");
+        assert_eq!(order, vec![0, 1, 2, 0, 1, 2], "the whole contiguous range runs again");
+    }
+
+    #[test]
+    fn detach_parts_holds_a_waiting_list_and_drops_its_repeat() {
+        let (h0, _) = mock_host_list();
+        let mut list = test_list(h0);
+        list.gate.push(value_wait(1));
+        let a: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let parts = detach_parts(&[a, a]);
+        // The first naming gives one part: a value wait, then the run.
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].0.len(), 1, "the gate wait stands before the run");
+        assert_eq!(parts[0].1.len(), 1, "one detached host list runs");
+        assert_eq!(parts[0].2, vec![0]);
+        // The second naming is dropped (a waiting list runs once).
+    }
+
+    #[test]
+    fn detach_parts_re_runs_a_repeated_single_list_in_its_entry() {
+        let (h0, _) = mock_host_list();
+        let (h1, _) = mock_host_list();
+        let mut l0 = test_list(h0);
+        let mut l1 = test_list(h1);
+        let a: This = std::ptr::from_mut::<List>(&mut *l0).cast();
+        let b: This = std::ptr::from_mut::<List>(&mut *l1).cast();
+        let parts = detach_parts(&[a, b, a]);
+        // No waits: all in one entry, each list once, and `a` runs again.
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].1.len(), 2, "two host lists");
+        assert_eq!(parts[0].2, vec![0, 1, 0], "the repeated single list re-runs");
+    }
+
+    #[test]
+    fn seen_falls_back_to_the_map_past_the_inline_array() {
+        let mut map = crate::host::FastMap::default();
+        let mut seen = Seen::new(&mut map);
+        for i in 0..(INLINE_SEEN + 20) {
+            seen.insert(i, Range { first: i, count: 1 });
+        }
+        assert!(seen.in_map, "a large batch moves into the reusable map");
+        assert_eq!(seen.get(0), Some(Range { first: 0, count: 1 }));
+        assert_eq!(
+            seen.get(INLINE_SEEN + 19),
+            Some(Range { first: INLINE_SEEN + 19, count: 1 })
+        );
+        assert_eq!(seen.get(usize::MAX), None);
     }
 }
