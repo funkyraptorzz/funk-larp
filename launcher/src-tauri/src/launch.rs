@@ -5,11 +5,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::time::SystemTime;
 
 use serde::Serialize;
 
 use crate::config;
 use crate::paths::{self, Install};
+
+/// Records the session that began at `started` into the playtime tracker
+/// (`playtime.json`): its wall-clock length adds to the total, the session
+/// count grows by one, and "last played" becomes now.
+pub fn record_playtime(dir: &Path, started: SystemTime) {
+    crate::playtime::record_session(dir, started);
+}
 
 /// `-SeriesS` for the Series S profile. Play does not pass it (the engine
 /// reads the console from `menu_style.ini`, and a command-line console locks

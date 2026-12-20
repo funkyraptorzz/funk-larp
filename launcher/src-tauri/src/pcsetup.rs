@@ -56,6 +56,15 @@ impl Check {
         }
         self
     }
+
+    /// A toggle: the button always shows, whatever the status (used by checks
+    /// that can be switched either way, like Developer Mode).
+    fn toggle(mut self, label: &'static str, admin: bool, reboot: bool) -> Check {
+        self.fix = Some(label);
+        self.admin = admin;
+        self.reboot = reboot;
+        self
+    }
 }
 
 const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
@@ -63,6 +72,7 @@ const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager
 const GPU_PREFS_KEY: &str = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences";
 const GAMEBAR_KEY: &str = r"HKCU\Software\Microsoft\GameBar";
 const SCHED_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
+const DEV_MODE_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock";
 
 // ---------------------------------------------------------------------------
 // Reading Windows through the tools every Windows has
@@ -352,6 +362,23 @@ fn game_mode_check(value: Option<u32>) -> Check {
         // Windows turns it on by default when no value is stored.
         None => Check::new("gamemode", title, Status::Ok, "On (Windows' default)."),
     }
+}
+
+/// Developer Mode (`AllowDevelopmentWithoutDevLicense`). An absent or zero
+/// value means off, so a value that cannot be read also reads as off.
+fn dev_mode_enabled() -> bool {
+    reg_dword(DEV_MODE_KEY, "AllowDevelopmentWithoutDevLicense").map_or(false, |v| v != 0)
+}
+
+fn dev_mode_check() -> Check {
+    let title = "Windows Developer Mode";
+    let on = dev_mode_enabled();
+    let detail = if on {
+        "On: symlinks and unsigned developer apps work without an elevated prompt."
+    } else {
+        "Off. Turning it on lets mods use symlinks and unsigned developer apps."
+    };
+    Check::new("devmode", title, Status::Info, detail).toggle(if on { "Turn off" } else { "Turn on" }, true, false)
 }
 
 fn cpu_check() -> Check {
@@ -645,6 +672,7 @@ pub fn run_checks(cx: &Context) -> Vec<Check> {
         checks.push(hags_check(reg_dword(SCHED_KEY, "HwSchMode")));
     }
     checks.push(game_mode_check(reg_dword(GAMEBAR_KEY, "AutoGameModeEnabled")));
+    checks.push(dev_mode_check());
     checks.push(defender_check(
         defender_exclusions().as_deref(),
         &[cx.root.to_path_buf(), cx.cache.to_path_buf()],
@@ -686,6 +714,14 @@ pub fn apply(id: &str, cx: &Context) -> Result<String, String> {
         }
         "gamemode" => {
             set_reg_dword(GAMEBAR_KEY, "AutoGameModeEnabled", 1).then(|| "Game Mode is on.".to_owned()).ok_or_else(|| "Windows refused the change.".to_owned())
+        }
+        "devmode" => {
+            let on = !dev_mode_enabled();
+            elevated(&format!(
+                "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -Type DWord -Value {}",
+                if on { 1 } else { 0 }
+            ))?;
+            Ok(if on { "Developer Mode is on.".into() } else { "Developer Mode is off.".into() })
         }
         "gpupref" => {
             let name = exe.display().to_string();
@@ -885,6 +921,16 @@ mod tests {
     fn a_fix_is_offered_only_for_a_check_that_is_not_ok() {
         assert!(Check::new("x", "t", Status::Ok, "").fix("go", true, true).fix.is_none());
         assert!(Check::new("x", "t", Status::Warn, "").fix("go", true, true).fix.is_some());
+    }
+
+    #[test]
+    fn a_toggle_shows_whatever_the_status() {
+        let on = Check::new("devmode", "t", Status::Ok, "").toggle("Turn off", true, false);
+        assert_eq!(on.fix, Some("Turn off"));
+        assert!(on.admin && !on.reboot);
+        let off = Check::new("devmode", "t", Status::Info, "").toggle("Turn on", true, false);
+        assert_eq!(off.fix, Some("Turn on"));
+        assert!(off.admin && !off.reboot);
     }
 
     #[test]

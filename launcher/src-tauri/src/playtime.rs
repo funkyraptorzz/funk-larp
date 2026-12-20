@@ -49,6 +49,23 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Records a finished session that began at `started`: its wall-clock length
+/// (clamped to `i64::MAX` seconds) adds to the total, the session count grows
+/// by one and "last played" becomes now. Zero-length sessions are ignored, and
+/// a clock that moved backwards records nothing.
+pub fn record_session(dir: &Path, started: SystemTime) {
+    let Ok(elapsed) = SystemTime::now().duration_since(started) else {
+        return;
+    };
+    let seconds = elapsed.as_secs().min(i64::MAX as u64) as i64;
+    if seconds <= 0 {
+        return;
+    }
+    let mut tracker = load(dir);
+    tracker.record_session(seconds);
+    let _ = save(dir, &tracker);
+}
+
 fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
@@ -76,6 +93,8 @@ pub fn save(dir: &Path, tracker: &Tracker) -> Result<(), String> {
 }
 
 /// `total_seconds` as the Play page shows it: `12h 3m`, `5m 12s` or `45s`.
+/// The page formats its own copy today; kept as the tested reference.
+#[allow(dead_code)]
 pub fn format_duration(total_seconds: u64) -> String {
     let h = total_seconds / 3600;
     let m = (total_seconds % 3600) / 60;
@@ -162,6 +181,22 @@ mod tests {
         assert_eq!(t.total_seconds, 60);
         assert_eq!(t.session_count, 1);
         assert!(t.last_played_unix >= before && t.last_played_unix <= after);
+    }
+
+    #[test]
+    fn record_session_adds_the_elapsed_wall_time_and_persists() {
+        let dir = TempDir::new("playtime-record");
+        let started = SystemTime::now() - std::time::Duration::from_secs(120);
+        record_session(dir.path(), started);
+        let t = load(dir.path());
+        assert!(t.total_seconds >= 120, "at least the two minutes that passed: {t:?}");
+        assert_eq!(t.session_count, 1);
+        assert!(t.last_played_unix > 0);
+
+        // A session that has not started yet (clock went backwards) is ignored.
+        let before = load(dir.path());
+        record_session(dir.path(), SystemTime::now() + std::time::Duration::from_secs(10));
+        assert_eq!(load(dir.path()), before);
     }
 
     #[test]
