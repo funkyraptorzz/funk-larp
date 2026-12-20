@@ -296,7 +296,12 @@ if ($opt['no_dark_edges'] -eq 'on') { $env:LARP_NO_SCREEN_GRADIENT = '1' }
 if ($opt['no_screen_overlay'] -eq 'on') { $env:LARP_NO_SCREEN_OVERLAY = '1' }
 if ($opt['no_lens_flare'] -eq 'on') { $env:LARP_NO_LENS_FLARE = '1' }
 if ($opt['no_dof'] -eq 'on') { $env:LARP_NO_DOF = '1' }
-if ($opt['nv_fast_float'] -eq 'off') { $env:LARP_NV_FAST_FLOAT = '0' }
+if ($opt['nv_fast_float'] -eq 'off') { $env:LARP_NV_FAST_FLOAT = '0' } else { $env:LARP_NV_FAST_FLOAT = 'all' }
+# Proven low-risk submission/copy-queue wins (from 74-snapshot GPU profile):
+$env:LARP_EARLY_COPY_KICK = '1'
+$env:LARP_COPY_QUEUE_HIGH_PRIO = '1'
+$env:LARP_DIRECT_COPY_KB = '256'
+$env:LARP_COPY_MEMO = '1'
 if ($opt['memory_fast_fault'] -eq 'off') { $env:LARP_MEMORY_FAST_FAULT = '0' }
 if ($opt['bvh_same_page'] -eq 'off') { $env:LARP_BVH_SAME_PAGE = '0' }
 if ($opt['memory_waterfall'] -eq 'on') { $env:LARP_MEMORY_WATERFALL = '1' }
