@@ -240,6 +240,43 @@ float rdx_exprolloff_scalar(float x, float peak)
     return start + d * (1.0f - exp(-(x - start) / d));
 }
 
+// PsychoV35 (hdr-larp 1.3+, tone map 7): a finite cone response — the
+// Naka-Rushton soft knee, identity far below the knee and approaching the
+// peak far above it — whose exponent is the cone-response exponent and whose
+// knee sits at a share of the peak. This is the perceptual curve of
+// sov87/hdr-larp's psycho35 model, adapted to our AP1 pipeline: the offline
+// envelope / root-solve machinery and the BT.709 transport are left out, and
+// the output reuses the same constant-luminance OKLab finisher as the others.
+// The exponent 2 specializes to Neutwo's rsqrt form.
+float rdx_psychov_scalar(float x, float peak, float shoulder, float n)
+{
+    x = max(x, 0.0f);
+    float s = max(shoulder, 1e-4f);
+    float xn = pow(x / s, n);
+    return x / pow(1.0f + xn, 1.0f / n);
+}
+
+float3 rdx_tonemap_psychov35(float3 c, float peak, float blowout, float hue_corr)
+{
+    float3 s = rdx_sanitize(c);
+    float n = clamp(rdx_psychov_cone_exponent, 0.1f, 4.0f);
+    float anchor = clamp(rdx_psychov_adaptive_anchor, 0.0f, 1.0f);
+    float gc = saturate(rdx_psychov_gamut_compression);
+    if (rdx_psychov_target_gamut <= 0.5f) gc *= 0.5f;
+
+    float y = max(rdx_luma(s), 0.0f);
+    float shoulder = lerp(peak * 0.35f, peak, anchor);
+    float y_tm = rdx_psychov_scalar(y, peak, shoulder, n);
+    float3 by_luma = (y > 1e-6f) ? (s * (y_tm / y)) : float3(0.0f, 0.0f, 0.0f);
+    float3 by_chan = float3(
+        rdx_psychov_scalar(s.r, peak, shoulder, n),
+        rdx_psychov_scalar(s.g, peak, shoulder, n),
+        rdx_psychov_scalar(s.b, peak, shoulder, n)
+    );
+    // Gamut compression: toward the luminance-preserving chrominance.
+    return rdx_finish_tonemap(lerp(by_chan, by_luma, gc), by_luma, y_tm, peak, blowout, hue_corr);
+}
+
 float3 rdx_tonemap_exprolloff(float3 c, float peak, float blowout, float hue_corr)
 {
     float y = max(rdx_luma(c), 0.0f);

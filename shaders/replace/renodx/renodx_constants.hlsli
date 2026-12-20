@@ -30,6 +30,10 @@ static float rdx_white_clip;           // [17] in paper whites, 0 the curve's ow
 static float rdx_shoulder_start;       // [18] share of the peak, 0 the curve's own
 static uint  rdx_strip;                // [19] bit 0 no gradient, 1 no overlay, 2 no vignette
 static bool  rdx_true_black;           // [20] the output and the interface both leave out the black point and contrast
+static float rdx_psychov_cone_exponent;   // [21] the cone response exponent (0.1..4, 2 = Neutwo's rsqrt knee)
+static float rdx_psychov_adaptive_anchor; // [22] the knee as a share of the peak (0.18 the reference)
+static float rdx_psychov_gamut_compression; // [23] 0..1, toward the luminance-preserving chrominance
+static float rdx_psychov_target_gamut;   // [24] 0 BT.709, 1 BT.2020
 
 void rdx_load()
 {
@@ -38,6 +42,7 @@ void rdx_load()
     float4 c = asfloat(rdx_live.Load4(32u));
     float4 d = asfloat(rdx_live.Load4(48u));
     uint4 e = rdx_live.Load4(64u);
+    float4 f = asfloat(rdx_live.Load4(84u));
     rdx_active = a.x != 0u;
     rdx_tone_map = a.y;
     rdx_peak_nits = asfloat(a.z);
@@ -59,6 +64,10 @@ void rdx_load()
     rdx_shoulder_start = asfloat(e.z);
     rdx_strip = e.w;
     rdx_true_black = rdx_live.Load(80u) != 0u;
+    rdx_psychov_cone_exponent = f.x;
+    rdx_psychov_adaptive_anchor = f.y;
+    rdx_psychov_gamut_compression = f.z;
+    rdx_psychov_target_gamut = f.w;
 }
 
 #endif

@@ -657,6 +657,7 @@ pub const SETTINGS: &[Setting] = &[
             c("renodrt", 1.0),
             c("neutwo", 5.0),
             c("exprolloff", 6.0),
+            c("psychov35", 7.0),
             c("vanilla+", 0.0),
         ],
         when: When::Now,
