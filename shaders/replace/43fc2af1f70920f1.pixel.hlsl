@@ -96,6 +96,13 @@ PSOutput main(PSInput input)
     const uint tabC   = ud[2].z;
     const uint matOff = ud[3].z;
 
+    // Explicit gradients in pure registers (zero texture-unit hit), computed
+    // before any discard so they stay well-defined across the quad and are
+    // reused by SampleGrad below instead of a second derivative pass.
+    const float2 tc = input.tc5;
+    const float2 dx = ddx_coarse(tc);
+    const float2 dy = ddy_coarse(tc);
+
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
@@ -111,20 +118,11 @@ PSOutput main(PSInput input)
         discard;
     }
 
-    // 2. Material CBV (tabC + 0) + depth fade dither #2.
+    // 2. Material CBV (tabC + 0) + depth fade dither #2, before any texture
+    // descriptor load or fetch so discarded quads never stall the texture unit.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
     uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
-
-    // Sample LOD before potential depth-fade discard so derivatives remain valid across quads.
-    uint matBase;
-    ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
-    uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
-
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    SamplerState samp82 = SamplerDescriptorHeap[82];
-    float lod = albedoTex.CalculateLevelOfDetail(samp82, input.tc5);
-    bool lodLeZero = (lod <= 0.0f);
 
     if (depthFadeEnabled != 0u)
     {
@@ -136,14 +134,21 @@ PSOutput main(PSInput input)
         }
     }
 
-    // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
+    // 3. Sample albedo, normal map, and spec/roughness/metalness textures with
+    // the precomputed gradients: no implicit derivative is emitted.
+    uint matBase;
+    ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
+    uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
+
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
     Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
     Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    SamplerState samp82 = SamplerDescriptorHeap[82];
     SamplerState samp67 = SamplerDescriptorHeap[67];
 
-    float4 albedo     = albedoTex.Sample(samp82, input.tc5);
-    float2 normSample = normTex.Sample(samp67, input.tc5).xy;
-    float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
+    float4 albedo     = albedoTex.SampleGrad(samp82, tc, dx, dy);
+    float2 normSample = normTex.SampleGrad(samp67, tc, dx, dy).xy;
+    float3 specSample = specTex.SampleGrad(samp67, tc, dx, dy).xyz;
 
     // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
     float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
@@ -155,6 +160,15 @@ PSOutput main(PSInput input)
     float globalAlpha = asfloat(alphaBuf.Load(raw_off(alphaBase, 628u)));
 
     // 5. Alpha test / alpha-to-coverage dither #3 (evaluated early before normal/lighting work).
+    // The clamped LOD (for the mip-0 decision) is rebuilt from the gradients above,
+    // matching CalculateLevelOfDetail's dither-vs-reference choice.
+    uint albedoW, albedoH, albedoMips;
+    albedoTex.GetDimensions(0u, albedoW, albedoH, albedoMips);
+    float2 gdx = dx * float2(albedoW, albedoH);
+    float2 gdy = dy * float2(albedoW, albedoH);
+    float  lod = 0.5f * log2(max(max(dot(gdx, gdx), dot(gdy, gdy)), 1e-10f));
+    bool   lodLeZero = (lod <= 0.0f);
+
     float alpha = saturate(cbC176.z * albedo.a * globalAlpha);
     if (lodLeZero)
     {
