@@ -10,7 +10,9 @@
 //!
 //! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
 //! splitting, or `report` to time proposed cuts in a single submission.
-//! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
+//! `LARP_SEND_AS_PREPARED_PARTS` sets an explicit bound between [`PARTS_LO`]
+//! and [`PARTS_HI`] groups; unset, a call is split into up to three groups,
+//! or up to six once its weight is above [`HEAVY_WEIGHT`]. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
 
 use std::cell::RefCell;
@@ -27,6 +29,15 @@ const LIVE: u8 = 2;
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 const MIN_WEIGHT: u64 = 256;
 
+/// A call above this weight is split into up to [`PARTS_HI`] groups (the
+/// adaptive ceiling); at or below it the lighter default of three applies.
+const HEAVY_WEIGHT: u64 = 1024;
+
+/// The least and most groups a call is split into, whether the adaptive
+/// ceiling chooses them or `LARP_SEND_AS_PREPARED_PARTS` asks for them.
+const PARTS_LO: usize = 2;
+const PARTS_HI: usize = 6;
+
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 
@@ -41,18 +52,16 @@ fn mode() -> u8 {
         };
         if m != OFF {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
-            // The effective path depends on submit-ahead, which detaches and
-            // submits on its own thread and never reaches [`execute`].
-            let effective = if crate::submitahead::on() {
-                "submit ahead is on: groups are planned report-only, not split"
-            } else if m == REPORT {
+            // The effective path depends on the mode alone: submit-ahead
+            // splits its detached head here too ([`execute_detached`]).
+            let effective = if m == REPORT {
                 "groups planned and timed, behaviour unchanged"
             } else {
                 "each group of a submission goes to the queue once prepared"
             };
             tracing::info!(
                 mode = name(m),
-                parts = parts(),
+                parts = %parts_describe(),
                 min_weight = MIN_WEIGHT,
                 "send as prepared: {effective}"
             );
@@ -63,14 +72,10 @@ fn mode() -> u8 {
 
 /// The effective path, for the report line.
 fn effective() -> &'static str {
-    if crate::submitahead::on() {
-        "report_only"
-    } else {
-        match mode() {
-            REPORT => "report",
-            LIVE => "live",
-            _ => "off",
-        }
+    match mode() {
+        REPORT => "report",
+        LIVE => "live",
+        _ => "off",
     }
 }
 
@@ -82,16 +87,39 @@ fn name(m: u8) -> &'static str {
     }
 }
 
-/// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-fn parts() -> usize {
-    static PARTS: OnceLock<usize> = OnceLock::new();
-    *PARTS.get_or_init(|| {
+/// `LARP_SEND_AS_PREPARED_PARTS`: the user's explicit override of the most
+/// groups a call is split into, if it parses. Read once.
+fn asked_parts() -> Option<usize> {
+    static ASKED: OnceLock<Option<usize>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_PARTS")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3usize)
-            .clamp(2, 3)
+            .and_then(|v| v.trim().parse::<usize>().ok())
     })
+}
+
+/// The most groups a call of `weight` is split into: the explicit override
+/// bounded to [`PARTS_LO`]..=[`PARTS_HI`], else the adaptive ceiling —
+/// [`PARTS_HI`] above [`HEAVY_WEIGHT`], three at or below it.
+fn parts(weight: u64) -> usize {
+    parts_from(asked_parts(), weight)
+}
+
+/// [`parts`] without reading the environment, for the tests.
+fn parts_from(asked: Option<usize>, weight: u64) -> usize {
+    match asked {
+        Some(asked) => asked.clamp(PARTS_LO, PARTS_HI),
+        None if weight > HEAVY_WEIGHT => PARTS_HI,
+        None => 3,
+    }
+}
+
+/// The startup line's words for the part count, set or adaptive.
+fn parts_describe() -> String {
+    match asked_parts() {
+        Some(asked) => format!("{} (LARP_SEND_AS_PREPARED_PARTS)", asked.clamp(PARTS_LO, PARTS_HI)),
+        None => format!("3, up to {PARTS_HI} over weight {HEAVY_WEIGHT} (adaptive)"),
+    }
 }
 
 // The counters, since the start.
@@ -118,8 +146,8 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-/// Detached report-only plans ([`plan_detached`]), the submit-ahead path's
-/// counterpart of [`CALLS`].
+/// Detached plans ([`plan_detached`] and [`execute_detached`]), the
+/// submit-ahead path's counterpart of [`CALLS`].
 const DETACHED: usize = 21;
 const N: usize = 22;
 
@@ -373,7 +401,8 @@ fn plan(lists: &[This]) -> Plan {
         summary.run |= crate::list::has_setup_sync(list);
         summary
     }).collect();
-    let bounds = cut_bounds(&sums, parts());
+    let total: u64 = sums.iter().map(|s| s.weight).sum();
+    let bounds = cut_bounds(&sums, parts(total));
     Plan { bounds, hosts: counts, summaries: sums }
 }
 
@@ -540,11 +569,10 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     true
 }
 
-/// Report-only planning for the submit-ahead path, which bypasses
-/// [`execute`]: plans the cuts a live send would have made over the already
-/// detached host lists (`taken`, in `order` run order), counts them, and
-/// changes nothing. Setup syncs are not visible once detached, so the plan
-/// is conservative about them.
+/// Report-only planning for the submit-ahead path, for a head that is
+/// behind held work and so runs whole ([`crate::queue::Ahead::run`]): plans
+/// the cuts a live send would have made over the already detached host lists
+/// (`taken`, in `order` run order), counts them, and changes nothing.
 pub(crate) fn plan_detached(taken: &[crate::list::Detached], order: &[usize]) {
     if mode() == OFF {
         return;
@@ -563,9 +591,16 @@ pub(crate) fn plan_detached(taken: &[crate::list::Detached], order: &[usize]) {
     };
     let summaries: Vec<Summary> = hosts
         .iter()
-        .map(|h| summary(std::slice::from_ref(h), Some((&written, &by_copy))))
+        .map(|h| {
+            let mut s = summary(std::slice::from_ref(h), Some((&written, &by_copy)));
+            // A setup list orders the whole batch behind both host queues:
+            // keep it in the first group, as [`plan`] does.
+            s.run |= h.repeat().syncs;
+            s
+        })
         .collect();
-    let bounds = cut_bounds(&summaries, parts());
+    let total: u64 = summaries.iter().map(|s| s.weight).sum();
+    let bounds = cut_bounds(&summaries, parts(total));
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = bounds.len() - 1;
     add(GROUPS, groups as u64);
@@ -573,6 +608,128 @@ pub(crate) fn plan_detached(taken: &[crate::list::Detached], order: &[usize]) {
         add(SPLIT, 1);
         add(EARLY, (groups - 1) as u64);
     }
+}
+
+/// Whether `order` names a detached host list more than once: a title list
+/// submitted twice shares one recording, which a live send keeps whole
+/// ([`CUT_TWICE`]).
+fn repeated(order: &[usize]) -> bool {
+    let mut seen = super::FastSet::<usize>::default();
+    !order.iter().all(|&i| seen.insert(i))
+}
+
+/// Live group splitting for the submit-ahead path ([`crate::queue::Ahead::run`]):
+/// plans the cuts a live send would make over the already-detached head
+/// (`taken`, in `order` run order) and, when the batch is heavy enough and
+/// every cut is closed, submits group by group under one submission lock,
+/// group 0 early, exactly as [`execute`] does on the title thread. Returns
+/// the head back when it is not split, so the caller sends it whole.
+pub(crate) fn execute_detached(
+    host: &super::Host,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    queue: usize,
+) -> Option<(Vec<crate::list::Detached>, Vec<usize>)> {
+    let m = mode();
+    if m == OFF {
+        return Some((taken, order));
+    }
+    line_due();
+    add(DETACHED, 1);
+    let hosts: Vec<&super::HostList> = order.iter().map(|&i| taken[i].host()).collect();
+    if hosts.len() < 2 || quick_weight_hosts(&hosts) < MIN_WEIGHT {
+        add(SMALL, 1);
+        return Some((taken, order));
+    }
+    if repeated(&order) {
+        add(CUT_TWICE, 1);
+        return Some((taken, order));
+    }
+    let planning = Instant::now();
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let summaries: Vec<Summary> = hosts
+        .iter()
+        .map(|h| {
+            let mut s = summary(std::slice::from_ref(h), Some((&written, &by_copy)));
+            // A setup list orders the whole batch behind both host queues:
+            // keep it, and everything before it, in the first group, as
+            // [`plan`] does with [`crate::list::has_setup_sync`].
+            s.run |= h.repeat().syncs;
+            s
+        })
+        .collect();
+    let total: u64 = summaries.iter().map(|s| s.weight).sum();
+    let bounds = cut_bounds(&summaries, parts(total));
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    let groups = bounds.len() - 1;
+    if groups == 1 {
+        return Some((taken, order));
+    }
+    if m == REPORT {
+        add(GROUPS, groups as u64);
+        add(SPLIT, 1);
+        add(EARLY, (groups - 1) as u64);
+        return Some((taken, order));
+    }
+    // LIVE: route each detached host list to its group and send the groups
+    // in order under one submission lock, so no other queue inserts work
+    // between them. `order` holds each detached list's index once (duplicates
+    // were rejected above), so its position names its group.
+    let _clear = Clear;
+    CALL.with(|c| {
+        *c.borrow_mut() = Some(Call {
+            mode: m,
+            bounds: bounds.clone(),
+            summaries,
+            run_ends: Vec::new(),
+            group: 0,
+            last_sent: None,
+            sends: Vec::new(),
+            begun: None,
+            prepared: Vec::new(),
+        })
+    });
+    let mut at = vec![0usize; taken.len()];
+    for (pos, &i) in order.iter().enumerate() {
+        at[i] = pos;
+    }
+    let mut groups_taken: Vec<Vec<crate::list::Detached>> = (0..groups).map(|_| Vec::new()).collect();
+    let mut local = vec![0usize; taken.len()];
+    for (i, detached) in taken.into_iter().enumerate() {
+        let g = bounds.partition_point(|&b| b <= at[i]) - 1;
+        local[i] = groups_taken[g].len();
+        groups_taken[g].push(detached);
+    }
+    let mut groups_order: Vec<Vec<usize>> = (0..groups).map(|_| Vec::new()).collect();
+    for (pos, &i) in order.iter().enumerate() {
+        let g = bounds.partition_point(|&b| b <= pos) - 1;
+        groups_order[g].push(local[i]);
+    }
+    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    for g in 0..groups {
+        CALL.with(|c| {
+            if let Some(call) = c.borrow_mut().as_mut() {
+                call.group = g;
+            }
+        });
+        let taken = std::mem::take(&mut groups_taken[g]);
+        let order = std::mem::take(&mut groups_order[g]);
+        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+    }
+    drop(submitted);
+    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+    add(GROUPS, sends.len() as u64);
+    if sends.len() > 1 {
+        add(SPLIT, 1);
+        add(EARLY, (sends.len() - 1) as u64);
+        let last = sends[sends.len() - 1];
+        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+        add(ADVANCE_US, advance);
+    }
+    None
 }
 
 /// `Host::submit`, on entry.
@@ -840,6 +997,58 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    /// The adaptive ceiling: three parts up to [`HEAVY_WEIGHT`], six above,
+    /// and an explicit override is bounded to 2..=6 whatever it asks.
+    #[test]
+    fn parts_are_adaptive_and_the_override_is_bounded() {
+        assert_eq!(parts_from(None, 0), 3);
+        assert_eq!(parts_from(None, HEAVY_WEIGHT), 3);
+        assert_eq!(parts_from(None, HEAVY_WEIGHT + 1), PARTS_HI);
+        for asked in [0usize, 1] {
+            assert_eq!(parts_from(Some(asked), 0), PARTS_LO, "{asked} clamps up to the floor");
+        }
+        assert_eq!(parts_from(Some(4), 0), 4);
+        for asked in [7usize, 100] {
+            assert_eq!(parts_from(Some(asked), 0), PARTS_HI, "{asked} clamps down to the ceiling");
+        }
+        assert_eq!(parts_from(Some(2), HEAVY_WEIGHT + 1), 2, "an explicit override wins over the adaptive ceiling");
+    }
+
+    /// A call under [`MIN_WEIGHT`] is one group however many parts are asked
+    /// for: the small call is never split.
+    #[test]
+    fn small_batches_stay_single_shot_even_at_the_adaptive_ceiling() {
+        let sums = [MIN_WEIGHT - 1].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_bounds(&sums, parts(MIN_WEIGHT - 1)), [0, 1]);
+        assert_eq!(cut_bounds(&sums, PARTS_HI), [0, 1]);
+    }
+
+    /// A title list named twice shares one detached recording: its host lists
+    /// repeat in `order`, and a live send keeps the batch whole.
+    #[test]
+    fn a_repeated_detached_host_list_is_not_split() {
+        assert!(!repeated(&[0, 1, 2, 3]));
+        assert!(repeated(&[0, 1, 2, 0]));
+        assert!(repeated(&[0, 0]));
+    }
+
+    /// A batch whose remaining lists may write unknown title memory cannot
+    /// be cut at all: it stays one group however many parts are asked for.
+    #[test]
+    fn a_batch_that_cannot_be_cut_stays_one_group() {
+        let sums: [Summary; 5] = std::array::from_fn(|_| Summary { weight: 300, run: true, ..Summary::default() });
+        assert_eq!(cut_bounds(&sums, PARTS_HI), [0, 5]);
+    }
+
+    /// The adaptive ceiling splits a heavy, splittable batch into six groups,
+    /// where the old default of three stopped at three.
+    #[test]
+    fn the_adaptive_ceiling_splits_a_heavy_batch_into_more_than_three() {
+        let sums = [64u64, 64, 128, 256, 512, 1024].map(|weight| Summary { weight, ..Summary::default() });
+        assert_eq!(cut_bounds(&sums, 3), [0, 4, 5, 6], "the old default: three groups");
+        assert_eq!(cut_bounds(&sums, parts(2048)), [0, 1, 2, 3, 4, 5, 6], "the adaptive ceiling: six groups");
     }
 }
 
