@@ -1158,6 +1158,11 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
+        // The root signature's dword cost (D3D12 caps a signature at 64) and
+        // the user-data constant blocks, so the graphics bucketing below can
+        // widen the blocks within the budget.
+        let mut root_dwords: u32 = 0;
+        let mut user_data_params: Vec<(u32, u32)> = Vec::new();
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let fallback = fallbacks.is_some_and(|v| v[k]);
             let translated = if fallback {
@@ -1183,6 +1188,8 @@ impl HostPipeline {
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
+                user_data_params.push((params.len() as u32, dwords));
+                root_dwords += dwords;
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1246,6 +1253,7 @@ impl HostPipeline {
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
                         out.push((slot, params.len() as u32));
+                        root_dwords += 1;
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1259,6 +1267,7 @@ impl HostPipeline {
                         continue;
                     }
                     out.push((slot, params.len() as u32));
+                    root_dwords += 2;
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1302,7 +1311,29 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, mut root_blob) = match root_signature(device, &params, &samplers, is_compute) {
+        // Graphics pipelines without static samplers quantize their user-data
+        // blocks to coarse buckets (within D3D12's 64-dword limit), so
+        // pipelines that differ by a few user-data dwords share one root
+        // signature and keep their root arguments across back-to-back draws
+        // (`crate::draw`'s `bind_root_if_changed`). The shaders read only
+        // their own dwords; the widened tail is never written or read, so
+        // every register, space and visibility slot stays exact, and the
+        // serialized blob (and so its cache key and `cached_root` identity)
+        // is the shared signature's.
+        if !is_compute && samplers.is_empty() {
+            let bucketed = bucket_user_data(&user_data_params, root_dwords);
+            for ((param, _), size) in user_data_params.iter().zip(&bucketed) {
+                params[*param as usize].Anonymous.Constants.Num32BitValues = *size;
+            }
+        }
+        let flags = if is_compute {
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        } else {
+            let has_gs = !is_mesh && g.is_some_and(|g| g.topology.0 == RECTANGLES);
+            graphics_root_flags(is_mesh, has_gs)
+        };
+        let (root, mut root_blob) = match root_signature(device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1899,14 +1930,34 @@ fn code_slice(dxil: Option<&Arc<[u8]>>) -> &[u8] {
     dxil.map_or(&[], |d| &d[..])
 }
 
+/// `LARP_ROOT_CBV_VOLATILE` (`1`, `on`, `true`, `yes`) keeps the promoted
+/// Direct Root CBVs (`b<SLOT_DIRECT_BASE + k>`, `cb128..cb135`) `DATA_VOLATILE`
+/// instead of static. Anything else (unset included) lets them be
+/// `DATA_STATIC_WHILE_SET_AT_EXECUTE`.
+fn root_cbv_volatile_value(text: Option<&str>) -> bool {
+    text.is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// The `LARP_ROOT_CBV_VOLATILE` override, read once.
+fn root_cbv_volatile() -> bool {
+    static VOLATILE: OnceLock<bool> = OnceLock::new();
+    *VOLATILE.get_or_init(|| root_cbv_volatile_value(std::env::var("LARP_ROOT_CBV_VOLATILE").ok().as_deref()))
+}
+
 /// Root-descriptor flags for a non-tabled root parameter:
 /// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
 ///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` (their entries cannot mutate while an
 ///   executing command list reads them without racing the descriptor heap itself),
 ///   letting drivers cache metadata loads without volatile coherence overhead.
-/// - Title root CBVs stay `DATA_VOLATILE` because 256B-aligned title CBVs can
-///   bind GPU-owned `shadow.buffer` memory written by compute/copies while
-///   graphics root CBVs stay bound across `Sent` deduplication.
+/// - Promoted Direct Root CBVs (`b<SLOT_DIRECT_BASE + k>`) use
+///   `DATA_STATIC_WHILE_SET_AT_EXECUTE` too: they are bound at a 256-byte-aligned
+///   upload-heap address (`va & !0xFF`, `crate::draw`) that the GPU never writes,
+///   so drivers may prefetch them across draws. `LARP_ROOT_CBV_VOLATILE=1` opts
+///   out to the old volatile behavior.
+/// - Title root CBVs (any other `CBV` slot) stay `DATA_VOLATILE` because
+///   256B-aligned title CBVs can bind GPU-owned `shadow.buffer` memory written
+///   by compute/copies while graphics root CBVs stay bound across `Sent`
+///   deduplication.
 /// - `SLOT_MEMORY` stays `DATA_VOLATILE` because `memory.rs` mutates the shared
 ///   CPU-mapped directory buffer concurrently while earlier lists run.
 /// - Title root SRVs, ray-tracing TLAS SRVs (`SLOT_RTAS + k`), and all UAVs
@@ -1919,21 +1970,76 @@ fn root_descriptor_flags(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> D3D12_ROO
         {
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
         }
+        D3D12_ROOT_PARAMETER_TYPE_CBV
+            if !root_cbv_volatile() && larp_shader::emit::is_direct_constant_slot(slot) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
         _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
     }
+}
+
+/// The `D3D12_ROOT_SIGNATURE_FLAGS` a host graphics pipeline's root
+/// signature gets: directly indexed heaps, the input assembler, and `DENY_*`
+/// for every stage the pipeline never runs, so the driver reserves root
+/// state for the stages that run and no others. `has_gs` is true for a
+/// rectangle pipeline whose geometry stage completes each rectangle.
+///
+/// Hull and domain shaders are never translated, so they are always denied
+/// (together, as D3D12 requires). A vertex pipeline also denies mesh and
+/// amplification (the pair D3D12 denies together); a mesh pipeline keeps
+/// both. Geometry is denied unless the pipeline runs the rectangle stage.
+fn graphics_root_flags(is_mesh: bool, has_gs: bool) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS;
+    if !is_mesh {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS
+            | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    }
+    if !has_gs {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+    }
+    flags
+}
+
+/// The bucket boundary graphics user-data blocks are rounded up to
+/// ([`bucket_user_data`]): user-data blocks are multiples of 4 dwords, so an
+/// 8-dword bucket folds 4 and 8 into one block, 12 and 16 into another, and
+/// so on.
+const USER_DATA_BUCKET: u32 = 8;
+
+/// The user-data block sizes for a graphics root signature without static
+/// samplers: each exact size (a `(param, dwords)` pair) rounded up to the
+/// next [`USER_DATA_BUCKET`], but only while the whole root signature stays
+/// within D3D12's 64 dwords. A size that would overflow the budget is left
+/// exact, so the mapping never changes a shader register, space, visibility
+/// or the order of root parameters: it only widens an unused tail of a
+/// constants block (the shaders read exactly their own dwords).
+fn bucket_user_data(exact: &[(u32, u32)], mut used: u32) -> Vec<u32> {
+    const LIMIT: u32 = 64;
+    exact
+        .iter()
+        .map(|&(_, dwords)| {
+            let bucketed = dwords.next_multiple_of(USER_DATA_BUCKET);
+            if bucketed > dwords && used + (bucketed - dwords) <= LIMIT {
+                used += bucketed - dwords;
+                bucketed
+            } else {
+                dwords
+            }
+        })
+        .collect()
 }
 
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    compute: bool,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1942,9 +2048,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
@@ -2684,5 +2788,131 @@ mod decal_sampler_tests {
         assert_eq!(super::aniso_16(Some("0")), 0);
         assert_eq!(super::aniso_16(Some(" Off ")), 0);
         assert_eq!(super::aniso_16(Some("false")), 0);
+    }
+}
+
+#[cfg(test)]
+mod root_sig_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn root_descriptor_flags_direct_cbvs_are_static_unless_volatile() {
+        // Promoted Direct Root CBVs (`cb128..cb135`) are upload-heap immutable
+        // (bound at `va & !0xFF`, never GPU-written) and so static by default.
+        for slot in larp_shader::emit::SLOT_DIRECT_BASE..larp_shader::emit::SLOT_DIRECT_BASE + larp_shader::emit::MAX_DIRECT_SLOTS
+        {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                "cb{slot}"
+            );
+        }
+        // Title root CBVs (below `SLOT_DIRECT_BASE`) stay volatile: they can
+        // bind GPU-owned `shadow.buffer` memory across `Sent` deduplication.
+        for slot in [0u8, 1, 7, 15, 63, 127, 136] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                "cb{slot}"
+            );
+        }
+        // Read-only layer SRVs stay static.
+        for slot in [larp_shader::emit::SLOT_STRIDES, larp_shader::emit::SLOT_SHIFTS] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+            );
+        }
+        // Every other SRV (title, memory directory, RTAS) stays volatile.
+        for slot in [0u8, 3, larp_shader::emit::SLOT_MEMORY, larp_shader::emit::sites::SLOT_RTAS] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            );
+        }
+        // All UAVs stay volatile, even at a direct-constant or stride slot.
+        for slot in [
+            0u8,
+            larp_shader::emit::SLOT_STRIDES,
+            larp_shader::emit::SLOT_FAULTS,
+            larp_shader::emit::SLOT_DIRECT_BASE,
+        ] {
+            assert_eq!(
+                root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
+                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            );
+        }
+    }
+
+    #[test]
+    fn root_cbv_volatile_override_parses_opt_out() {
+        assert!(!root_cbv_volatile_value(None));
+        assert!(!root_cbv_volatile_value(Some("")));
+        assert!(!root_cbv_volatile_value(Some("0")));
+        assert!(!root_cbv_volatile_value(Some("off")));
+        assert!(!root_cbv_volatile_value(Some("false")));
+        assert!(!root_cbv_volatile_value(Some("no")));
+        assert!(root_cbv_volatile_value(Some("1")));
+        assert!(root_cbv_volatile_value(Some(" on ")));
+        assert!(root_cbv_volatile_value(Some("TRUE")));
+        assert!(root_cbv_volatile_value(Some("yes")));
+    }
+
+    #[test]
+    fn graphics_deny_flags_track_the_stages_that_run() {
+        let hull = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS;
+        let domain = D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS;
+        let geom = D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+        let mesh = D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+        let amp = D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+
+        // Mesh + pixel: mesh runs, so mesh/amplification are kept; no GS.
+        let mesh_ps = graphics_root_flags(true, false);
+        assert!(mesh_ps.contains(hull | domain));
+        assert!(mesh_ps.contains(geom));
+        assert!(!mesh_ps.contains(mesh));
+        assert!(!mesh_ps.contains(amp));
+        assert!(mesh_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED));
+
+        // VS + PS: no mesh, no GS; every unused stage is denied.
+        let vs_ps = graphics_root_flags(false, false);
+        assert!(vs_ps.contains(hull | domain));
+        assert!(vs_ps.contains(geom));
+        assert!(vs_ps.contains(mesh | amp));
+        assert!(vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT));
+
+        // Rectangle VS + PS + GS: geometry runs, so geometry is kept.
+        let rect = graphics_root_flags(false, true);
+        assert!(rect.contains(hull | domain));
+        assert!(!rect.contains(geom));
+        assert!(rect.contains(mesh | amp));
+    }
+
+    #[test]
+    fn user_data_buckets_stay_within_64_dwords_and_grow() {
+        // 8-dword buckets: 4 -> 8, 12 -> 16, 20 -> 24.
+        assert_eq!(bucket_user_data(&[(0, 4), (1, 12), (2, 20)], 4 + 12 + 20), vec![8, 16, 24]);
+        // An exact size already on a bucket boundary is unchanged.
+        assert_eq!(bucket_user_data(&[(0, 8), (1, 16)], 8 + 16), vec![8, 16]);
+
+        // A block that would push the signature past 64 dwords stays exact:
+        // used 56, so 4 -> 8 (+4 = 60), 12 -> 16 (+4 = 64), and 4 -> 8 would
+        // need +4 = 68 > 64, so it stays 4.
+        assert_eq!(bucket_user_data(&[(0, 4), (1, 12), (2, 4)], 56), vec![8, 16, 4]);
+
+        // Every output is a superset of its input, one entry per parameter:
+        // the order (and so each register/space/visibility slot) is preserved,
+        // and the whole signature never exceeds D3D12's 64 dwords.
+        let exact = [(0u32, 4u32), (1, 12), (2, 4), (3, 28)];
+        let used = exact.iter().map(|e| e.1).sum::<u32>();
+        let bucketed = bucket_user_data(&exact, used);
+        assert_eq!(bucketed.len(), exact.len());
+        let mut total = used;
+        for (e, b) in exact.iter().zip(&bucketed) {
+            assert!(*b >= e.1, "a bucket must be a superset of the exact size");
+            total += b - e.1;
+        }
+        assert!(total <= 64, "the bucketed root signature exceeds 64 dwords");
     }
 }
