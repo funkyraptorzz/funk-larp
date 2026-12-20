@@ -152,6 +152,73 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The title's one-byte texture state-record slot bitmask and the four
+/// instructions that reach it. A recording thread's context takes a "queue
+/// slot" — a bit of this byte, stored at `ctx+0x12300` — when it is made,
+/// and a texture's state record keeps two pointers per queue slot
+/// (`track_slots`). Because the mask is one byte, the recording threads are
+/// eight at most: raising that cap takes a `u8 -> u16` detour that moves the
+/// mask to a word of its own and widens every site below. Every byte here
+/// was read back from `game_scarlett_master.exe` and verified against it.
+///
+/// The four sites, in the order a `u8 -> u16` detour must rewrite them:
+///
+/// * `init` — `mov byte [mask], 0x1F` (the same site as
+///   `Subrender::context_slots`; the layer already rewrites its 0x1F for
+///   6..=8 threads, so a word mask only changes the store's width and the
+///   immediate).
+/// * `release` — in the function `(ecx = slot)` that gives a slot back:
+///   `mov eax,1; shlx eax,eax,ecx; lock or byte [mask], al`.
+/// * `claim_read` — in the context constructor's queue-slot take:
+///   `mov cl, [mask]`.
+/// * `claim_swap` — `lock cmpxchg byte [mask], r8b`, where r8b is the mask
+///   minus its lowest set bit: the atomic clear of that bit, retried by the
+///   `cmp cl,al; jne claim_read` that follows. The slot is then recovered
+///   by `movzx eax,dl; lzcnt ecx,eax; mov eax,0x1F; sub eax,ecx; mov
+///   [ctx+0x12300],eax` (all 32-bit apart from the widened halves).
+///
+/// Widening to 16 bits changes exactly these byte halves (the `lzcnt`/`sub`
+/// stay 32-bit and `mov eax,0x1F` already yields a slot in 0..=31): `mov
+/// cl,[mask]` -> `mov cx,[mask]`; `neg dl` -> `neg dx`; `and dl,cl` ->
+/// `and dx,cx`; `sub r8b,dl` -> `sub r8w,dx`; `lock cmpxchg [mask],r8b` ->
+/// `lock cmpxchg [mask],r8w`; `cmp cl,al` -> `cmp cx,ax`; `movzx eax,dl` ->
+/// `movzx eax,dx`; `lock or [mask],al` -> `lock or [mask],ax`.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMask {
+    /// The mask byte's offset in the image (`0x1F` at rest: the five
+    /// recording threads).
+    pub rva: usize,
+    pub init: Site,
+    pub release: Site,
+    pub claim_read: Site,
+    pub claim_swap: Site,
+}
+
+/// The title's twelve context track slots, which force async compute off
+/// once the recording threads outgrow them (the render thread's context and
+/// five threads' two each are eleven, so a sixth thread's second context is
+/// the twelfth; any more and the title turns async compute off). A `u8 ->
+/// u16` mask that raises the threads past five must widen this table too, or
+/// the title keeps async compute off. The facts here are the ones verified
+/// in the binary; the exact array of the twelve slots is not pinned to one
+/// static offset by reading the image alone — it is reached through the
+/// context records the title makes in `run_phases` (one 64-byte record per
+/// thread in `subrender_workers`, a second context per record when
+/// `async_compute_enabled` is 1), and its base needs live runtime tracing.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextTrack {
+    /// `g_rdev_async_compute_enabled_q`: the byte the layer's
+    /// `async_compute` switch turns off, and the title's gate
+    /// (`sub_1442478440`, called from the async-compute setup) turns on.
+    pub async_compute_enabled: usize,
+    /// The dword `count` writes the number of recording threads to, which
+    /// `run_phases` then reads as the number of `subrender_workers` records
+    /// (64 bytes each) it makes contexts for.
+    pub worker_count: usize,
+    /// The `subrender_workers` records themselves (64 bytes by thread).
+    pub workers: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -189,6 +256,13 @@ pub struct Subrender {
     /// is made; a context without one indexes with -1. The mask is a byte,
     /// so the recording threads are eight at most.
     pub context_slots: Site,
+    /// The one-byte slot mask and every instruction that touches it, for the
+    /// opt-in `u8 -> u16` extension (see [`ContextMask`]); not yet applied,
+    /// only described and diagnosed.
+    pub context_mask: ContextMask,
+    /// The twelve context track slots and the async-compute facts around
+    /// them (see [`ContextTrack`]); not yet widened.
+    pub context_track: ContextTrack,
     /// A texture's state record has two pointers per queue slot, five of
     /// each (`first_use_rec` at +0, `worker_xrec` at +0x28): the six
     /// instructions that address them by the slot, in this order: in
@@ -246,6 +320,27 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
+    context_mask: ContextMask {
+        // The mask byte itself, at rest 0x1F, in the title's .data (not a
+        // per-thread table, so `move_data` leaves it where it is).
+        rva: 0x75D_DB7C,
+        // `mov byte [mask], 0x1F` — the same instruction as `context_slots`.
+        init: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
+        // `lock or byte [mask], al` (after `shlx eax, 1, ecx`), the release.
+        release: Site { rva: 0x248_3ABF, old: &[0xF0, 0x08, 0x05, 0xB6, 0xA0, 0x15, 0x05] },
+        // `mov cl, [mask]`, the claim's load.
+        claim_read: Site { rva: 0x583_645C, old: &[0x8A, 0x0D, 0x1A, 0x77, 0xDA, 0x01] },
+        // `lock cmpxchg byte [mask], r8b`, the claim's atomic clear.
+        claim_swap: Site { rva: 0x583_6470, old: &[0xF0, 0x44, 0x0F, 0xB0, 0x05, 0x03, 0x77, 0xDA, 0x01] },
+    },
+    context_track: ContextTrack {
+        // `g_rdev_async_compute_enabled_q`: the byte `async_compute` writes.
+        async_compute_enabled: 0xA94_3959,
+        // `g_subrender_worker_count`, the dword `count` writes 5 (or more).
+        worker_count: 0x9C3_D660,
+        // `g_subrender_workers`, the 64-byte context records (five of them).
+        workers: 0x9C3_D670,
+    },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
         Site { rva: 0x4DB_D7E0, old: &[0x4D, 0x89, 0x64, 0xFD, 0x00] },
