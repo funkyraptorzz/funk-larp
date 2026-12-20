@@ -42,6 +42,8 @@ pub(crate) struct SerSupport {
     /// The adapter's PCI vendor id (`0x10de` NVIDIA, `0x1002` AMD), 0 where
     /// it could not be asked; informational only.
     pub(crate) vendor_id: u32,
+    /// Whether `LARP_SER` asked for SER (its parsed value), for a log line.
+    pub(crate) requested: bool,
     /// Why `enabled` is what it is, for a log line.
     pub(crate) reason: &'static str,
 }
@@ -75,6 +77,7 @@ pub(crate) fn classify(
             enabled: false,
             shader_model: FALLBACK_SHADER_MODEL,
             vendor_id,
+            requested,
             reason: "shader execution reordering: off (opt-in; LARP_SER=1 turns it on)",
         };
     }
@@ -83,6 +86,7 @@ pub(crate) fn classify(
             enabled: false,
             shader_model: FALLBACK_SHADER_MODEL,
             vendor_id,
+            requested,
             reason: "shader execution reordering: the device reports no shader model 6.9 (SER needs SM 6.9); SM 6.6 variants used",
         };
     }
@@ -91,6 +95,7 @@ pub(crate) fn classify(
             enabled: false,
             shader_model: FALLBACK_SHADER_MODEL,
             vendor_id,
+            requested,
             reason: "shader execution reordering: the device reports no DXR tier 1.1; SM 6.6 variants used",
         };
     }
@@ -98,6 +103,7 @@ pub(crate) fn classify(
         enabled: true,
         shader_model: highest_sm_raw,
         vendor_id,
+        requested,
         reason: "shader execution reordering: shader model 6.9 and DXR tier 1.1; coherence hints may be emitted",
     }
 }

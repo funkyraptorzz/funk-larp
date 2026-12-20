@@ -203,6 +203,11 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Shader Execution Reordering support, probed once when the device is
+    /// made ([`crate::ser::probe`]) so shader selection can query it without
+    /// re-probing ([`Host::ser_support`]).
+    #[allow(dead_code)]
+    ser_support: crate::ser::SerSupport,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3941,6 +3946,15 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         record_host_vendor(adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId));
         let vendor = host_vendor();
+        let ser_support = crate::ser::probe(&device);
+        tracing::info!(
+            enabled = ser_support.enabled,
+            shader_model = ser_support.shader_model,
+            vendor_id = format_args!("{:#06x}", ser_support.vendor_id),
+            requested = ser_support.requested,
+            reason = ser_support.reason,
+            "host device: shader execution reordering (SER)"
+        );
         larp_shader::emit::set_host_intel(is_intel());
         larp_shader::emit::set_host_amd(native && vendor == 0x1002);
         // The driver package's version, for a report of a device removal or a compiler
@@ -3994,6 +4008,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            ser_support,
         })
     }
 }
@@ -9023,6 +9038,22 @@ impl Host {
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
+    }
+
+    /// Shader Execution Reordering support, probed once when the device was
+    /// made ([`crate::ser::probe`]): `shader_model` is what the ray-query
+    /// `.dxil` variants are compiled as, and `enabled` whether SER coherence
+    /// hints may be emitted.
+    #[allow(dead_code)]
+    pub(crate) fn ser_support(&self) -> crate::ser::SerSupport {
+        self.ser_support
+    }
+
+    /// Whether SER coherence hints may be emitted on this device
+    /// ([`Host::ser_support`]).
+    #[allow(dead_code)]
+    pub(crate) fn ser_enabled(&self) -> bool {
+        self.ser_support.enabled
     }
 
     /// The host device as `ID3D12Device10` if it reports relaxed format
