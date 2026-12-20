@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 146] = [
+const RUNTIME_ONLY: [&str; 149] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -89,6 +89,12 @@ const RUNTIME_ONLY: [&str; 146] = [
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_BG_PREWARM",
     "LARP_BG_PREWARM_THREADS",
+    // Pipeline compilation worker counts: how many threads compile pipelines
+    // at the warm start and in-world, and the recovery mode. None reaches a
+    // pipeline's description.
+    "LARP_PIPELINE_WORKERS",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_PIPELINE_RECOVERY",
     "LARP_HEAP_AHEAD",
     "LARP_SHED_DXIL",
     "LARP_CATALOG_MMAP",
