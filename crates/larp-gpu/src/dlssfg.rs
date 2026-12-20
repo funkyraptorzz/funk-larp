@@ -2600,10 +2600,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
+        // Three-quarters running interval and one-quarter last step: damps
+        // single-frame spikes so pacing stays smooth across camera pans.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        p.interval = (p.interval * 3 + step) / 4;
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
