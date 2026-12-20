@@ -665,3 +665,149 @@ pub(crate) fn report(frames: f64) {
         text(&since(&SEEN, frames))
     );
 }
+
+/// The GPU translation of the guest's descriptor tables (FUNK 2 Tier 4.3):
+/// `shaders/replace/translate_tables.compute.hlsl` reads dirty records of the
+/// title's tables and writes host descriptor-heap slots in parallel, where the
+/// CPU today decodes, hashes and stages them ([`entries`], [`written`]). A page
+/// table maps a guest page to the host heap slot that holds its descriptor; the
+/// shader and the reference helper here share one math, which the tests pin.
+///
+/// Nothing dispatches the kernel yet: [`gpu_tables_enabled`] stays off until a
+/// live prelude compute dispatch checks it.
+
+/// The bytes of one dirty record in the input buffer: three dwords.
+pub(crate) const TABLE_ENTRY_BYTES: u32 = 12;
+
+/// The shift from a guest descriptor's byte address to its page number: guest
+/// pages are 4 KiB, the granularity of title memory by address (`t254`).
+pub(crate) const TABLE_PAGE_SHIFT: u32 = 12;
+
+/// The page table's size in dwords: 1 MiB entries, a 4 MiB buffer, which
+/// covers a 4 GiB guest address space (entry `p` maps guest page `p`).
+pub(crate) const TABLE_PAGE_TABLE_ENTRIES: u32 = 1 << 20;
+
+/// A page nothing maps: the page table's word for it, and what
+/// [`translate_entry`] turns into the caller's null slot.
+pub(crate) const TABLE_SLOT_INVALID: u32 = 0;
+
+/// One dirty guest descriptor the compute pass translates, laid out exactly as
+/// the shader reads it (three dwords, no padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableTranslateEntry {
+    /// The byte offset in the output descriptor table the translated slot is
+    /// stored to.
+    pub(crate) table_entry_offset: u32,
+    /// The guest virtual address of the descriptor, low then high 32 bits.
+    pub(crate) guest_va_lo: u32,
+    pub(crate) guest_va_hi: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<TableTranslateEntry>() == TABLE_ENTRY_BYTES as usize);
+    assert!(std::mem::align_of::<TableTranslateEntry>() == 4);
+    assert!(std::mem::offset_of!(TableTranslateEntry, table_entry_offset) == 0);
+    assert!(std::mem::offset_of!(TableTranslateEntry, guest_va_lo) == 4);
+    assert!(std::mem::offset_of!(TableTranslateEntry, guest_va_hi) == 8);
+};
+
+/// The guest page of a descriptor's guest virtual address, as the shader
+/// computes it: the whole 64-bit address shifted right [`TABLE_PAGE_SHIFT`].
+pub(crate) fn guest_va_page(lo: u32, hi: u32) -> u64 {
+    (u64::from(hi) << 32 | u64::from(lo)) >> TABLE_PAGE_SHIFT
+}
+
+/// The host descriptor-heap slot the compute pass writes for `entry`, the same
+/// math as `translate_tables.compute.hlsl`: the page's word in `page_table`, or
+/// `null_slot` for a page nothing maps (an address at or past the table, or the
+/// page's word [`TABLE_SLOT_INVALID`]). The caller passes the heap's null slot
+/// (`LARP_VIEW_HEAP_SIZE - 1`, `view_heap_layout.hlsli`'s `NULL_SLOT`).
+pub(crate) fn translate_entry(page_table: &[u32], entry: &TableTranslateEntry, null_slot: u32) -> u32 {
+    let page = guest_va_page(entry.guest_va_lo, entry.guest_va_hi);
+    let slot = if page < u64::from(TABLE_PAGE_TABLE_ENTRIES) {
+        page_table.get(page as usize).copied().unwrap_or(TABLE_SLOT_INVALID)
+    } else {
+        TABLE_SLOT_INVALID
+    };
+    if slot == TABLE_SLOT_INVALID {
+        null_slot
+    } else {
+        slot
+    }
+}
+
+/// Whether the GPU descriptor-table translation path is on (`LARP_GPU_TABLES`).
+/// The kernel is not wired to a live prelude dispatch yet, so the path is off
+/// by default and nothing checks this gate; the dispatch will read it when it
+/// lands.
+#[allow(dead_code)]
+pub(crate) fn gpu_tables_enabled() -> bool {
+    std::env::var_os("LARP_GPU_TABLES").is_some_and(|v| matches!(v.to_str(), Some("1" | "on" | "true")))
+}
+
+#[cfg(test)]
+mod gpu_tables_tests {
+    use super::*;
+
+    /// The struct is three dwords laid out as the shader reads them.
+    #[test]
+    fn entry_layout_matches_the_shader() {
+        assert_eq!(std::mem::size_of::<TableTranslateEntry>(), TABLE_ENTRY_BYTES as usize);
+        assert_eq!(std::mem::offset_of!(TableTranslateEntry, table_entry_offset), 0);
+        assert_eq!(std::mem::offset_of!(TableTranslateEntry, guest_va_lo), 4);
+        assert_eq!(std::mem::offset_of!(TableTranslateEntry, guest_va_hi), 8);
+    }
+
+    /// The page is the whole 64-bit address shifted right, below and at and
+    /// past 4 GiB.
+    #[test]
+    fn page_is_the_address_shifted_right() {
+        assert_eq!(guest_va_page(0, 0), 0);
+        assert_eq!(guest_va_page(0x1000, 0), 1);
+        assert_eq!(guest_va_page(0x1234, 0), 0x1234 >> 12);
+        assert_eq!(guest_va_page(0, 1), 1u64 << 20);
+        assert_eq!(guest_va_page(0x1000, 1), (1u64 << 20) + 1);
+        assert_eq!(guest_va_page(0, u32::MAX), (u32::MAX as u64) << 20);
+    }
+
+    /// A mapped page names the page's word in the table.
+    #[test]
+    fn translate_entry_reads_the_pages_word() {
+        let mut table = vec![0u32; 8];
+        table[3] = 0xABC;
+        table[5] = 0xDEF;
+        let at = |page: u32| TableTranslateEntry { table_entry_offset: 0, guest_va_lo: page << 12, guest_va_hi: 0 };
+        assert_eq!(translate_entry(&table, &at(3), 0xFFFF), 0xABC);
+        assert_eq!(translate_entry(&table, &at(5), 0xFFFF), 0xDEF);
+    }
+
+    /// A page whose word is the invalid sentinel, or an address past the table,
+    /// becomes the caller's null slot.
+    #[test]
+    fn translate_entry_nulls_an_unmapped_page() {
+        let null = 999_999;
+        let table = vec![0u32; 8];
+        let word_zero = TableTranslateEntry { table_entry_offset: 0, guest_va_lo: 2 << 12, guest_va_hi: 0 };
+        assert_eq!(translate_entry(&table, &word_zero, null), null);
+
+        // A guest address at or past 4 GiB: page >= 1 << 20, past the table.
+        let past = TableTranslateEntry { table_entry_offset: 0, guest_va_lo: 0, guest_va_hi: 1 };
+        assert_eq!(translate_entry(&table, &past, null), null);
+    }
+
+    /// The two installed heap sizes translate a mapped page identically and
+    /// differ only in the null slot an unmapped page becomes.
+    #[test]
+    fn translate_entry_matches_both_heap_variants() {
+        let mut table = vec![0u32; 16];
+        table[7] = 42;
+        let mapped = TableTranslateEntry { table_entry_offset: 0, guest_va_lo: 7 << 12, guest_va_hi: 0 };
+        assert_eq!(translate_entry(&table, &mapped, 1_000_000 - 1), 42);
+        assert_eq!(translate_entry(&table, &mapped, 2_097_152 - 1), 42);
+
+        let unmapped = TableTranslateEntry { table_entry_offset: 0, guest_va_lo: 0, guest_va_hi: 1 };
+        assert_eq!(translate_entry(&table, &unmapped, 1_000_000 - 1), 1_000_000 - 1);
+        assert_eq!(translate_entry(&table, &unmapped, 2_097_152 - 1), 2_097_152 - 1);
+    }
+}
