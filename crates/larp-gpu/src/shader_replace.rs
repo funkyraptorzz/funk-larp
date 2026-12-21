@@ -441,6 +441,16 @@ const RETIRED: &[&str] = &[
     "87df99711607dd60.compute",
     "915ed81ea580a276.compute",
     "43fc2af1f70920f1.pixel",
+    // Jack of Hearts nightclub NaN/Inf bloom explosion over bright neon strip lights
+    // (GatherRaymarchedLocalLightsClassified16; 2026-12-21 live 1v1 isolation).
+    "6697dff15287e544.compute",
+    // Post-v1.8.0 meshlet culling & foliage G-buffer replacements suspected in tree/bush/pole
+    // flashing & LOD pop-in (fall back to native translator, matching v1.8.0 behaviour).
+    "0452fc2d2e2fc4c3.compute",
+    "87bf9e3f2bf2f052.compute",
+    "9f017d9011377efa.compute",
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -1671,13 +1681,16 @@ mod tests {
             "87df99711607dd60.compute.dxil",
             "915ed81ea580a276.compute.dxil",
             "43fc2af1f70920f1.pixel.dxil",
+            "6697dff15287e544.compute.dxil",
+            "0452fc2d2e2fc4c3.compute.dxil",
+            "87bf9e3f2bf2f052.compute.dxil",
+            "9f017d9011377efa.compute.dxil",
+            "64ea0f3428db6a24.pixel.dxil",
+            "6539386abadf88c7.pixel.dxil",
         ] {
             assert!(super::retired(name), "{name} should be retired");
         }
         for active in [
-            "6697dff15287e544.compute.dxil",
-            "64ea0f3428db6a24.pixel.dxil",
-            "6539386abadf88c7.pixel.dxil",
             "43e24028d4a1faef.pixel.dxil",
             "2d0cace65bc05bb2.pixel.dxil",
             "0908c3a85098c08c.compute.dxil",
