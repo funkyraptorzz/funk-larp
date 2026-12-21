@@ -3518,9 +3518,11 @@ const WARM_BAD_FILE: &str = "warm-bad.txt";
 /// Slots of workers the guard knows ([`ACTIVE_JOBS`]); worker indices past
 /// it are not guarded (at most 32 are started, [`worker_count`]).
 const MAX_SLOTS: usize = 64;
-/// Crashes caught in one run before it ends anyway.
-const MAX_GUARD_REPLACEMENTS: u64 = 4;
-const GUARD_PAUSE_AT: u64 = MAX_GUARD_REPLACEMENTS - 1;
+/// Crashes caught in one run before it ends anyway. Raised from 4 to 24 so
+/// AMD `amdxc64.dll` compiler skips are recorded to `warm-bad.txt` without
+/// aborting startup after 5 hits (issue #14).
+const MAX_GUARD_REPLACEMENTS: u64 = 24;
+const GUARD_PAUSE_AT: u64 = 3;
 /// How long after a caught crash with pipelines in the making and none
 /// made the run is taken as stuck where the crash left the driver.
 const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
@@ -4271,7 +4273,38 @@ const AMD_RDNA2_FAULTING_SHADERS: &[&str] = &[
     "f8858586452e1ae7",
     "98b28a028bb1ab2a",
     "706c4f9cb0f4cbfd",
+    // Additional deterministic amdxc64.dll+0xd5ae70 faults from issue #14 v2.0.2 log (RX 6700 XT).
+    "2007e47e566d5ca3",
+    "72ffc690df101ebb",
+    "365a74ae25a02341",
+    "f606667fe7c6b893",
+    "228e926c4faac818",
 ];
+
+/// Explosion mesh shader that triggers AMD Windows driver TDR (`0x887A0005` /
+/// `0x887A0006`) on RDNA 3/4 GPUs (ported from larp-more-better v0.8.1).
+/// Skipped on native Windows AMD unless `LARP_AMD_LEAVE_OUT=off`.
+const AMD_EXPLOSION_MESH: &str = "06a8af4c912176a2";
+
+fn amd_explosion_mesh_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_AMD_LEAVE_OUT")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "none" | "false" | "no")
+        )
+    }) {
+        return false;
+    }
+    if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_amd()) {
+        return false;
+    }
+    shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_EXPLOSION_MESH))
+}
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
@@ -4302,6 +4335,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if amd_explosion_mesh_left_out(shaders) {
+        return Some("AMD Windows RDNA 3/4 explosion mesh TDR workaround (LARP_AMD_LEAVE_OUT=off keeps it)");
     }
     None
 }
