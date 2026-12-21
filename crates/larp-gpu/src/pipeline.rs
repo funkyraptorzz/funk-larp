@@ -457,7 +457,7 @@ impl Shader {
         timed(cell, || {
             let container = self.bytes_for_translation("PSO fallback")?;
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&container, quad, false);
+            let done = translate(&container, quad, use_lists());
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -523,8 +523,8 @@ impl Shader {
                 // reconcile back to the exact `lists = true` interface (0% impact on
                 // non-replaced shaders or existing replacements).
                 let has_replacement = crate::shader_replace::has(&self.hash, self.stage);
-                let mut done = translate(container, false, false);
-                if has_replacement && done.is_err() {
+                let mut done = translate(container, false, use_lists());
+                if has_replacement && done.is_err() && !use_lists() {
                     done = translate(container, false, true);
                 }
                 drop(zone);
@@ -703,7 +703,7 @@ impl Shader {
                 let container = self.bytes_for_translation("quad mask variant")?;
                 let container: &[u8] = &container;
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(container, true, false);
+                let done = translate(container, true, use_lists());
                 drop(zone);
                 match done {
                     Ok(mut t) => {
@@ -846,6 +846,24 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`), or with `lists` the one that reads every
 /// table constant view through the lists (`larp_shader::emit::translate_with_lists`).
+/// Whether to use the proven list-based constant-buffer path (`lists = true`)
+/// instead of Direct Root CBV promotion (`lists = false`). Defaults to `true`
+/// because Direct Root CBV promotion lacks runtime `d.end <= size` checks and
+/// falls back to the zero buffer, causing disappearing foliage/props/shadows
+/// and bloom spikes in v2.0.x. Set `LARP_DIRECT_CBV=1` to opt back in.
+fn use_lists() -> bool {
+    static USE_LISTS: OnceLock<bool> = OnceLock::new();
+    *USE_LISTS.get_or_init(|| {
+        let on = std::env::var("LARP_DIRECT_CBV")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("shaders: LARP_DIRECT_CBV=1 enabled (Direct Root CBV promotion active)");
+        }
+        !on
+    })
+}
+
 fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Translated, String> {
     let (host, programs, entry) = host_code(container, quad_masked, lists)?;
     // (only what can be let go needs to be found again)

@@ -76,11 +76,11 @@ const DXOP_UBFE: u64 = 52;
 const MAX_LOOP_LIVE_IN: usize = 48;
 /// The default number of instructions `DESCHOIST` may hoist out of one loop,
 /// raised for Ada/Blackwell (`LARP_DESCHOIST_MAX_HOIST` overrides it, clamped).
-const DEFAULT_MAX_HOIST_PER_LOOP: usize = 28;
+const DEFAULT_MAX_HOIST_PER_LOOP: usize = 16;
 /// The default uniform registers a loop's live-ins and hoists may come to
-/// (NVIDIA's Blackwell has 63; 56 leaves headroom on Ada). `LARP_DESCHOIST_MAX_UNIFORM`
+/// (restored to v1.8.0's conservative budget of 44). `LARP_DESCHOIST_MAX_UNIFORM`
 /// overrides it, clamped to the 63 the hardware has.
-const DEFAULT_MAX_LOOP_UNIFORM_REGS: usize = 56;
+const DEFAULT_MAX_LOOP_UNIFORM_REGS: usize = 44;
 /// Loops of this many instructions hoist only what feeds a handle, a size or
 /// a constant buffer row, and nothing where [`MEGA_LOOP_LIVE_IN`] values are
 /// live into them.
@@ -3209,9 +3209,9 @@ mod tests {
 
     #[test]
     fn deschoist_caps_default_to_the_blackwell_budget_and_clamp_the_override() {
-        // The raised defaults for Ada/Blackwell headroom.
-        assert_eq!(DEFAULT_MAX_LOOP_UNIFORM_REGS, 56);
-        assert_eq!(DEFAULT_MAX_HOIST_PER_LOOP, 28);
+        // Restored conservative v1.8.0 defaults.
+        assert_eq!(DEFAULT_MAX_LOOP_UNIFORM_REGS, 44);
+        assert_eq!(DEFAULT_MAX_HOIST_PER_LOOP, 16);
         // `MAX_LOOP_LIVE_IN` stays conservative so non-Blackwell VGPRs do not spill.
         assert_eq!(MAX_LOOP_LIVE_IN, 48);
         // The env override parser: missing/empty/bogus keeps the default; past-bound
@@ -3265,7 +3265,7 @@ mod tests {
             .iter()
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if m.dx_name(f) == "createHandleFromHeap"))
             .count();
-        assert_eq!(hoisted, 20, "all 20 invariant handles hoist under the raised default");
+        assert_eq!(hoisted, 16, "restored default caps hoisting at 16 invariant handles");
         m.write();
     }
 
