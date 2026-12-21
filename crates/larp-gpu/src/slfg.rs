@@ -83,21 +83,45 @@ macro_rules! once {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if crate::dlssfg::chosen() == crate::dlssfg::Generator::Mvfg {
+            return false;
+        }
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            tracing::info!("frame generation: Streamline (Skodar) backend asked for (LARP_FG_BACKEND)");
         }
         on || PREFERRED.load(Acquire)
     })
 }
 
-/// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
+/// `LARP_FG_BACKEND` names Streamline (`streamline`, `sl`, or `skodar`), as
 /// [`larp_core::switch::word`] reads it.
 fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
     // `auto`: `larp run` decides (`streamline_auto`, which calls [`prefer`]).
-    let backends = ["auto", "ngx", "streamline", "sl"];
+    let backends = [
+        "auto",
+        "ngx",
+        "native",
+        "dlss_ngx",
+        "0",
+        "off",
+        "false",
+        "no",
+        "xess",
+        "fsr",
+        "mvfg",
+        "streamline",
+        "sl",
+        "skodar",
+    ];
     let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
-    matches!(backend, Some("streamline" | "sl"))
+    if backend == Some("skodar") {
+        once!(
+            info,
+            "frame generation: LARP_FG_BACKEND=skodar aliases the unified Streamline DLSS-G backend"
+        );
+    }
+    matches!(backend, Some("streamline" | "sl" | "skodar"))
 }
 
 /// [`prefer`] was called.
