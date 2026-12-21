@@ -1446,14 +1446,15 @@ fn in_structure_memory(at: u64) -> bool {
 
 /// Whether a dispatch that would trace structures nothing has built is dropped rather than
 /// run: an unbuilt top level ([`structure`]), or walks of the console's structures
-/// ([`walks_unbuilt`]). Off on every card: it runs over the empty top level.
-/// `LARP_SKIP_UNBUILT_RT=1` (or `on`) turns the drop on. On AMD's driver such a trace was
+/// ([`walks_unbuilt`]). Default on for native Windows AMD, overridden by
+/// `LARP_SKIP_UNBUILT_RT=0|1` (or `off|on`). On AMD's driver such a trace was
 /// seen not to end (the device removed, 0x887A0006, in the first frames of the world after
 /// the driver's cache was made again), which is what the switch is for.
 fn skip_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = skip_unbuilt_on(std::env::var("LARP_SKIP_UNBUILT_RT").ok().as_deref());
+        let native_amd = crate::host::is_amd_vendor() && !crate::host::on_wine();
+        let on = skip_unbuilt_on(std::env::var("LARP_SKIP_UNBUILT_RT").ok().as_deref(), native_amd);
         if on {
             tracing::info!("host ray tracing: dispatches over structures not built are dropped (LARP_SKIP_UNBUILT_RT)");
         }
@@ -1461,18 +1462,24 @@ fn skip_unbuilt() -> bool {
     })
 }
 
-fn skip_unbuilt_on(asked: Option<&str>) -> bool {
-    asked.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+fn skip_unbuilt_on(asked: Option<&str>, native_amd: bool) -> bool {
+    match asked.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
+        _ => native_amd,
+    }
 }
 
 #[test]
-fn unbuilt_structures_are_skipped_only_when_asked() {
-    assert!(!skip_unbuilt_on(None));
-    assert!(skip_unbuilt_on(Some("1")));
-    assert!(skip_unbuilt_on(Some(" ON ")));
-    assert!(!skip_unbuilt_on(Some("0")));
-    assert!(!skip_unbuilt_on(Some("off")));
-    assert!(!skip_unbuilt_on(Some("other")));
+fn unbuilt_structures_are_skipped_by_default_only_on_native_amd() {
+    for amd in [false, true] {
+        assert_eq!(skip_unbuilt_on(None, amd), amd);
+        assert_eq!(skip_unbuilt_on(Some("other"), amd), amd);
+        assert!(skip_unbuilt_on(Some("1"), amd));
+        assert!(skip_unbuilt_on(Some(" ON "), amd));
+        assert!(!skip_unbuilt_on(Some("0"), amd));
+        assert!(!skip_unbuilt_on(Some(" Off "), amd));
+    }
 }
 
 /// A dispatch of program `hash` dropped by [`skip_unbuilt`]: said once a program.

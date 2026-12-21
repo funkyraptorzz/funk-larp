@@ -349,6 +349,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    pub(super) coherent_views: bool,
+    pub(super) bvh_fences: bool,
     /// The pixel stage of a quad-mask variant (`lower.rs` `QUAD_MASK`): it
     /// kills by the mask and never gets early depth.
     pub quad_mask: bool,
@@ -446,6 +448,8 @@ impl Shader {
             nvapi_handles: None,
             flags: 0,
             ordered_views: false,
+            coherent_views: false,
+            bvh_fences: false,
             quad_mask: false,
             console_late_only: false,
             threads: None,
@@ -747,6 +751,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        // Match the globally coherent flag in dx.resources for root and heap UAVs.
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
@@ -1059,6 +1065,12 @@ impl Shader {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
+                let coherent = if self.coherent_views {
+                    let yes = self.m.bool(true);
+                    self.m.md_value(yes)
+                } else {
+                    no
+                };
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,
@@ -1071,7 +1083,7 @@ impl Shader {
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
+                        Some(coherent),
                         Some(no),
                         Some(no),
                         None,
@@ -1452,6 +1464,30 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    #[test]
+    fn coherent_views_make_root_and_heap_uavs_globally_coherent() {
+        let emit = |enabled| {
+            super::recording(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([1024, 1, 1]);
+                s.coherent_views = enabled;
+                let b = s.entry;
+                s.root_uav_handle(0);
+                s.root_srv_handle(0);
+                let slot = s.m.i32(7);
+                s.heap_handle(b, slot, false, false, (0x100a, 0x405));
+                s.m.terminate(b, Term::Ret);
+                s.finish()
+            })
+        };
+        let (off, off_ops) = emit(false);
+        let (on, on_ops) = emit(true);
+        assert_ne!(off, on);
+        let handles = |ops: &[String]| ops.iter().filter(|op| op.starts_with("handle ")).cloned().collect::<Vec<_>>();
+        assert_eq!(handles(&off_ops), ["handle 0x100b 0x0", "handle 0xb 0x0", "handle 0x100a 0x405"]);
+        assert_eq!(handles(&on_ops), ["handle 0x500b 0x0", "handle 0xb 0x0", "handle 0x500a 0x405"]);
+    }
 
     /// `heap_handle_with_first_lane` scalarizes non-constant, uniform
     /// pixel-shader heap indices with `WAVE_OPS` when enabled, while leaving

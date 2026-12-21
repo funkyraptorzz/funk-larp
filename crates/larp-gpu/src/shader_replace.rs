@@ -275,12 +275,22 @@ struct Interface {
 // #20: this deferred building shader writes the G-buffer and motion vectors.
 // Its replacement has no quad-mask variant, so masked draws cover whole quads.
 // Keep lookup and application consistent so the translator can build both variants.
-fn needs_quad_translation(hash: &str, stage: &str, native_rdna4: impl FnOnce() -> bool) -> bool {
-    hash == "43e24028d4a1faef" && stage == "pixel" && native_rdna4()
+fn needs_quad_translation(hash: &str, stage: &str, affected: impl FnOnce() -> bool) -> bool {
+    hash == "43e24028d4a1faef" && stage == "pixel" && affected()
+}
+
+// Issue 14 also logged whole-quad draws on the RX 6700 XT (1002:73df).
+fn quad_fallback_adapter(native_amd: bool, device: u32) -> bool {
+    native_amd && (device == 0x73df || device & 0xff00 == 0x7500)
 }
 
 #[test]
-fn deferred_quad_fallback_is_native_rdna4_only() {
+fn deferred_quad_fallback_covers_reported_native_amd_adapters() {
+    for device in [0x73df, 0x7550, 0x7590] {
+        assert!(quad_fallback_adapter(true, device));
+        assert!(!quad_fallback_adapter(false, device));
+    }
+    assert!(!quad_fallback_adapter(true, 0x73bf));
     let hash = "43e24028d4a1faef";
     assert!(needs_quad_translation(hash, "pixel", || true));
     assert!(!needs_quad_translation(hash, "pixel", || false));
@@ -290,7 +300,7 @@ fn deferred_quad_fallback_is_native_rdna4_only() {
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     if needs_quad_translation(hash, stage, || {
-        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd_rdna4())
+        crate::host::host().is_some_and(|h| quad_fallback_adapter(!crate::host::on_wine() && h.is_amd(), h.device_id()))
     }) {
         return None;
     }

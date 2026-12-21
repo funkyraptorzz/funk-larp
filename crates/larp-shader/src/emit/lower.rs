@@ -3715,6 +3715,33 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Keep required lane widths and implicit wave64 LDS communication intact.
+fn compute_wave(required: Option<u32>, amd: bool, wave64: bool, lds: u32) -> Option<u32> {
+    required.or_else(|| (amd && (!wave64 || lds == 0)).then_some(32))
+}
+
+fn needs_builder_fence(enabled: bool, name: &str) -> bool {
+    enabled && (name.starts_with("buffer_atomic_") || name.starts_with("global_atomic_"))
+}
+
+#[test]
+fn builder_fences_only_precede_publication_atomics() {
+    assert!(needs_builder_fence(true, "buffer_atomic_add"));
+    assert!(needs_builder_fence(true, "global_atomic_cmpswap"));
+    assert!(!needs_builder_fence(false, "buffer_atomic_add"));
+    assert!(!needs_builder_fence(true, "buffer_store_dword"));
+    assert!(!needs_builder_fence(true, "ds_add_u32"));
+}
+
+#[test]
+fn amd_compute_wave_preserves_lane_and_lds_requirements() {
+    assert_eq!(compute_wave(None, true, true, 0), Some(32));
+    assert_eq!(compute_wave(None, true, false, 128), Some(32));
+    assert_eq!(compute_wave(None, true, true, 128), None);
+    assert_eq!(compute_wave(Some(64), true, true, 0), Some(64));
+    assert_eq!(compute_wave(None, false, false, 0), None);
+}
+
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made, in a pixel program
 /// ([`super::shader::Shader::heap_handle`]): on by default on AMD hosts under Windows, else
@@ -4279,6 +4306,15 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        if host_is_amd() && x.native.stage == HwStage::Cs {
+            // A group can span two CUs with separate vector caches on RDNA.
+            let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
+            s.bvh_fences = crate::spill::is_spilled(x.native);
+            s.coherent_views = s.bvh_fences
+                || (insts().any(|i| i.name() == "s_barrier")
+                    && insts().any(|i| memory(i) && i.name().contains("load"))
+                    && insts().any(|i| memory(i) && (i.name().contains("store") || i.name().contains("atomic"))));
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -4489,9 +4525,8 @@ impl<'a> Lower<'a> {
                 scan = Some((s.lds_dwords, width, blocks));
                 s.lds_dwords += group.next_multiple_of(width);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
-            }
+            let required = (console_lanes || one_wave && s.lds_dwords > 0).then_some(wave);
+            s.wave_size = compute_wave(required, host_is_amd(), x.native.wave64, s.lds_dwords);
         }
         let mut no_barrier = HashSet::new();
         let mut mesh_dynamic = None;
@@ -9682,6 +9717,11 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        if needs_builder_fence(self.s.bvh_fences, name) {
+            // Publish prior builder writes before the atomic, without a group rendezvous.
+            let mode = self.s.m.i32(2);
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
         }
         if let Some(live) = live {
             let r = match &inst.fields {
