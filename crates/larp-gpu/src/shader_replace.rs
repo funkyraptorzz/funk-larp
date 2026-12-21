@@ -272,7 +272,28 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+// #20: this deferred building shader writes the G-buffer and motion vectors.
+// Its replacement has no quad-mask variant, so masked draws cover whole quads.
+// Keep lookup and application consistent so the translator can build both variants.
+fn needs_quad_translation(hash: &str, stage: &str, native_rdna4: impl FnOnce() -> bool) -> bool {
+    hash == "43e24028d4a1faef" && stage == "pixel" && native_rdna4()
+}
+
+#[test]
+fn deferred_quad_fallback_is_native_rdna4_only() {
+    let hash = "43e24028d4a1faef";
+    assert!(needs_quad_translation(hash, "pixel", || true));
+    assert!(!needs_quad_translation(hash, "pixel", || false));
+    assert!(!needs_quad_translation(hash, "compute", || true));
+    assert!(!needs_quad_translation("1cd9bc634417a981", "pixel", || true));
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if needs_quad_translation(hash, stage, || {
+        !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd_rdna4())
+    }) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
