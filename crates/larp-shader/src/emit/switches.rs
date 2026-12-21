@@ -7,23 +7,28 @@
 
 use std::sync::OnceLock;
 
-/// Parses a boolean env flag with a configurable default (`true` unless set
-/// to `"0"`, `"off"`, `"false"`, or `"no"`).
-fn env_bool(name: &str, default: bool) -> bool {
+/// Parses an optional boolean env flag (`None` when unset or empty).
+fn env_bool_override(name: &str) -> Option<bool> {
     match std::env::var(name) {
         Ok(v) => {
             let s = v.trim();
             if s.is_empty() {
-                default
+                None
             } else {
-                !(s == "0"
+                Some(!(s == "0"
                     || s.eq_ignore_ascii_case("off")
                     || s.eq_ignore_ascii_case("false")
-                    || s.eq_ignore_ascii_case("no"))
+                    || s.eq_ignore_ascii_case("no")))
             }
         }
-        Err(_) => default,
+        Err(_) => None,
     }
+}
+
+/// Parses a boolean env flag with a configurable default (`true` unless set
+/// to `"0"`, `"off"`, `"false"`, or `"no"`).
+fn env_bool(name: &str, default: bool) -> bool {
+    env_bool_override(name).unwrap_or(default)
 }
 
 /// Bitmask controlling safe NVIDIA Blackwell / RDNA-matched float
@@ -92,17 +97,23 @@ pub fn fast_float() -> u32 {
 
 /// Guard fault-slot address math (`place`) inside the missing-page branch and
 /// use power-of-two masking instead of 13-op `URem(page, 4095)`
-/// (`LARP_MEMORY_FAST_FAULT`, default ON).
+/// (`LARP_MEMORY_FAST_FAULT`, default ON on NVIDIA/Intel/Wine, OFF on Windows AMD
+/// to match larp-more-better v0.8.1).
 pub fn memory_fast_fault() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_bool("LARP_MEMORY_FAST_FAULT", true))
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| env_bool_override("LARP_MEMORY_FAST_FAULT"))
+        .unwrap_or(!super::lower::host_is_amd())
 }
 
 /// Skip per-corner second-page checks on BVH nodes/triangles that always stay
-/// within a single 64 KiB page (`LARP_BVH_SAME_PAGE`, default ON).
+/// within a single 64 KiB page (`LARP_BVH_SAME_PAGE`, default ON on
+/// NVIDIA/Intel/Wine, OFF on Windows AMD to match larp-more-better v0.8.1).
 pub fn bvh_same_page() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_bool("LARP_BVH_SAME_PAGE", true))
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| env_bool_override("LARP_BVH_SAME_PAGE"))
+        .unwrap_or(!super::lower::host_is_amd())
 }
 
 /// Coalesce divergent guest global/BVH memory lookups over uniform page slots
@@ -114,26 +125,35 @@ pub fn memory_waterfall() -> bool {
 }
 
 /// Issue 16-byte aligned BVH node loads and 4×16B triangle node batches
-/// (`LARP_BVH_VEC16`, default ON, decoupled from `LARP_MEMORY_WATERFALL`).
+/// (`LARP_BVH_VEC16`, default ON on NVIDIA/Intel/Wine, OFF on Windows AMD to
+/// match larp-more-better v0.8.1; decoupled from `LARP_MEMORY_WATERFALL`).
 pub fn bvh_vec16() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_bool("LARP_BVH_VEC16", true))
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| env_bool_override("LARP_BVH_VEC16"))
+        .unwrap_or(!super::lower::host_is_amd())
 }
 
 /// Lower single-site `s_sendmsg(GS_ALLOC_REQ)` mesh shaders with dynamic
 /// `setMeshOutputCounts` and dynamic primitive culling
-/// (`LARP_MESH_DYNAMIC_COUNTS`, default ON).
+/// (`LARP_MESH_DYNAMIC_COUNTS`, default ON on NVIDIA/Intel/Wine, OFF on Windows
+/// AMD to match larp-more-better v0.8.1).
 pub fn mesh_dynamic_counts() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_bool("LARP_MESH_DYNAMIC_COUNTS", true))
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| env_bool_override("LARP_MESH_DYNAMIC_COUNTS"))
+        .unwrap_or(!super::lower::host_is_amd())
 }
 
 /// Enable CFG trampoline threading, single-pred block fusion, and >256-block
 /// cheap-reuse live-range capping in `bitcode::opt` (`LARP_OPT_CFG_MERGE`,
-/// default ON).
+/// default ON on NVIDIA/Intel/Wine, OFF on Windows AMD to avoid `amdxc64.dll`
+/// compiler crashes and match larp-more-better v0.8.1).
 pub fn opt_cfg_merge() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_bool("LARP_OPT_CFG_MERGE", true))
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| env_bool_override("LARP_OPT_CFG_MERGE"))
+        .unwrap_or(!super::lower::host_is_amd())
 }
 
 /// Declare `ForceEarlyDepthStencil` for a pixel program the console tests
