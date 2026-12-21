@@ -1622,15 +1622,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    let here = claim(p, guarded_title_wait());
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
-        // its maker under the same lock): it runs below normal, this thread
-        // does not, so it is raised for as long as it makes it.
+        // Boost the maker if a worker has already taken the request.
         boost_maker(p);
         let (lock, done) = &DONE;
         let mut said = Duration::from_secs(5);
@@ -1845,12 +1843,10 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
-fn claim(p: &Pending) -> bool {
-    // A graphics pipeline on native Windows AMD with the driver's compiler
-    // guard active is made by a guarded worker, never by the title thread
-    // that waited for it: `amdxc64.dll` crashes on whichever thread calls
-    // `Create*PipelineState`, and the guard parks only workers.
-    if !p.computes() && guarded_title_wait() {
+fn claim(p: &Pending, guarded: bool) -> bool {
+    // Both compute and graphics PSOs can fault in amdxc64.dll on the
+    // calling thread. Only workers register a guard slot.
+    if guarded {
         return false;
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1862,7 +1858,7 @@ fn claim(p: &Pending) -> bool {
     true
 }
 
-/// Whether a title thread leaves a graphics pipeline's compile to a worker
+/// Whether a title thread leaves the pipeline's compile to a worker
 /// ([`claim`] refuses) so the driver's compiler guard covers it.
 fn guarded_title_wait() -> bool {
     is_windows_amd() && GUARD_ACTIVE.load(Ordering::Acquire)
@@ -5057,6 +5053,22 @@ mod tests {
         assert!(none.is_none());
         assert_eq!(bulk.queue_state.load(Ordering::Relaxed), QUEUED);
         assert_eq!(drained(&mut queue.lock().unwrap()), ["bulk"]);
+    }
+
+    #[test]
+    fn guarded_title_leaves_compute_and_graphics_requests_for_workers() {
+        for stage in ["compute", "vertex"] {
+            let mut queue = Queue::new();
+            let p = pending(stage, "requested");
+            queue.push(&p, REQUESTED);
+            assert!(!claim(&p, true));
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+
+            let other = pending(stage, "inline");
+            queue.push(&other, REQUESTED);
+            assert!(claim(&other, false));
+            assert!(queue.pop(0).is_none());
+        }
     }
 
     #[test]
