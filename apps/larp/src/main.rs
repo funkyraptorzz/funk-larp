@@ -43,6 +43,7 @@ mod subrender;
 mod tdr_cmd;
 mod timecycle;
 mod translate;
+mod viper_link;
 mod weather;
 mod ziplogs;
 

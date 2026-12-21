@@ -39,9 +39,21 @@ pub fn run(
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
-    let original_hash = prepared.original_hash.clone();
-    let hash = prepared.original_hash.to_hex();
+    // Kit integration. Keep the image cache keyed by the actual linked bytes.
+    let linked = crate::viper_link::link(&cfg, exe, &original)?;
+    if let Some(link) = &linked {
+        println!(
+            "benchmark mod {} via {} (created={}, key={})",
+            link.mod_dll.display(),
+            link.copy.display(),
+            link.made,
+            link.key
+        );
+    }
+    let prepared = larp_loader::prepare(linked.as_ref().map_or(original.as_slice(), |l| l.bytes.as_slice()))?;
+    drop(linked);
+    let original_hash = blake3::hash(&original);
+    let hash = original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
