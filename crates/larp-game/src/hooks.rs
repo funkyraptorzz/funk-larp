@@ -2476,3 +2476,35 @@ mod tests {
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
 }
+
+/// The render producer skips a barrier or job if its 128-slot ring is full.
+/// Both sites hold the lock in RBX and reload the count after the branch.
+pub struct PhaseQueue {
+    pub lock: usize,
+    pub unlock: usize,
+    pub queued: usize,
+    pub checks: [(usize, [u8; 17]); 2],
+}
+
+pub fn phase_queue(hash: &str) -> Option<PhaseQueue> {
+    hash.eq_ignore_ascii_case("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").then_some(PhaseQueue {
+        lock: 0x4E9_B640,
+        unlock: 0x4E9_B630,
+        queued: 0x9C3_BE50,
+        checks: [
+            (0x43C_3B46, [0x8B, 0x05, 0x04, 0x83, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00]),
+            (0x43C_3C7C, [0x8B, 0x05, 0xCE, 0x81, 0x87, 0x05, 0x3D, 0x80, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xA5, 0x03, 0x00, 0x00]),
+        ],
+    })
+}
+
+#[test]
+fn phase_pushes_check_the_same_128_entry_ring() {
+    assert!(phase_queue("unknown").is_none());
+    let queue = phase_queue(HOOKS[0].blake3).unwrap();
+    for (rva, bytes) in queue.checks {
+        let displacement = u32::from_le_bytes(bytes[2..6].try_into().unwrap());
+        assert_eq!(rva + 6 + displacement as usize, queue.queued);
+        assert_eq!(&bytes[6..13], &[0x3D, 128, 0, 0, 0, 0x0F, 0x84]);
+    }
+}

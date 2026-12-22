@@ -519,7 +519,7 @@ mod sampler {
     }
 
     /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    const GENERATED: [u8; 3] = super::super::ACCENT;
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -772,12 +772,15 @@ mod sampler {
             let bars = samples
                 .into_iter()
                 .map(|ms| {
-                    let tone = if ms > threshold { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > threshold * 2.0 { Tone::Rgb([241, 138, 152]) } else if ms > threshold { Tone::Fixed } else { Tone::Value };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
             rows.push(Row {
-                band: Band::Bars(bars),
+                band: Band::Bars {
+                    samples: bars,
+                    grid: [60.0, 30.0].map(|fps| (1000.0 / fps / top * 255.0) as u8),
+                },
                 spans: Vec::new(),
             });
             // The last minute's frames: the slowest hundredth and the

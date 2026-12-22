@@ -155,7 +155,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        shade(&mut canvas.px, canvas.w, |_| super::panels::opacity());
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
@@ -180,13 +180,19 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
         }
         let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
         for (x, p) in row.chunks_exact_mut(4).enumerate() {
+            let dx = x.abs_diff(rows / 5);
+            let dy = y.abs_diff(rows / 2);
+            let frame = x == 0 || y == 0 || x + 1 == w as usize || y + 1 == rows;
+            let accent = y <= 2 || dx * dx + dy * dy <= (rows / 13).max(1).pow(2);
             let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
             let a = f32::from(p[3]) / 255.0;
             let under = s * (1.0 - a);
             for i in 0..3 {
                 let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
                 let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                let at = top + (bottom - top) * fy;
+                let at = if frame { f32::from(super::BORDER[i]) }
+                    else if accent { f32::from(super::ACCENT[i]) }
+                    else { top + (bottom - top) * fy };
                 p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
             }
             p[3] = ((a + under) * 255.0).round() as u8;

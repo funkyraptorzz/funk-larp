@@ -2748,7 +2748,8 @@ fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Pa
     let lbl_loaded = lookup("overlay.pipelines_loaded").unwrap_or("Loaded");
     let lbl_skipped = lookup("overlay.pipelines_skipped").unwrap_or("Skipped");
     let lbl_new = lookup("overlay.pipelines_new").unwrap_or("New");
-    let count = format!("{made} / {of}");
+    let percent = made.saturating_mul(100).checked_div(of).unwrap_or(100).min(100);
+    let count = format!("{percent}%  {made} / {of}");
     let detail = format!(
         "{lbl_loaded} {}  {lbl_skipped} {}  {lbl_new} {}",
         counts.loaded, counts.skipped, counts.new,
@@ -2762,17 +2763,17 @@ fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Pa
         columns,
         rows: vec![
             Row {
-                band: Band::Plain,
+                band: Band::Title,
                 spans: vec![
                     Span { column: 0, text: title.into(), tone: Tone::Text },
-                    Span { column: columns - count_w, text: count, tone: Tone::Value },
+                    Span { column: columns - count_w, text: count, tone: Tone::Heading },
                 ],
             },
             Row {
                 band: Band::Plain,
-                spans: vec![Span { column: 0, text: detail, tone: Tone::Text }],
+                spans: vec![Span { column: 0, text: detail, tone: Tone::Dim }],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Meter { parts: vec![(filled, crate::overlay::ACCENT)], mark: None, thick: 7 }, spans: Vec::new() },
         ],
     }
     .fit(columns)
@@ -5180,7 +5181,7 @@ mod tests {
         ] {
             let panel = progress_panel(51000, 82000, counts);
             assert_eq!(panel.rows[0].spans[0].text, title);
-            assert_eq!(panel.rows[0].spans[1].text, "51000 / 82000");
+            assert_eq!(panel.rows[0].spans[1].text, "62%  51000 / 82000");
             let detail = &panel.rows[1].spans[0].text;
             assert!(detail.contains(&format!("{lbl_loaded} {}", counts.loaded)));
             assert!(detail.contains(&format!("{lbl_skipped} {}", counts.skipped)));

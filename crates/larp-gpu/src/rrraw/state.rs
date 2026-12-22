@@ -961,7 +961,15 @@ pub(crate) fn boot_surfaces() -> bool {
 }
 
 pub(crate) fn boot_frame() -> Option<BootFrame> {
-    boot_mode().then(|| beer().frame(crate::queue::presented() + 1, boot_knobs()))
+    boot_mode().then(|| {
+        let mut knobs = boot_knobs();
+        // Beer owns the surface guides. Keep the legacy token defaults independent.
+        static MOTION: OnceLock<bool> = OnceLock::new();
+        knobs.specmv = knobs.guides && *MOTION.get_or_init(|| {
+            std::env::var("LARP_RR_RAW_SPECMV").ok().as_deref().and_then(parse_switch).unwrap_or(true)
+        });
+        beer().frame(crate::queue::presented() + 1, knobs)
+    })
 }
 
 pub(crate) fn boot_generation() -> u64 {

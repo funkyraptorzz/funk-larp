@@ -24,20 +24,6 @@ pub(crate) fn prepare() -> Result<(), &'static str> {
 }
 
 /// The inputs must be compute-readable. The R16_FLOAT output goes from its read state to UAV and back.
-pub(crate) fn record(
-    list: &HostList,
-    trace: &Matched,
-    depth: &ID3D12Resource,
-    normals: &ID3D12Resource,
-    output: &ID3D12Resource,
-    render: [u32; 2],
-    jitter: [f32; 2],
-    serial: u16,
-) -> Result<(), &'static str> {
-    plan(trace, depth, normals, output, render, jitter, serial)?.record(list);
-    Ok(())
-}
-
 pub(crate) struct Plan<'a> {
     pass: Prepared<'a, 6, 2, 20>,
     mismatch: MismatchSlot<'static>,

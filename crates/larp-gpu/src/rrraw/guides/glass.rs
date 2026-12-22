@@ -59,19 +59,6 @@ pub(super) fn clear() {
 }
 
 /// Writes the glass guides in place and returns reflector depth. The enabled RGBA16_FLOAT diffuse albedo enters and leaves in NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE.
-pub(crate) fn record(
-    list: &HostList,
-    inputs: Inputs<'_>,
-    targets: Targets<'_>,
-    render: [u32; 2],
-    camera: &Camera,
-) -> Result<ID3D12Resource, &'static str> {
-    let bindings = bindings(inputs, targets, render, camera, darken_albedo())?;
-    let reflector = output(render)?;
-    bindings.plan_into(&reflector)?.record(list);
-    Ok(reflector)
-}
-
 pub(crate) fn output(render: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
     REFLECTOR.acquire(render, REFLECTOR_FORMAT)
 }

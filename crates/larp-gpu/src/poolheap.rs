@@ -496,7 +496,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let heaps_n = if one_heap { 1 } else { 3 };
     let items: Vec<PackItem> =
         ones.iter().map(|o| PackItem { size: o.size, alignment: o.alignment, heap: o.heap, key: o.address }).collect();
-    let (offsets, placed, greedy_held) = pack_alias_heaps(&items, &allow, heaps_n);
+    let (_, placed, greedy_held) = pack_alias_heaps(&items, &allow, heaps_n);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -504,13 +504,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
+    let (chunks, locations) = split_heaps(placed, &items);
+    for (n, (class, there)) in chunks.iter().enumerate() {
         let (size, alignment) = heap_extent(there, &items);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
+            Flags: flags[*class],
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -550,7 +551,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: locations[i].0, offset: locations[i].1, desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
 }
@@ -700,6 +701,57 @@ fn heap_extent(there: &[(u64, u64, usize)], items: &[PackItem]) -> (u64, u64) {
     let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
     let alignment = there.iter().map(|p| items[p.2].alignment).max().unwrap_or(PAGE as u64);
     (top.next_multiple_of(alignment), alignment)
+}
+
+type HeapMembers = Vec<(u64, u64, usize)>;
+
+/// Split only between disjoint runs. A connected alias group may exceed the cap.
+/// Moving every member by a multiple of the largest D3D12 alignment preserves
+/// both its alignment and the exact offsets shared with its neighbours.
+fn split_heaps(mut classes: Vec<HeapMembers>, items: &[PackItem]) -> (Vec<(usize, HeapMembers)>, Vec<(usize, u64)>) {
+    const LIMIT: u64 = 512 << 20;
+    let mut chunks = Vec::new();
+    let mut locations = vec![(0, 0); items.len()];
+    for (class, members) in classes.iter_mut().enumerate() {
+        members.sort_unstable();
+        let mut rest = members.as_slice();
+        let mut top = 0;
+        while let Some(&(start, mut end, first)) = rest.first() {
+            let mut alignment = items[first].alignment.max(PAGE as u64);
+            let mut len = 1;
+            for &(from, to, i) in &rest[1..] {
+                if from >= end { break; }
+                alignment = alignment.max(items[i].alignment);
+                end = end.max(to);
+                len += 1;
+            }
+            let shift = start % alignment;
+            let mut at = u64::saturating_sub(top, shift).next_multiple_of(alignment) + shift;
+            if top == 0 || at + (end - start) > LIMIT {
+                chunks.push((class, Vec::new()));
+                at = shift;
+            }
+            let heap = chunks.len() - 1;
+            for &(from, to, i) in &rest[..len] {
+                locations[i] = (heap, from - start + at);
+                chunks[heap].1.push((from - start + at, to - start + at, i));
+            }
+            top = at + (end - start);
+            rest = &rest[len..];
+        }
+    }
+    (chunks, locations)
+}
+
+#[test]
+fn split_preserves_alias_offsets_alignment_and_heap_class() {
+    let mb = 1 << 20;
+    let items = [1, 1, 4, 1].map(|a| PackItem { size: mb, alignment: a * mb, heap: 1, key: 0 });
+    let placed = vec![vec![], vec![(0, 509*mb, 0), (512*mb, 530*mb, 2), (509*mb, 514*mb, 1), (529*mb, 540*mb, 3)]];
+    let (chunks, locations) = split_heaps(placed, &items);
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks.iter().all(|(class, _)| *class == 1));
+    assert_eq!(locations, [(0, 0), (1, mb), (1, 4*mb), (1, 21*mb)]);
 }
 
 /// One placement of `items` in `order`, each at an offset of 0 or the end of

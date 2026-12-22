@@ -120,6 +120,7 @@ impl TitleView {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn of_copy(copy: Arc<HostTexture>, kind: Kind) -> Self {
         Self {
             copy,
@@ -381,6 +382,7 @@ pub(crate) struct Access<'a> {
 }
 
 impl Access<'_> {
+    #[cfg(test)]
     pub(crate) fn transitions(&self) -> usize {
         self.back.len()
     }
@@ -432,7 +434,6 @@ pub(crate) fn access<'a>(
     list: &'a HostList,
     requests: &[Request<'_>],
 ) -> Result<Access<'a>, &'static str> {
-    list.list.flush();
     let pairs = planned(list, requests)?;
     Ok(entered(list, pairs))
 }
@@ -538,6 +539,7 @@ pub(in crate::rrraw) fn ordered_layout0(list: &HostList, copy: &Arc<HostTexture>
     list.ordered_layout0(copy, prefix)
 }
 
+#[cfg(test)]
 pub(crate) fn submitted<T>(key: FrameKey, layouts: Arc<PrefixLayouts>, run: impl FnOnce() -> T) -> T {
     let previous_key = SUBMITTED.replace(Some(key));
     let previous_layouts = PREFIX_LAYOUTS.replace(Some(layouts));
@@ -547,12 +549,14 @@ pub(crate) fn submitted<T>(key: FrameKey, layouts: Arc<PrefixLayouts>, run: impl
     result
 }
 
+#[cfg(test)]
 pub(crate) fn prefix_views(frame: FrameKey) -> PrefixLayouts {
     let frames = frames();
     let Some((_, held)) = frames.iter().find(|(key, _)| *key == frame) else { return Vec::new() };
     held.views().into_iter().filter(|view| !view.copy.pooled()).map(|view| (view.copy.clone(), None)).collect()
 }
 
+#[cfg(test)]
 pub(crate) fn translating<T>(
     key: Option<FrameKey>,
     captures: Option<Arc<Mutex<Held>>>,
@@ -567,6 +571,7 @@ pub(crate) fn translating<T>(
 }
 
 impl FrameKey {
+    #[cfg(test)]
     pub(crate) fn submitted(self, sequence: u64) -> Self {
         match self {
             Self::Boot { generation, .. } => Self::Boot { generation, sequence },
@@ -639,6 +644,7 @@ impl Held {
         GLASS_UNUSED.fetch_add(u64::from(self.glass.is_some()), Relaxed);
     }
 
+    #[cfg(test)]
     fn views(&self) -> Vec<&TitleView> {
         let mut views = Vec::new();
         if let Some(water) = &self.water {
@@ -653,6 +659,7 @@ impl Held {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn publish(frame: FrameKey, captures: &Mutex<Held>) {
     let captures = std::mem::take(&mut *captures.lock().unwrap_or_else(|e| e.into_inner()));
     if !frame.current() {
@@ -663,7 +670,7 @@ pub(crate) fn publish(frame: FrameKey, captures: &Mutex<Held>) {
 }
 
 fn view_of(list: &HostList, lookup: Lookup<'_>, slot: Slot, kind: Kind) -> Option<TitleView> {
-    TitleView::bound(list, lookup(slot.0, slot.1), true).filter(|view| view.kind == kind)
+    TitleView::bound(list, lookup(slot.0, slot.1), true).filter(|view| view.kind() == kind)
 }
 
 pub(crate) fn captures(program: u64) -> bool {
@@ -897,7 +904,7 @@ pub(crate) struct Scene<'a> {
 pub(crate) struct Layers<'a> {
     pub water: Option<water::Inputs<'a>>,
     pub glass: Option<glass::Inputs<'a>>,
-    access: Access<'a>,
+    _access: Access<'a>,
 }
 
 impl<'a> Layers<'a> {
@@ -905,12 +912,13 @@ impl<'a> Layers<'a> {
         Self {
             water: None,
             glass: None,
-            access: entered(list, Vec::new()),
+            _access: entered(list, Vec::new()),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn transitions(&self) -> usize {
-        self.access.transitions()
+        self._access.transitions()
     }
 }
 
@@ -1061,8 +1069,8 @@ impl Held {
             let layer = glass_layer(list, noted, &scene);
             kept(layer, &mut requests, &GLASS_DROPPED, "glass")
         });
-        let pairs = match planned(list, &requests) {
-            Ok(pairs) => pairs,
+        let access = match access(list, &requests) {
+            Ok(access) => access,
             Err(why) => {
                 if water.is_some() {
                     dropped(&WATER_DROPPED, "water", why);
@@ -1076,7 +1084,7 @@ impl Held {
         Layers {
             water,
             glass,
-            access: entered(list, pairs),
+            _access: access,
         }
     }
 }
@@ -1154,6 +1162,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn rrraw_pooled_surface_refuses_even_with_local_use() {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
@@ -1616,27 +1625,35 @@ mod tests {
         }));
         assert_eq!(captured, Some(key));
         assert!(take(key).water.is_none());
-        assert!(note_views(
-            key,
-            state::WATER_SSR,
-            |slot, _| match slot {
-                WATER_SURFACE => Some(surface.clone()),
-                WATER_DEPTH => Some(water_depth.clone()),
-                WATER_HIT => Some(water_hit.clone()),
-                _ => None,
-            },
-            || Some(Bias::Cpu(0.0))
-        ));
-        assert!(note_views(
-            key,
-            state::ALPHA_RESOLVE,
-            |slot, _| match slot {
-                GLASS_LAYER => Some(glass_layer.clone()),
-                GLASS_DISTANCE => Some(glass_hit.clone()),
-                _ => None,
-            },
-            || panic!("glass has no water bias")
-        ));
+        let local = Arc::new(Mutex::new(Held::default()));
+        translating(Some(key), Some(local.clone()), || {
+            assert!(note_views(
+                key,
+                state::WATER_SSR,
+                |slot, _| match slot {
+                    WATER_SURFACE => Some(surface.clone()),
+                    WATER_DEPTH => Some(water_depth.clone()),
+                    WATER_HIT => Some(water_hit.clone()),
+                    _ => None,
+                },
+                || Some(Bias::Cpu(0.0))
+            ));
+            assert!(note_views(
+                key,
+                state::ALPHA_RESOLVE,
+                |slot, _| match slot {
+                    GLASS_LAYER => Some(glass_layer.clone()),
+                    GLASS_DISTANCE => Some(glass_hit.clone()),
+                    _ => None,
+                },
+                || panic!("glass has no water bias")
+            ));
+        });
+        assert!(take(key).is_empty());
+        publish(key.submitted(frame.sequence), &local);
+        let prefix = Arc::new(prefix_views(key));
+        assert!(!prefix.is_empty());
+        submitted(key, prefix, || assert_eq!(capture_key(), Some(key)));
         for wrong in [
             FrameKey::Legacy(u64::from(token.serial)),
             FrameKey::Legacy(u64::from(token.title_frame)),

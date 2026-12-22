@@ -395,6 +395,7 @@ pub(crate) fn note_view(words: &[u32]) {
 }
 
 pub(crate) fn note_hit_distance(resource: usize) {
+    if crate::rrraw::replaces_snapshot() { return; }
     if let Some(noted) = Noted::of(resource) {
         *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, crate::queue::presented() + 1));
     }
@@ -419,10 +420,10 @@ fn translation_off() -> bool {
 /// Whether the guides are to have the title's water ([`water`]).
 pub(crate) fn wants_water() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    !crate::rrraw::state::boot_mode() && ready() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
+    !crate::rrraw::replaces_hit() && ready() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
 }
 
-fn hit_off() -> bool {
+pub(crate) fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
@@ -613,7 +614,7 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if !hit_off() {
+    if !crate::rrraw::replaces_hit() && !hit_off() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((noted, frame)) = noted
             && fresh.contains(&frame)

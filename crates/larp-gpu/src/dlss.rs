@@ -1242,6 +1242,7 @@ struct Context {
     rr_feature: Mutex<FeatureSlot>,
     /// RR has gathered guides on this context and may need cleanup after it is disabled.
     rr_used: AtomicBool,
+    raw_camera: Mutex<Option<(u64, u64, [u32; 2], crate::rrraw::hit::Camera)>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1374,6 +1375,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         rr_used: AtomicBool::new(false),
+        raw_camera: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         fsr,
     };
@@ -2257,7 +2259,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color);
         let depth_res = input_resource(list, depth);
-        let found = (color_res.map(Interface::as_raw), depth_res.map(Interface::as_raw), input(list, vectors), output(list, out));
+        let motion_res = input_resource(list, vectors);
+        let found = (color_res.map(Interface::as_raw), depth_res.map(Interface::as_raw), motion_res.map(Interface::as_raw), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2295,6 +2298,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
 
+        let raw_eval = crate::rrraw::begin_eval(rr_ready);
+        let boot = crate::rrraw::state::boot_frame();
+        let mut reconstructed = None;
+        let mut hit_recorded = false;
         if rr_ready
             && let Some(mut guides) = crate::rr::gather(list, render, ctx.flags, color_res, depth_res)
         {
@@ -2305,10 +2312,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let mut wtv = guides.view.map(|v| v.world_to_view);
                 let mut vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
-                let boot = crate::rrraw::state::boot_frame();
-                let mut hit_recorded = false;
+
                 if let Some(frame) = boot {
-                    let trace_camera = depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
+                    let trace_camera = depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter))
+                        .map(|mut camera| {
+                            use crate::rrraw::guides::surfaces::{Origin, eye_origin_from_hint};
+                            if let Some(mut hint) = wtv {
+                                for row in &mut hint { row[2] = -row[2]; }
+                                if eye_origin_from_hint(&camera, &hint) == Some(Origin::Offset) {
+                                    camera.position = camera.position.map(|x| -x);
+                                }
+                            }
+                            camera
+                        });
                     // VODKA's stock matrices are right-handed. The Beer interface
                     // and its fallback camera use left-handed matrices.
                     if let Some([view, clip]) = trace_camera.and_then(|camera| {
@@ -2332,17 +2348,53 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let trace = rrraw::boot_hit_trace(frame, depth, render, camera)?;
                         let targets = guides::Targets { specular: &guides.specular, normals: &guides.normals, hit };
                         rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets,
-                            title_jitter, frame.token, guides::surfaces::capture_key())
+                            title_jitter, frame.token, guides::surfaces::capture_key()).map(|reflector| (trace.camera, reflector))
                     };
                     match record() {
-                        Ok(()) => hit_recorded = true,
+                        Ok((camera, reflector)) => {
+                            hit_recorded = true;
+                            // Never reuse a camera across a reset, resize, skipped frame or context.
+                            if frame.token.knobs.specmv && ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+                                use crate::rrraw::guides::specular_motion as motion;
+                                let prior = ctx.raw_camera.lock().unwrap_or_else(|e| e.into_inner())
+                                    .replace((frame.generation, dispatch, render, camera));
+                                if !reset && let Some((generation, seq, size, previous)) = prior
+                                    && (generation, seq.wrapping_add(1), size) == (frame.generation, dispatch, render)
+                                    && let (Some(scene_depth), Some(primary_motion), Some(hit_distance)) =
+                                        (depth_res, motion_res, guides.hit.as_ref())
+                                {
+                                    let inputs = motion::Inputs {
+                                        scene_depth, primary_motion, hit_distance,
+                                        reflector: reflector.as_ref(), normals: &guides.normals,
+                                    };
+                                    let params = motion::Params {
+                                        current: &camera, previous: &previous,
+                                        motion_scale_uv: [scale[0] / render[0] as f32, scale[1] / render[1] as f32],
+                                        hit_binding: if crate::rr::hit_off() { motion::HitBinding::Null } else { motion::HitBinding::Keep },
+                                    };
+                                    if let Ok(binding) = motion::record(list, inputs, render, params) {
+                                        guides.specular_mv = Some(binding.motion);
+                                        if binding.hit_distance.is_none() { guides.hit = None; }
+                                    }
+                                }
+                            }
+                        }
                         Err(why) => {
                             crate::rrraw::state::boot_refused(frame, why);
                             guides.hit = None;
                         }
                     }
+                } else if raw_eval.raw {
+                    use crate::rrraw::guides::Targets;
+                    if !guides.hit.as_ref().is_some_and(|hit| crate::rrraw::guide_hit(
+                        list, depth_res, &guides.albedo,
+                        Targets { specular: &guides.specular, normals: &guides.normals, hit },
+                        render, title_jitter,
+                    )) {
+                        guides.hit = None;
+                    }
                 }
-                let rr_reset = reset || crate::rr::switching(true)
+                let rr_reset = reset || raw_eval.reset || crate::rr::switching(true)
                     || (boot.is_some() && crate::rrraw::state::boot_eval_reset());
                 let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
                 crate::cardzones::own(list, CARD_UPSCALING);
@@ -2366,9 +2418,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                if let Some(frame) = boot {
-                    crate::rrraw::state::boot_evaluated(frame, hit_recorded, succeeded(result), true);
-                }
+                reconstructed = Some(succeeded(result));
                 if succeeded(result) {
                     let keep = keep_sr_with_rr();
                     if keep != Some(true)
@@ -2414,6 +2464,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        if let Some(frame) = boot {
+            crate::rrraw::state::boot_evaluated(frame, hit_recorded, reconstructed == Some(true), reconstructed.is_some());
+        } else if crate::rrraw::armed() {
+            crate::rrraw::evaluated(reconstructed);
+        }
         if rr_ready {
             ctx.rr_used.store(true, Relaxed);
         } else if ctx.rr_used.load(Relaxed) && ctx.rr_used.swap(false, Relaxed) {

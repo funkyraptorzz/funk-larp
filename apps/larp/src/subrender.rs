@@ -5419,6 +5419,7 @@ fn asked_with(text: Option<&str>, most: usize, budget: usize, async_compute: imp
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
+    install_phase_wait(blake3_hex, base);
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
@@ -5684,6 +5685,58 @@ mod tests {
         // SAFETY: same leaked cells, zeroed in place by `track_made`.
         for p in cells {
             unsafe { assert_eq!((*p).load(Ordering::Relaxed), 0) };
+        }
+    }
+}
+
+// Losing even a barrier entry can leave recording threads waiting indefinitely.
+// Only hook the two producer sites. Shutdown may have no remaining consumers.
+struct PhaseQueue {
+    queued: usize,
+    lock: extern "system" fn(usize),
+    unlock: extern "system" fn(usize),
+}
+
+static PHASE_QUEUE: std::sync::OnceLock<PhaseQueue> = std::sync::OnceLock::new();
+
+extern "system" fn wait_for_phase_room(lock: usize) {
+    let Some(queue) = PHASE_QUEUE.get() else { return };
+    let mut turns = 0u32;
+    // SAFETY: both verified sites hold this lock when entering and on return.
+    while unsafe { (queue.queued as *const u32).read_volatile() } >= 128 {
+        (queue.unlock)(lock);
+        if turns < 64 {
+            std::thread::yield_now();
+        } else {
+            if turns.is_multiple_of(4096) {
+                tracing::warn!("render phases: waiting for room in the full job queue");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (queue.lock)(lock);
+        turns = turns.saturating_add(1);
+    }
+}
+
+fn install_phase_wait(hash: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::phase_queue(hash) else { return };
+    // SAFETY: known image mapped at base before any recording thread runs.
+    let queue = unsafe {
+        PhaseQueue {
+            queued: base + spec.queued,
+            lock: std::mem::transmute::<usize, extern "system" fn(usize)>(base + spec.lock),
+            unlock: std::mem::transmute::<usize, extern "system" fn(usize)>(base + spec.unlock),
+        }
+    };
+    if PHASE_QUEUE.set(queue).is_err() { return; }
+    // Win64 home space and alignment, RCX = RBX, absolute call, restore RSP.
+    let mut stub = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xD9, 0x48, 0xB8];
+    stub.extend_from_slice(&(wait_for_phase_room as *const () as usize).to_le_bytes());
+    stub.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    for (rva, old) in spec.checks {
+        // SAFETY: the loader verifies all three whole instructions before patching.
+        if let Err(error) = unsafe { larp_loader::call_stub(base + rva, &old, &stub) } {
+            tracing::warn!(rva, %error, "render phase queue wait hook refused");
         }
     }
 }

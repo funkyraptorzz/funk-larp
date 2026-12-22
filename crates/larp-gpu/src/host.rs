@@ -2193,6 +2193,36 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+/// Only completed, release-only entries can be spread across submissions.
+/// Drain the tail at idle because no further submission is guaranteed.
+const RELEASE_BATCH: usize = 4096;
+
+fn due_releases(waiting: &mut Vec<ReleaseEntry>, finished: u64, in_flight: bool) -> Vec<ReleaseEntry> {
+    let limit = if in_flight { RELEASE_BATCH } else { waiting.len() };
+    let mut due = Vec::new();
+    let mut i = 0;
+    while i < waiting.len() && due.len() < limit {
+        if waiting[i].0 <= finished {
+            due.push(waiting.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    due
+}
+
+#[test]
+fn release_batches_keep_unfinished_entries_and_drain_at_idle() {
+    let mut waiting: Vec<ReleaseEntry> = (0..2 * RELEASE_BATCH + 1)
+        .map(|_| (7, 0, Box::new(()) as Box<dyn std::any::Any + Send>)).collect();
+    waiting.insert(0, (9, 0, Box::new(())));
+    assert!(due_releases(&mut waiting, 6, true).is_empty());
+    assert_eq!(due_releases(&mut waiting, 7, true).len(), RELEASE_BATCH);
+    assert_eq!(due_releases(&mut waiting, 8, false).len(), RELEASE_BATCH + 1);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].0, 9);
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
@@ -2220,10 +2250,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
+        let done = due_releases(&mut retired, finished, STARTED.load(Ordering::SeqCst) > finished);
         if !done.is_empty() {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }

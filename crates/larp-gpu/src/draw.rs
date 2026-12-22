@@ -4125,7 +4125,11 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        let pso = if crate::rrraw::state::boot_mode() { p.raw_pso.as_ref().unwrap_or(&p.pso) } else { &p.pso };
+        let pso = if compute && crate::rrraw::armed()
+            && let Some(raw) = &p.raw_pso
+            && let Some(program) = p.stages.first().and_then(|s| u64::from_str_radix(&s.shader.hash, 16).ok())
+            && crate::rrraw::bind_token(program, &|slot, offset| self.raw_view(true, slot, offset)).raw
+        { raw } else { &p.pso };
         if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(pso) };
@@ -5203,7 +5207,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if crate::rrraw::state::boot_mode() && x != 0 && y != 0 && z != 0 {
+        if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
             self.raw_dispatched(list, p);
         }
         self.keep_rr_water(list, p);
@@ -6109,12 +6113,12 @@ impl State {
         use crate::rrraw::state::{self, BootNote};
         let Some(program) = p.stages.first().and_then(|s| u64::from_str_radix(&s.shader.hash, 16).ok()) else { return };
         if state::role_of(program).is_none() { return; }
-        let Some(frame) = state::boot_frame() else { return };
-        if state::program_bit(program) != 0 {
+        let boot = state::boot_frame();
+        if let Some(frame) = boot && state::program_bit(program) != 0 {
             let sibling = p.raw_pso.as_ref().is_some_and(|s| s.as_raw() as usize == self.host_pipeline);
             state::boot_note(list, frame, BootNote::Dispatch { program, sibling });
         }
-        if crate::rrraw::dispatched(list, program, &|slot, offset| self.raw_view(true, slot, offset), Some(frame)) {
+        if crate::rrraw::dispatched(list, program, &|slot, offset| self.raw_view(true, slot, offset), boot) {
             self.after_foreign(list);
         }
     }
@@ -7774,7 +7778,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            if crate::rrraw::state::boot_mode() { self.raw_drawn(list); }
+            if crate::rrraw::armed() { self.raw_drawn(list); }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -8078,7 +8082,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            if crate::rrraw::state::boot_mode() { self.raw_drawn(list); }
+            if crate::rrraw::armed() { self.raw_drawn(list); }
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -8356,7 +8360,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        let raw_gate = if kind == DISPATCH && crate::rrraw::state::boot_mode() {
+        let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
             counter.as_ref().and_then(|(source, address)| {
                 let program = u64::from_str_radix(&p.stages.first()?.shader.hash, 16).ok()?;
                 crate::rrraw::state::role_of(program)?;
@@ -8422,7 +8426,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
-            if crate::rrraw::state::boot_mode() {
+            if crate::rrraw::armed() {
                 match raw_gate {
                     Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
                     Some(Err(why)) => {

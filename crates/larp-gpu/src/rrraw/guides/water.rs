@@ -3,8 +3,6 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use crate::host::HostList;
-
 use super::super::distance::depth_view;
 use super::super::energy::{
     ComputePass, Constants, OutputState, Prepared, ReadView, cached_pass, check_extent, groups,
@@ -36,17 +34,6 @@ pub(crate) fn prepare() -> Result<(), &'static str> {
 }
 
 /// Guide targets stay in their decode read state outside the dispatch.
-pub(crate) fn record(
-    list: &HostList,
-    inputs: Inputs<'_>,
-    targets: Targets<'_>,
-    render: [u32; 2],
-    camera: &Camera,
-) -> Result<(), &'static str> {
-    plan(inputs, targets, render, camera)?.record(list);
-    Ok(())
-}
-
 pub(crate) fn plan<'a>(
     inputs: Inputs<'a>,
     targets: Targets<'a>,

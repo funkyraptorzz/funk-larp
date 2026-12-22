@@ -929,7 +929,7 @@ fn record_layer(list: &HostList, layer: layers::Layer, token: Token, layered: &L
     }) {
         return Err("a layer output aliases a layer input");
     }
-    let pass = layers::plan(
+    let pass = layers::plan_color(
         layer,
         layers::Inputs {
             samples: layered.samples.resource(),
@@ -1101,7 +1101,7 @@ pub(crate) fn boot_trace_camera(
     let camera = seen.boot_views.iter()
         .find(|view| view.generation == frame.generation && view.depth == *depth && view.render == render)?
         .captures.iter().find(|capture| capture.frame == frame)?.camera?;
-    hit::jitter_matches(camera.jitter_pixels(render), jitter).then_some(camera)
+    surfaces::jitter_retained(&camera, render, jitter).then_some(camera)
 }
 
 pub(crate) fn boot_hit_trace(
@@ -1224,6 +1224,11 @@ fn prepare() {
     made(HostPass::Water, layers::prepare());
     made(HostPass::Alpha, layers::prepare());
     made(HostPass::Distance, distance::prepare().and_then(|()| hit::prepare()));
+    if state::boot_frame().is_some_and(|frame| frame.token.knobs.specmv)
+        && let Err(why) = guides::specular_motion::prepare()
+    {
+        tracing::warn!(why, "Beer specular motion unavailable");
+    }
     if state::words_asked()
         && let Err(why) = energy::prepare_counts()
     {
@@ -1287,7 +1292,8 @@ fn present_armed(list: &HostList) {
     if present.is_multiple_of(120) {
         let counts = surfaces::counts();
         tracing::info!(
-            present, water_captured = counts.water_captured, glass_captured = counts.glass_captured,
+            present, cpu_mismatches = hit::stamp_mismatches(), gpu_mismatches = hit::gpu_stamp_mismatches(),
+            water_captured = counts.water_captured, glass_captured = counts.glass_captured,
             water_recorded = counts.water_recorded, glass_recorded = counts.glass_recorded, water_dropped = counts.water_dropped,
             glass_dropped = counts.glass_dropped, owners_dropped = counts.owners_dropped,
             water_no_owners = counts.water_no_owners, glass_no_owners = counts.glass_no_owners,
@@ -1366,7 +1372,7 @@ fn hit_chain(
         .map(|traced| (traced.distance.clone(), traced.owners.clone()))
         .ok_or("the trace of this frame is no longer held")?;
     let _readable = readable(list, [&copies.0, &copies.1])?;
-    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, Some(surfaces::FrameKey::Legacy(frame)))
+    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, Some(surfaces::FrameKey::Legacy(frame))).map(drop)
 }
 
 /// Records the optional layers with the matched trace's frame key and keeps their
@@ -1380,7 +1386,7 @@ pub(crate) fn record_surface_chain(
     jitter: [f32; 2],
     token: Token,
     key: Option<surfaces::FrameKey>,
-) -> Result<(), &'static str> {
+) -> Result<Option<ID3D12Resource>, &'static str> {
     let render = trace.view.render;
     let surface_guides = token.raw && token.knobs.guides;
     let held = key.filter(|_| surface_guides).map(surfaces::take_for_eval).unwrap_or_default();
@@ -1390,7 +1396,11 @@ pub(crate) fn record_surface_chain(
     let (water, glass) = (inputs.water.is_some(), inputs.glass.is_some());
     let result = record_chain(list, trace, depth, targets, render, jitter, token.serial, inputs);
     drop(layers);
-    result.map(|_| surfaces::note_recorded(water, glass))
+    result.map(|out| {
+        surfaces::note_recorded(water, glass);
+        debug_assert!(out.motion.is_none());
+        out.reflector
+    })
 }
 
 /// Optional surface plans share the same trace, scene depth and output textures.

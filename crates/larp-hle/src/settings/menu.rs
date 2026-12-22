@@ -317,8 +317,8 @@ pub(super) fn console_fixed() -> bool {
 
 /// The see-through choices of the new look's background, in percent.
 pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
-/// Darner's: a fifth of the game shows through.
-pub(super) const SEE_DEFAULT: u8 = 20;
+/// Keep the slate surface readable over bright scenes.
+pub(super) const SEE_DEFAULT: u8 = 10;
 
 /// How much of the game shows through the new look, in percent.
 pub(super) fn see(s: &State) -> u8 {
@@ -1569,7 +1569,8 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    let note_tone = if error_note(&line) { Tone::Rgb([241, 138, 152]) } else { Tone::Later };
+    rows.push(row(Band::Plain, vec![span(1, line, note_tone)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
@@ -1806,4 +1807,9 @@ mod dialog_cap_tests {
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
     }
+}
+
+pub(super) fn error_note(note: &str) -> bool {
+    note.contains("failed") || note == larp_core::i18n::text("look.restart.failed")
+        || note == larp_core::i18n::text("look.heap.refused")
 }

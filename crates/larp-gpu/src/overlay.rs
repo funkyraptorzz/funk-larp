@@ -50,10 +50,8 @@ pub enum Band {
     Selected,
     /// A thin row with a line across.
     Rule,
-    /// A bar graph across the row, oldest bar first, the newest against
-    /// the right margin: each bar's height (255 the row's) and colour.
-    /// Its spans are not drawn.
-    Bars(Vec<(u8, Tone)>),
+    /// Frame times normalized to the current maximum, with 60 and 30 FPS references.
+    Bars { samples: Vec<(u8, Tone)>, grid: [u8; 2] },
     /// A row of two lines' height whose first span is drawn at twice the
     /// size (each of its characters takes two columns); the other spans
     /// stand on its baseline.
@@ -110,7 +108,7 @@ impl Panel {
         };
         let mut wanted = edge.max(least);
         for row in &self.rows {
-            if matches!(row.band, Band::Bars(_) | Band::Meter { .. } | Band::Rule) {
+            if matches!(row.band, Band::Bars { .. } | Band::Meter { .. } | Band::Rule) {
                 continue;
             }
             let mut spans: Vec<(u16, u16)> =
@@ -313,9 +311,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner panel's: closer set with a hairline border.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -324,22 +322,21 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [20, 28, 36];
+const BORDER: [u8; 3] = [38, 50, 62];
+const TITLE_BAND: [u8; 3] = [23, 32, 41];
+const SELECTED_BAND: [u8; 3] = [26, 36, 45];
+const RULE: [u8; 3] = BORDER;
+pub(crate) const ACCENT: [u8; 3] = [20, 194, 163];
+const WELL: [u8; 3] = [16, 23, 29];
+const MARK: [u8; 3] = [230, 237, 243];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading | Tone::Text => [230, 237, 243],
+        Tone::Dim => [139, 155, 176],
+        Tone::Value | Tone::Now => ACCENT,
+        Tone::Fixed | Tone::Later => [224, 180, 92],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -348,7 +345,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Head => 2 * look.row,
+        Band::Bars { .. } | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
         Band::Plain | Band::Selected => look.row,
     }
@@ -409,6 +406,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
+        let one = 1;
         fill(0, 0, width, one, BORDER);
         fill(0, height - one, width, height, BORDER);
         fill(0, 0, one, height, BORDER);
@@ -422,23 +420,44 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => fill(1, y0.max(1), width - 1, y1, if look.margin == MARGIN { WELL } else { TITLE_BAND }),
+            Band::Selected => {
+                let x = px(look.margin / 2);
+                fill(x, y0, width - x, y1, SELECTED_BAND);
+                fill(x, y0, x + 2, y1, ACCENT);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
             }
-            Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
+            Band::Bars { samples: bars, grid } => {
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                fill(px(left), y0, px(right), y1, WELL);
+                for &level in grid {
+                    let line = px(base - u32::from(level) * (rh - 2) / 255);
+                    fill(px(left), line, px(right), line + 1, RULE);
+                }
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
-                for &(tall, tone_of) in &bars[bars.len() - shown..] {
-                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                let mut previous = None;
+                for &(tall, level) in &bars[bars.len() - shown..] {
+                    let tip = px(base - u32::from(tall) * (rh - 2) / 255);
+                    let start = previous.unwrap_or(tip);
+                    let end = px(x + 3);
+                    let span = end.saturating_sub(px(x)).max(1);
+                    let rgb = tone(level);
+                    // Composite 20% trace colour over the well in the RGB raster.
+                    let area = std::array::from_fn(|i| ((4 * u16::from(WELL[i]) + u16::from(rgb[i])) / 5) as u8);
+                    let mut last = start;
+                    for col in px(x)..end {
+                        let t = col - px(x) + 1;
+                        let at = (start * (span - t) + tip * t) / span;
+                        fill(col, at, col + 1, y1, area);
+                        fill(col, last.min(at), col + 1, last.max(at) + one, rgb);
+                        last = at;
+                    }
+                    previous = Some(tip);
                     x += 3;
                 }
                 y += rh;
@@ -448,12 +467,19 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, RULE);
+                let progress = parts.len() == 1 && parts[0].1 == ACCENT;
+                if progress {
+                    fill(left - 1, top - 1, right + 1, bottom + 1, [52, 66, 79]);
+                }
+                fill(left, top, right, bottom, WELL);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
                     fill(along(at), top, along(next), bottom, colour);
+                    if progress {
+                        fill(along(at), top, along(next), top + 1, [25, 214, 180]);
+                    }
                     at = next;
                 }
                 if let Some(mark) = mark {
@@ -468,6 +494,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
         // glyph's is 14 of its 18 rows down).
+        if matches!(row.band, Band::Head | Band::Title) {
+            let (x, cy) = (px(look.margin / 2).max(2), ((y0 + y1) / 2).max(2));
+            fill(x - 1, cy - 2, x + 1, cy + 2, ACCENT);
+            fill(x - 2, cy - 1, x + 2, cy + 1, ACCENT);
+        }
         let head = row.band == Band::Head;
         let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
         for (n, span) in row.spans.iter().enumerate() {
@@ -480,6 +511,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         y += rh;
     }
+    fill(1, 1, width.saturating_sub(1), 3, ACCENT);
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
         let mut col = column;
@@ -1210,12 +1242,26 @@ mod copy {
             Some((squeeze(picture, fx, fy), inset))
         };
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
+            if can_blend {
                 let pitch = u64::from(picture.width) * 4;
                 let need = pitch * u64::from(picture.height);
                 let slot = d.take_slot(host, need)?;
                 // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), slot.data, rgba.len() * 4) };
+                if let Some(rgba) = picture.rgba.as_ref() {
+                    unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), slot.data, rgba.len() * 4) };
+                } else {
+                    // Expand directly into the cached upload slot. No intermediate RGBA image.
+                    let alpha = match place {
+                        Place::Middle => 234,
+                        Place::Top => 220,
+                        Place::Corner => (super::panels::opacity() * 255.0).round() as u8,
+                    };
+                    let dst = unsafe { std::slice::from_raw_parts_mut(slot.data.cast::<[u8; 4]>(), need as usize / 4) };
+                    for (to, &[r, g, b]) in dst.iter_mut().zip(&picture.pixels) {
+                        let a = if [r, g, b] == super::BACKGROUND { alpha } else { 255 };
+                        *to = [r, g, b, a];
+                    }
+                }
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1228,7 +1274,7 @@ mod copy {
                 };
                 d.buffer = Some((slot, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
                 return blended(host, list, back, format, width, height, d, place);
             }
@@ -1305,7 +1351,8 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, d.inset.min(height - f.Height)),
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
@@ -1316,6 +1363,23 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn funk_trace_and_selection_keep_the_accent_inside_the_frame() {
+        let panel = Panel {
+            columns: 12,
+            rows: vec![
+                Row { band: Band::Selected, spans: Vec::new() },
+                Row { band: Band::Bars { samples: vec![(128, Tone::Value), (255, Tone::Fixed)], grid: [64, 128] }, spans: Vec::new() },
+            ],
+        };
+        let picture = super::raster(&panel, super::Look::corner(1.0));
+        assert_eq!(picture.pixels[0], super::BORDER);
+        assert!(picture.pixels.contains(&super::ACCENT));
+        assert!(picture.pixels.contains(&[224, 180, 92]));
+        assert!(picture.pixels.contains(&super::WELL));
+        assert!(picture.pixels.contains(&super::SELECTED_BAND));
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
