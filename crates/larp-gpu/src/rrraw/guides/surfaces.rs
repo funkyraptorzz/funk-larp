@@ -788,6 +788,13 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
         return Held::default();
     }
     let mut held = lookup_frame(&mut frames(), frame, true);
+    if held.is_empty()
+        && SUBMITTED.get().is_none()
+        && let FrameKey::Boot { generation, sequence } = frame
+        && sequence > 0
+    {
+        held = lookup_frame(&mut frames(), FrameKey::Boot { generation, sequence: sequence - 1 }, true);
+    }
     LOCAL.with(|local| {
         if let Some(local) = local.borrow().as_ref() {
             held.merge(std::mem::take(&mut *local.lock().unwrap_or_else(|e| e.into_inner())));
@@ -1089,6 +1096,7 @@ impl Held {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
     Position,
@@ -1100,6 +1108,7 @@ pub(crate) fn jitter_retained(camera: &Camera, render: [u32; 2], title_jitter: [
     (0..2).all(|axis| (traced[axis] - title_jitter[axis]).abs() <= 0.015)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn eye_origin_from_hint(camera: &Camera, hint: &[[f32; 4]; 4]) -> Option<Origin> {
     let error = |origin| {
         let position = match origin {

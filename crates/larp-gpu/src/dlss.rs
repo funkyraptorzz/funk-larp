@@ -1415,6 +1415,31 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     FFX_OK
 }
 
+const SR_MIN_PHASES: i32 = 16;
+const RR_MIN_PHASES: i32 = 32;
+
+/// DLSS takes `ceil(8 * area ratio)` phases with a floor of 16 (32 while Ray
+/// Reconstruction is active, NVIDIA DLSS-RR Programming Guide §3.6);
+/// `LARP_DLSS_JITTER_32=0|1` pins the 32-phase floor off or on.
+fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
+    let ratio = display as f32 / render.max(1) as f32;
+    let area = 8.0f32 * ratio * ratio;
+    (area.ceil() as i32).max(if floor_32 { RR_MIN_PHASES } else { SR_MIN_PHASES })
+}
+
+fn parse_jitter_32(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn jitter_32_override() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| parse_jitter_32(std::env::var("LARP_DLSS_JITTER_32").ok().as_deref()))
+}
+
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
 fn halton(index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
@@ -1461,8 +1486,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // NVIDIA DLSS-RR Guide §3.6: >= 32 Halton phases under Ray Reconstruction, >= 16 under DLSS SR.
+            let floor_32 = jitter_32_override().unwrap_or_else(|| crate::rr::asked() && crate::rr::available());
+            let count = jitter_phase_count_with(render, display, floor_32);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2305,7 +2331,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if rr_ready
             && let Some(mut guides) = crate::rr::gather(list, render, ctx.flags, color_res, depth_res)
         {
-            let rr_request = FeatureRequest { packed: Some(guides.packed), ..request };
+            // NGX DLSS-RR contract (LMB v0.8.1): never set DLSS_AUTO_EXPOSURE on RR;
+            // ExposureTexture is bound when present and NULL when absent.
+            let rr_request = FeatureRequest { packed: Some(guides.packed), auto_exposure: false, ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, raw, render, rr_request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
@@ -2655,6 +2683,23 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn dlss_jitter_phases_use_16_floor_for_sr_and_32_for_rr() {
+        for (render, display, sr, rr) in [
+            (2560, 2560, 16, 32),
+            (1968, 2560, 16, 32),
+            (1712, 2560, 18, 32),
+            (1280, 2560, 32, 32),
+            (848, 2560, 73, 73),
+        ] {
+            assert_eq!(super::jitter_phase_count_with(render, display, false), sr, "{render}->{display} sr");
+            assert_eq!(super::jitter_phase_count_with(render, display, true), rr, "{render}->{display} rr");
+        }
+        assert_eq!(super::parse_jitter_32(None), None);
+        assert_eq!(super::parse_jitter_32(Some("1")), Some(true));
+        assert_eq!(super::parse_jitter_32(Some("0")), Some(false));
     }
 
     #[test]
