@@ -282,10 +282,10 @@ fn output_view(
     }
     let layout = if transition {
         surfaces::ordered_layout0(list, &target.copy)
-            .or_else(|| list.layout_of_now(&target.copy, 0))
+            .or_else(|| list.guide_layout_of_now(&target.copy, 0))
             .ok_or("UAV layout is untracked")?
     } else {
-        list.layout_of_now(&target.copy, 0).ok_or("UAV layout is untracked")?
+        list.guide_layout_of_now(&target.copy, 0).ok_or("UAV layout is untracked")?
     };
     if layout == crate::barriers::LAYOUT_UNDEFINED {
         return Err("UAV layout is UNDEFINED");
@@ -445,7 +445,7 @@ fn copy_to_stable(
     let resource = &copy.texture;
     energy::check_texture(resource, extent, format)?;
     list.list.flush();
-    let layout = list.layout_of_now(copy, 0)
+    let layout = list.guide_layout_of_now(copy, 0)
         .filter(|layout| *layout != crate::barriers::LAYOUT_UNDEFINED)
         .ok_or("raw reflection copy source layout is unknown")?;
     let bracket = (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
@@ -776,7 +776,7 @@ fn readable<'a, 'tex>(
             continue;
         }
         done.push(Arc::as_ptr(copy));
-        match list.layout_of_now(copy, 0) {
+        match list.guide_layout_of_now(copy, 0) {
             None => {}
             Some(crate::barriers::LAYOUT_UNDEFINED) => return Err("a raw reflection input has no defined layout"),
             Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => {}
@@ -1213,7 +1213,9 @@ fn prepare() {
         return;
     }
     PREPARED.store(true, Relaxed);
-    state::note_own_compaction_off();
+    if !crate::rt::own_compaction() {
+        state::note_own_compaction_off();
+    }
     let made = |pass: HostPass, result: Result<(), &'static str>| {
         if let Err(why) = result {
             tracing::warn!("LARP_RR_RAW_HOST_PASS pass={} refused=\"{why}\"", pass.name());

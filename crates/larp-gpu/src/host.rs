@@ -14367,9 +14367,13 @@ impl HostList {
     /// texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+        const LAYOUT_KEEP: u32 = u32::MAX - 1;
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+        }
+        if layout != LAYOUT_KEEP && crate::barriers::subresource_in_range(copy.shape(), sub, 0) {
+            copy.note_recorded_layout0(layout);
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
     }
@@ -14404,6 +14408,41 @@ impl HostList {
         subresource: u32,
     ) -> Option<u32> {
         self.layout_from(copy, subresource, None)
+    }
+
+    /// Like [`HostList::layout_of_now`], but for unpooled DLSS-RR guide targets: if this list
+    /// has no barrier entry for `copy` yet and its submitted layout is still `LAYOUT_UNDEFINED`
+    /// (because an earlier command list recorded barriers without submitting yet),
+    /// observes the latest non-undefined subresource-0 layout recorded across open lists.
+    pub(crate) fn guide_layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut has_own = false;
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            if std::sync::Arc::ptr_eq(held, copy) {
+                has_own = true;
+                Some((*sub, *stated))
+            } else {
+                None
+            }
+        });
+        let resolved = crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)?;
+        if subresource == 0
+            && !has_own
+            && !copy.pooled()
+            && resolved == crate::barriers::LAYOUT_UNDEFINED
+        {
+            let recorded = copy.recorded_layout0();
+            if recorded != crate::barriers::LAYOUT_UNDEFINED {
+                return Some(recorded);
+            }
+        }
+        Some(resolved)
     }
 
     pub(crate) fn ordered_layout0(

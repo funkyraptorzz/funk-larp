@@ -298,7 +298,26 @@ fn deferred_quad_fallback_covers_reported_native_amd_adapters() {
     assert!(!needs_quad_translation("1cd9bc634417a981", "pixel", || true));
 }
 
+// Beer RR needs the translator's sibling variants for the five reflection shaders;
+// a replacement shader (such as f0c91b4d2578f5bf) blocks sibling creation (`bound_other`).
+fn needs_rr_raw_translation(hash: &str, stage: &str, preparing: bool) -> bool {
+    preparing
+        && stage == "compute"
+        && u64::from_str_radix(hash, 16).ok().is_some_and(larp_shader::emit::rr_raw)
+}
+
+#[test]
+fn rr_raw_compute_shaders_bypass_replacement_when_preparing() {
+    assert!(needs_rr_raw_translation("f0c91b4d2578f5bf", "compute", true));
+    assert!(!needs_rr_raw_translation("f0c91b4d2578f5bf", "compute", false));
+    assert!(!needs_rr_raw_translation("f0c91b4d2578f5bf", "pixel", true));
+    assert!(!needs_rr_raw_translation("1cd9bc634417a981", "compute", true));
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if needs_rr_raw_translation(hash, stage, crate::rrraw::state::preparing()) {
+        return None;
+    }
     if needs_quad_translation(hash, stage, || {
         crate::host::host().is_some_and(|h| quad_fallback_adapter(!crate::host::on_wine() && h.is_amd(), h.device_id()))
     }) {

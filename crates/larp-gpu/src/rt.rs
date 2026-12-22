@@ -124,6 +124,11 @@ pub(crate) fn log_switches(frames: f64) {
     cache::log(frames);
 }
 
+/// Whether host ray tracing compacts prebuilt structures (`LARP_RT_OWN_COMPACTION`).
+pub(crate) fn own_compaction() -> bool {
+    compact::enabled()
+}
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB_RESERVED`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.

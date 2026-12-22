@@ -2246,6 +2246,10 @@ pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, Shad
     by_hash::with_rr_raw(raw, || translate(container))
 }
 
+pub fn translate_rr_raw_with_lists(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    lower::with_lists(|| translate_rr_raw(container, raw))
+}
+
 pub fn rules_for_rr_raw(container: &[u8], raw: RrRaw) -> [u8; 32] {
     by_hash::with_rr_raw(raw, || rules_for(container))
 }

@@ -2314,17 +2314,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let mut vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
 
                 if let Some(frame) = boot {
-                    let trace_camera = depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter))
-                        .map(|mut camera| {
-                            use crate::rrraw::guides::surfaces::{Origin, eye_origin_from_hint};
-                            if let Some(mut hint) = wtv {
-                                for row in &mut hint { row[2] = -row[2]; }
-                                if eye_origin_from_hint(&camera, &hint) == Some(Origin::Offset) {
-                                    camera.position = camera.position.map(|x| -x);
-                                }
-                            }
-                            camera
-                        });
+                    let trace_camera = depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
                     // VODKA's stock matrices are right-handed. The Beer interface
                     // and its fallback camera use left-handed matrices.
                     if let Some([view, clip]) = trace_camera.and_then(|camera| {
@@ -2465,7 +2455,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if let Some(frame) = boot {
-            crate::rrraw::state::boot_evaluated(frame, hit_recorded, reconstructed == Some(true), reconstructed.is_some());
+            list.after_signal(move |fence| {
+                let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                crate::rrraw::state::boot_evaluated(frame, hit_recorded && submitted, reconstructed == Some(true) && submitted, submitted);
+            });
         } else if crate::rrraw::armed() {
             crate::rrraw::evaluated(reconstructed);
         }

@@ -1354,6 +1354,10 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// Latest non-keep layout recorded for subresource 0 on any open command list
+    /// (`HostList::stated`), used by `HostList::guide_layout_of_now` when an earlier
+    /// command list recorded barriers without submitting yet.
+    recorded_layout0: std::sync::atomic::AtomicU32,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -2120,6 +2124,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -2229,6 +2234,14 @@ impl HostTexture {
         } else {
             layouts.each.get(subresource as usize).copied()
         }
+    }
+
+    pub(crate) fn note_recorded_layout0(&self, layout: u32) {
+        self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn recorded_layout0(&self) -> u32 {
+        self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Its mips, array slices and planes.

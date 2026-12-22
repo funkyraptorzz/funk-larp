@@ -845,13 +845,26 @@ impl BeerWork {
             if self.stamp_logged.replace(verdict) == Some(verdict) {
                 return;
             }
-            tracing::info!(
-                frame = self.frame.sequence, generation = self.frame.generation,
-                serial = self.frame.id, matched, raw, energy = self.completed.energy,
-                layers_ok, layers_attempted,
-                hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
-                "LARP_RR_RAW_STAMP_VERDICT"
-            );
+            static LAST_INFO: Mutex<Option<(bool, bool, u32, u32, bool, bool, u8)>> = Mutex::new(None);
+            let summary = (matched, raw, layers_ok, layers_attempted, self.hit, self.reconstructed, self.completed.siblings);
+            let changed = LAST_INFO.lock().unwrap_or_else(|e| e.into_inner()).replace(summary) != Some(summary);
+            if changed || !matched {
+                tracing::info!(
+                    frame = self.frame.sequence, generation = self.frame.generation,
+                    serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                    layers_ok, layers_attempted,
+                    hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                    "LARP_RR_RAW_STAMP_VERDICT"
+                );
+            } else {
+                tracing::debug!(
+                    frame = self.frame.sequence, generation = self.frame.generation,
+                    serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                    layers_ok, layers_attempted,
+                    hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                    "LARP_RR_RAW_STAMP_VERDICT"
+                );
+            }
         }
     }
 }
@@ -961,15 +974,7 @@ pub(crate) fn boot_surfaces() -> bool {
 }
 
 pub(crate) fn boot_frame() -> Option<BootFrame> {
-    boot_mode().then(|| {
-        let mut knobs = boot_knobs();
-        // Beer owns the surface guides. Keep the legacy token defaults independent.
-        static MOTION: OnceLock<bool> = OnceLock::new();
-        knobs.specmv = knobs.guides && *MOTION.get_or_init(|| {
-            std::env::var("LARP_RR_RAW_SPECMV").ok().as_deref().and_then(parse_switch).unwrap_or(true)
-        });
-        beer().frame(crate::queue::presented() + 1, knobs)
-    })
+    boot_mode().then(|| beer().frame(crate::queue::presented() + 1, boot_knobs()))
 }
 
 pub(crate) fn boot_generation() -> u64 {

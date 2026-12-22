@@ -1467,8 +1467,12 @@ impl HostPipeline {
                         let stock = stage.translated();
                         if stage.quad || stock.replaced { return Err(Refusal::BoundOther); }
                         let bytes = stage.shader.container_bytes().ok_or(Refusal::NoDxil)?;
-                        let variant = larp_shader::emit::translate_rr_raw(&bytes, larp_shader::emit::RrRaw { keep })
-                            .map_err(|_| Refusal::NoDxil)?;
+                        let variant = if stage.plan.lists {
+                            larp_shader::emit::translate_rr_raw_with_lists(&bytes, larp_shader::emit::RrRaw { keep })
+                        } else {
+                            larp_shader::emit::translate_rr_raw(&bytes, larp_shader::emit::RrRaw { keep })
+                        }
+                        .map_err(|_| Refusal::NoDxil)?;
                         if let Some(field) = abi_difference(&stock.host, &variant) { return Err(Refusal::Abi(field)); }
                         if stock.host.samplers != variant.samplers { return Err(Refusal::Abi("samplers")); }
                         if variant.dxil == dxil(0) { return Err(Refusal::SameAsStock); }

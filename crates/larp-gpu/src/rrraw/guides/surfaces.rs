@@ -225,7 +225,7 @@ impl TitleView {
                 } else if let Some(prefix) = prefix.as_ref() {
                     list.layout_from(&self.copy, 0, prefix_layout0(prefix, &self.copy))
                 } else {
-                    list.layout_of_now(&self.copy, 0)
+                    list.guide_layout_of_now(&self.copy, 0)
                 }
             }),
         }
