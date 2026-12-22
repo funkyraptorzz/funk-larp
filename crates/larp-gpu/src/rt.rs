@@ -4352,6 +4352,7 @@ fn record_jobs(
             crate::barriers::Touched::everything()
         }
     });
+    let stage_post = post.is_some() && slots != 0 && stage_post_build();
     let behind = touched.as_ref().and_then(|t| crate::barriers::builds_before(l, t));
     if behind.is_some() {
         // (the post-build buffer is new, in the common state, which the builds' writes take it
@@ -4360,7 +4361,11 @@ fn record_jobs(
     } else {
         l.list.flush();
         let mut before = vec![uav_barrier()];
-        if let Some(p) = &post {
+        // When RDNA 2 staging runs below, `p.resource` must remain in COMMON for its
+        // COMMON -> COPY_SOURCE transition (and is restored to UNORDERED_ACCESS at the end).
+        if !stage_post
+            && let Some(p) = &post
+        {
             before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
         // SAFETY: an open list; the post-build buffer is new, in the common state.

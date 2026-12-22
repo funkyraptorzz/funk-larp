@@ -724,8 +724,9 @@ pub(crate) fn gather(
                     static UNDEF_LOGGED: AtomicU64 = AtomicU64::new(0);
                     let n = UNDEF_LOGGED.fetch_add(1, Relaxed) + 1;
                     if n <= 4 || n.is_power_of_two() {
-                        tracing::warn!(slot, n, "Ray Reconstruction: G-buffer guide is in LAYOUT_UNDEFINED before convert");
+                        tracing::warn!(slot, n, "Ray Reconstruction: G-buffer guide is in LAYOUT_UNDEFINED before convert; skipping RR for this frame");
                     }
+                    return fallback("G-buffer guide is in LAYOUT_UNDEFINED");
                 }
                 Some(layout) if !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => {
                     let [enter, leave] = crate::barriers::around(

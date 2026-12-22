@@ -1106,7 +1106,10 @@ pub(crate) fn boot_trace_camera(
         return Some(camera);
     }
     // Across a present boundary, `boot_trace` may have recorded under `sequence - 1`
-    // while `ffxDispatch` sees `sequence`. Halton jitter uniquely identifies the frame.
+    // while `ffxDispatch` sees `sequence`. Non-zero Halton jitter uniquely identifies the frame.
+    if jitter[0].abs() + jitter[1].abs() <= 1e-4 {
+        return None;
+    }
     view.captures.iter().rev()
         .filter(|capture| capture.frame.generation == frame.generation)
         .filter_map(|capture| capture.camera)
