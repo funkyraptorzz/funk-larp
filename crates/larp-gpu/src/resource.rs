@@ -2778,6 +2778,7 @@ impl Drop for Resource {
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

@@ -80,7 +80,8 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 150] = [
+const RUNTIME_ONLY: [&str; 151] = [
+    "LARP_WINDOW_FENCE",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",

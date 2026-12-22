@@ -5211,6 +5211,7 @@ impl State {
             self.raw_dispatched(list, p);
         }
         self.keep_rr_water(list, p);
+        self.note_hair_tables(p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6128,6 +6129,16 @@ impl State {
         if crate::rrraw::trace_stages(p.stages.iter().filter_map(|s| u64::from_str_radix(&s.shader.hash, 16).ok())) {
             let viewport = self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
             crate::rrraw::trace_drawn(list, viewport, &|slot, offset| self.raw_view(false, slot, offset));
+        }
+    }
+
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash))
+            && let Some(&Root::Table(table)) = self.roots_ref(true).first()
+        {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| crate::descriptor::view(table + at))
+            });
         }
     }
 
@@ -8190,6 +8201,16 @@ impl State {
             },
             None => None,
         };
+        // `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers (#4360).
+        fn window_fence_enabled() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = std::env::var("LARP_WINDOW_FENCE").ok().as_deref().map(str::trim) != Some("0");
+                tracing::info!(on, "distant windows: barrier before their indirect draws (LARP_WINDOW_FENCE)");
+                on
+            })
+        }
+
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -8267,6 +8288,13 @@ impl State {
         } else {
             None
         };
+        // Distant building windows (`PS_DistantWindowEmissivesDeferred`, #4360):
+        // order culling compute writes before indirect argument fetch and shader reads.
+        if p.stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7")
+            && window_fence_enabled()
+        {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {

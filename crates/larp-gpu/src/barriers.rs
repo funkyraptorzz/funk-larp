@@ -1322,6 +1322,10 @@ pub(crate) enum Wait {
     /// After a copy of constants into a list's constants buffer:
     /// [`Wait::CopyAfter`]'s barrier, held as it is.
     ConstantsAfter,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `LARP_WINDOW_FENCE`, #4360):
+    /// its culling dispatch wrote both the arguments and what the shaders read.
+    WindowMask,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1352,6 +1356,10 @@ impl Wait {
             Wait::CopyAfter | Wait::ConstantsAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
             }
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1366,6 +1374,7 @@ impl Wait {
             Wait::CopyAfter => "after a copy on the card",
             Wait::ConstantsBefore => "before a copy of constants on the card",
             Wait::ConstantsAfter => "after a copy of constants on the card",
+            Wait::WindowMask => "before a distant window draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1377,6 +1386,7 @@ impl Wait {
             Wait::CopyBefore | Wait::ConstantsBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter | Wait::ConstantsAfter => stats::SITE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -3030,7 +3040,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const COPY_WAITS_APART: usize = 34;
-    const COUNTERS: usize = 35;
+    pub(crate) const SITE_WINDOW_MASK: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
