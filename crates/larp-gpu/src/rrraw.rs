@@ -1098,10 +1098,19 @@ pub(crate) fn boot_trace_camera(
     jitter: [f32; 2],
 ) -> Option<hit::Camera> {
     let seen = seen();
-    let camera = seen.boot_views.iter()
-        .find(|view| view.generation == frame.generation && view.depth == *depth && view.render == render)?
-        .captures.iter().find(|capture| capture.frame == frame)?.camera?;
-    surfaces::jitter_retained(&camera, render, jitter).then_some(camera)
+    let view = seen.boot_views.iter()
+        .find(|view| view.generation == frame.generation && view.depth == *depth && view.render == render)?;
+    if let Some(camera) = view.captures.iter().find(|capture| capture.frame == frame).and_then(|c| c.camera)
+        && surfaces::jitter_retained(&camera, render, jitter)
+    {
+        return Some(camera);
+    }
+    // Across a present boundary, `boot_trace` may have recorded under `sequence - 1`
+    // while `ffxDispatch` sees `sequence`. Halton jitter uniquely identifies the frame.
+    view.captures.iter().rev()
+        .filter(|capture| capture.frame.generation == frame.generation)
+        .filter_map(|capture| capture.camera)
+        .find(|camera| surfaces::jitter_retained(camera, render, jitter))
 }
 
 pub(crate) fn boot_hit_trace(

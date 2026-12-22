@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -85,11 +85,31 @@ pub(crate) enum Use {
 
 #[derive(Clone)]
 pub(crate) struct TitleView {
+    title: usize,
     copy: Arc<HostTexture>,
     kind: Kind,
     counter: bool,
     words: Option<Arc<[u32; 10]>>,
     alias: Alias,
+}
+
+/// Active Beer RR water/glass/owners title resource addresses so `barriers.rs`
+/// can keep their host layout across non-DISCARD `LAYOUT_UNDEFINED` transitions.
+/// Slots: 0 water surface, 1 water depth, 2 water hit, 3 water owners,
+/// 4 glass layer, 5 glass distance, 6 glass owners.
+static TRACKED_SURFACES: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+
+pub(crate) fn tracked_surface(resource: usize) -> bool {
+    if resource == 0 || !crate::rrraw::armed() {
+        return false;
+    }
+    TRACKED_SURFACES.iter().any(|slot| slot.load(Relaxed) == resource)
+}
+
+fn track_surface(slot: usize, view: &TitleView) {
+    if view.title != 0 {
+        TRACKED_SURFACES[slot].store(view.title, Relaxed);
+    }
 }
 
 impl TitleView {
@@ -112,6 +132,7 @@ impl TitleView {
             Some(_) => Alias::Stale,
         };
         Some(Self {
+            title: resource,
             copy,
             kind,
             counter,
@@ -123,6 +144,7 @@ impl TitleView {
     #[cfg(test)]
     pub(crate) fn of_copy(copy: Arc<HostTexture>, kind: Kind) -> Self {
         Self {
+            title: 0,
             copy,
             kind,
             counter: false,
@@ -390,7 +412,10 @@ impl Access<'_> {
 
 impl Drop for Access<'_> {
     fn drop(&mut self) {
-        barriers::record_textures(&self.list.list, &self.back);
+        if !self.back.is_empty() {
+            self.list.list.flush();
+            barriers::record_textures(&self.list.list, &self.back);
+        }
     }
 }
 
@@ -424,6 +449,7 @@ fn entered(list: &HostList, pairs: Vec<[barriers::Texture; 2]>) -> Access<'_> {
         .map(|[enter, leave]| (enter, leave))
         .unzip();
     if !to.is_empty() {
+        list.list.flush();
         list.noted_barrier();
         barriers::record_textures(&list.list, &to);
     }
@@ -720,6 +746,9 @@ fn note_views(
                 dropped(&WATER_DROPPED, "water", "the roughness bias has no retained backing");
                 return false;
             };
+            track_surface(0, &surface);
+            track_surface(1, &depth);
+            track_surface(2, &hit);
             captured(frame, |held| {
                 held.merge(Held {
                     water: Some(WaterPrepass { surface, depth, hit, bias }),
@@ -732,6 +761,9 @@ fn note_views(
         }
         state::WATER_RESOLVE => {
             let owners = view(WATER_OWNERS, Kind::Shader);
+            if let Some(o) = &owners {
+                track_surface(3, o);
+            }
             let noted = owners.is_some();
             captured(frame, |held| {
                 held.water_owners_seen = true;
@@ -747,6 +779,11 @@ fn note_views(
                 return false;
             };
             let owners = view(GLASS_OWNERS, Kind::Shader);
+            track_surface(4, &layer);
+            track_surface(5, &distance);
+            if let Some(o) = &owners {
+                track_surface(6, o);
+            }
             captured(frame, |held| {
                 held.merge(Held { glass: Some(GlassResolve { layer, distance, owners }), ..Held::default() });
             });
@@ -807,6 +844,9 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
 }
 
 pub(crate) fn clear() {
+    for slot in &TRACKED_SURFACES {
+        slot.store(0, Relaxed);
+    }
     let mut frames = frames();
     for (_, held) in frames.drain(..) {
         held.note_unused();

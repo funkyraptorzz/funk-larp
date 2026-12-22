@@ -2541,6 +2541,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             "DLSS Ray Reconstruction: evaluation inputs active"
                         );
                     }
+                    if boot.is_some() {
+                        static TRACE_HITS: AtomicU64 = AtomicU64::new(0);
+                        static CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+                        let hits = if trace_camera.is_some() {
+                            TRACE_HITS.fetch_add(1, Relaxed) + 1
+                        } else {
+                            TRACE_HITS.load(Relaxed)
+                        };
+                        let fallbacks = if trace_camera.is_none() {
+                            CPU_FALLBACKS.fetch_add(1, Relaxed) + 1
+                        } else {
+                            CPU_FALLBACKS.load(Relaxed)
+                        };
+                        let total = hits + fallbacks;
+                        if total == 120 || total == 600 {
+                            tracing::info!(
+                                trace_cam_hits = hits,
+                                cpu_cam_fallbacks = fallbacks,
+                                "Beer RR: camera source breakdown"
+                            );
+                        }
+                    }
                 }
                 // Flush any held/folded barriers on the host command list before NGX runs.
                 list.list.flush();

@@ -1056,16 +1056,19 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        // Keep the host layout when the title takes an RR G-buffer guide target to
-        // UNDEFINED without DISCARD so NVIDIA drivers do not invalidate DCC metadata
-        // before DLSS Ray Reconstruction samples the guides later in the same frame.
+        // Keep the host layout when the title takes an RR G-buffer guide target or
+        // Beer RR water/glass surface to UNDEFINED without DISCARD so NVIDIA drivers
+        // do not invalidate DCC metadata before DLSS Ray Reconstruction samples them.
         if r.layout[1] == LAYOUT_UNDEFINED
             && r.layout[0] != LAYOUT_UNDEFINED
             && let Some(slot) = crate::rr::gbuffer::guide_slot(r.resource)
+                .or_else(|| crate::rrraw::guides::surfaces::tracked_surface(r.resource).then_some(3))
         {
             let aliased = crate::resource::alias_of(resource).is_some();
             let kept = crate::rr::gbuffer::keeps_guide_layout(r.layout, r.flags, true, copy.pooled(), aliased);
-            crate::rr::gbuffer::guide_discarded(slot, r.layout, kept);
+            if slot < 3 {
+                crate::rr::gbuffer::guide_discarded(slot, r.layout, kept);
+            }
             if kept {
                 after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
             }
