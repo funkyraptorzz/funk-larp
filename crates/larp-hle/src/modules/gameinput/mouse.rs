@@ -2597,8 +2597,17 @@ fn register_raw_mouse_for(hwnd: usize) -> bool {
 }
 
 #[cfg(windows)]
+fn gameplay_mouse_enabled() -> bool {
+    match super::coop_input::effective_camera_route() {
+        Some(super::coop_input::Route::Keyboard) => true,
+        Some(_) if super::coop_input::route() != Some(super::coop_input::Route::Keyboard) => false,
+        _ => mnk_enabled(),
+    }
+}
+
+#[cfg(windows)]
 fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
-    if hwnd == 0 || !mnk_enabled() {
+    if hwnd == 0 || !gameplay_mouse_enabled() {
         return false;
     }
     let _ = load_config();
@@ -2920,7 +2929,17 @@ pub fn handle_window_message(
         false
     };
     let menu_open = crate::settings::is_open();
-    if !mnk_enabled() {
+    if message == wm::WM_KEYDOWN && wparam == 0x75 && lparam & (1 << 30) == 0
+        && !menu_open && !REBIND_CAPTURING.load(Ordering::Relaxed) && super::coop_input::active()
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // SAFETY: VK_SHIFT is valid and Windows permits concurrent environment updates.
+        if unsafe { GetAsyncKeyState(0x10) } >= 0 {
+            unsafe { std::env::set_var("LARP_COOP_CAMERA_REQUEST", "1") };
+            return true;
+        }
+    }
+    if !gameplay_mouse_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -3252,6 +3271,7 @@ pub fn handle_window_message(
                         return true;
                     }
                 } else if wparam == 0x77 /* VK_F8 */
+                    && !super::coop_input::active()
                     && crate::vehicle::auto_center_hook_active()
                 {
                     let next = crate::vehicle::cycle_auto_center();
@@ -3284,7 +3304,10 @@ pub fn handle_window_message(
                     crate::vehicle::note_mouse_motion();
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+                    && super::coop_input::effective_camera_route()
+                        .is_none_or(|route| route == super::coop_input::Route::Keyboard)
+                {
                     crate::mousehook::add_motion(dx, dy);
                 }
             }

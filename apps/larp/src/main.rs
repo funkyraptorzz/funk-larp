@@ -36,6 +36,8 @@ mod pieces;
 mod precompile;
 mod rain;
 mod run;
+#[cfg(windows)]
+mod scripthook_host;
 mod self_radio;
 mod shader;
 mod subrender;

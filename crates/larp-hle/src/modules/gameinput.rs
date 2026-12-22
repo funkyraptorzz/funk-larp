@@ -24,6 +24,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod coop_input;
+#[cfg(windows)]
+pub use coop_input::enable_hosted_input;
 pub mod mouse;
 mod haptics;
 mod scopezoom;
@@ -1137,23 +1140,34 @@ impl Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
-        hub.poll();
+        if coop_input::active() {
+            hub.start_polling::<true>();
+        } else {
+            hub.start_polling::<false>();
+        }
+        hub
+    }
+
+    fn start_polling<const HOSTED: bool>(&'static self) {
+        let hub = self;
+        let mut session = HOSTED.then(coop_input::Session::default);
+        hub.poll::<HOSTED>(session.as_mut());
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
-                hub.poll();
+                hub.poll::<HOSTED>(session.as_mut());
             }
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            if HOSTED { return coop_input::rumble(hub); }
             loop {
                 std::thread::sleep(POLL);
                 hub.rumble();
             }
         });
-        hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
@@ -1172,7 +1186,7 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    fn poll<const HOSTED: bool>(&self, mut session: Option<&mut coop_input::Session>) {
         stats::poll_begins();
         let (mut pads, kinds, keys) = {
             let asked = Instant::now();
@@ -1184,6 +1198,7 @@ impl Hub {
                 pads_seen(pads.iter().zip(&kinds).filter(|(p, _)| p.is_some()).map(|(_, &k)| k)),
                 Ordering::Relaxed,
             );
+            if HOSTED { session.as_deref_mut().unwrap().sample(&pads); }
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1225,7 +1240,7 @@ impl Hub {
                 larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
             }
         }
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let events = self.state().poll::<HOSTED>(&self.devices, pads, keys, blocked, session);
         // (pads and keys already filtered of closing keys after the grace)
         stats::polled();
         self.deliver(events);
@@ -1267,12 +1282,13 @@ impl Hub {
 }
 
 impl State {
-    fn poll(
+    fn poll<const HOSTED: bool>(
         &mut self,
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
+        mut session: Option<&mut coop_input::Session>,
     ) -> Vec<Event> {
         let now = now();
         #[cfg(windows)]
@@ -1282,6 +1298,11 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        let mapped = if HOSTED {
+            session.as_deref_mut().unwrap().prepare(&mut pads, &mut keys, blocked) && !blocked
+        } else {
+            !blocked && maps_keys()
+        };
         let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
             Some(Value::Keys(keys)) => keys.as_slice(),
             _ => &[],
@@ -1290,13 +1311,18 @@ impl State {
             crate::mapmouse::on_pad_activity();
         }
         let any_pad = pads.iter().any(Option::is_some);
-        let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if !mapped {
+            PadState::default()
+        } else if HOSTED {
+            session.as_deref_mut().unwrap().keyboard(&keys)
+        } else {
+            fallback(&keys)
+        };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1305,8 +1331,11 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let taps = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let mut pad = pad.map(|p| with_keys(p, &taps));
+            if HOSTED && !blocked && slot == 0 && let Some(p) = &mut pad {
+                session.as_deref_mut().unwrap().filter(p, &mut keys);
+            }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1374,7 +1403,11 @@ fn host() -> Box<dyn Source> {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
             BACKEND.store(BACKEND_XINPUT, Ordering::Relaxed);
             *lock(&BACKEND_WHY) = why;
-            Box::new(host::Host::default())
+            if coop_input::active() {
+                Box::new(host::Host::<true>::default())
+            } else {
+                Box::new(host::Host::<false>::default())
+            }
         }
     }
 }
@@ -2102,12 +2135,12 @@ mod host {
     }
 
     #[derive(Default)]
-    pub(super) struct Host {
+    pub(super) struct Host<const HOSTED: bool> {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
     }
 
-    impl Source for Host {
+    impl<const HOSTED: bool> Source for Host<HOSTED> {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
@@ -2123,13 +2156,27 @@ mod host {
                 });
             });
             if slot == 0 {
-                let mode = super::playstation::mode();
+                let mode = if HOSTED {
+                    super::playstation::Mode::Both
+                } else {
+                    super::playstation::mode()
+                };
                 if mode == super::playstation::Mode::Off {
                     self.ps_cache.clear();
                 } else {
                     // Keep the HID backend reading (adaptive triggers, light
                     // bar) even when its pads do not take a slot.
                     super::playstation::pads_into(&mut self.ps_cache);
+                    if HOSTED {
+                        let ids = super::coop_input::hid_slots(
+                            std::array::from_fn(|i| PS_SLOT_IDS[i].load(Ordering::Relaxed)),
+                            std::array::from_fn(|i| CONNECTED[i].load(Ordering::Relaxed)),
+                            &self.ps_cache,
+                        );
+                        for (i, id) in ids.into_iter().enumerate() {
+                            ps_slot(i, id);
+                        }
+                    }
                     let xinput_present = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
                     if !super::playstation::use_native_hid(mode, xinput_present) {
                         // A remapper's virtual pad is this same controller:
@@ -2163,10 +2210,16 @@ mod host {
                 self.packets.gone(slot);
             }
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
+            let report = if HOSTED {
+                let id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+                self.ps_cache.iter().find(|r| r.0 == id)
+            } else {
+                let empty_before = (0..slot)
+                    .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
+                    .count();
+                self.ps_cache.get(empty_before)
+            };
+            if let Some(&(ps_id, ps_pad)) = report {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);

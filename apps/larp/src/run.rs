@@ -320,8 +320,16 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     // The gameplay camera's field of view (F10), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::fov::install(&hash, image.base()) };
+    // Reserved for ScriptHook VI Dynamic Camera when hosted 4PlayersCoop is active
+    // (shvi_core.dll verifies the unpatched PUBLISH_CALL bytes).
+    if std::env::var_os("VICTORY_SCRIPTHOOK").as_deref() == Some("1".as_ref())
+        && std::env::var_os("LARP_COOP").as_deref() != Some("1".as_ref())
+    {
+        tracing::info!("COOP camera: scene publisher reserved for SHVI; FOV override inactive");
+    } else {
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::fov::install(&hash, image.base()) };
+    }
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -393,6 +401,14 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    #[cfg(windows)]
+    crate::scripthook_host::start(
+        title_dir,
+        &hash,
+        image.base(),
+        u64::from(image.info().size_of_image),
+        image.info().timestamp,
+    );
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
