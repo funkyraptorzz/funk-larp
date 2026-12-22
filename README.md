@@ -33,7 +33,7 @@ FUNK 2 combines our custom launcher, UI, pacing, and stability work with vetted 
   - 1-click **Runtime Manager** (downloads official Microsoft D3D12 Agility SDK, SHA-256-verified SDL3, AMD FSR, NVIDIA DLSS / DLSS-RR / Reflex 2 Frame Warp, and applies the NVIDIA shader-heap crash fix).
   - 1-click **Profiles** (**PS5 Pro**, **PC High+**, **PC Ultra**, **Balanced**, **Max FPS**, **8 GB VRAM**, **Visual**, etc.) that automatically tailor upscaler, frame gen, Ray Reconstruction, Beer RR, and shadow settings to your NVIDIA or AMD GPU.
   - **Background Headless Prepare Shaders**: clicking **Prepare Shaders** compiles the shader cache silently in the background with no console or game window popping up, live `%` and pipeline count in the launcher bar, and a **Stop Prepare** button that safely keeps compiled pipelines cached on disk.
-  - Built-in **Auto-Updater & Rollback**, **Save Importer** (non-destructively imports `7952987A` saves from other forks), **VISE / Mod Manager**, and **Diagnostics / Crash Helper**.
+  - Built-in **Auto-Updater & Rollback**, **Save Importer** (non-destructively imports existing saves from other forks), **VISE / Mod Manager**, and **Diagnostics / Crash Helper**.
 - **Funk 2 In-Game UI Overhaul**: redesigned **F9 FPS Graph**, **F10 Settings Menu**, and **Shader Compiling UI** to match the Funk 2 Launcher aesthetic (translucent obsidian-slate cards, crisp 1 px hairlines, teal accents, smooth frametime/FPS curve with amber/rose spike coloring, and framed progress bars).
 
 ### AMD Radeon (RDNA 2 / 3 / 4) Compatibility
@@ -54,11 +54,11 @@ FUNK 2 combines our custom launcher, UI, pacing, and stability work with vetted 
 ## Quick Start (Release ZIP)
 
 1. **Unzip** `funk-larp-v2.2.0-win64.zip` into its own folder (e.g. `C:\Games\funk-larp\`) and double-click **`funk-launcher.exe`**.
-2. **Point it to your game folder** (`game_scarlett_master.exe`), click **Download Runtimes** in the launcher to fetch the official signed DLLs (D3D12 Agility SDK, SDL3, FSR, DLSS / DLSS-RR), and pick a profile (e.g. **PS5 Pro** for 12–16 GB GPUs, **8 GB VRAM** for 8 GB cards).
+2. **Download runtimes & pick a profile:** click **Download Runtimes** in the launcher to fetch the official signed DLLs (D3D12 Agility SDK, SDL3, FSR, DLSS / DLSS-RR), then pick a profile (e.g. **PS5 Pro** for 12–16 GB GPUs, **8 GB VRAM** for 8 GB cards).
    - *NVIDIA `0x887A0005` (`-2005270523`) crash fix:* apply it from the launcher or double-click **`fix-nvidia-crash.cmd`** once (`bin\larp.exe nv-profile --mb 2048`, or `1024` on 8–10 GB cards).
    - *Optional:* click **Prepare Shaders** in the launcher to pre-compile the shader cache silently in the background before your first launch.
 3. **Upgrading from an older FUNK 2 release:** update automatically from **Funk 2 Launcher → Updates & Cache**, or extract the new zip over your existing folder. Your saves, `options.ini`, `controls.ini`, mods, and shader cache carry over automatically.
-4. **Migrating saves from another fork:** use the launcher's **Save Importer** (or copy your entire `7952987A` folder into `%APPDATA%\funk-larp\data\7952987A\`). Copy the whole `7952987A` folder, not just individual save files, so your settings and EULA acceptance carry over cleanly.
+4. **Migrating saves from another fork:** use the launcher's **Save Importer** to copy your existing saves and settings over non-destructively.
 
 ### Useful Shortcuts & Tips
 - **F9**: toggle the Funk 2 FPS / frametime graph.
