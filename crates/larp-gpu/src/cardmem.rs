@@ -1004,8 +1004,13 @@ pub(crate) fn tight_budget() -> bool {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
-pub(crate) fn share_pool() -> bool {
+/// Beer RR needs private copies on cards with room, even with an explicit
+/// sharing request. A tight card keeps its normal policy and a shared
+/// pool prevents the title patches from arming.
+pub fn share_pool() -> bool {
+    if crate::rrraw::armed() || (crate::rrraw::requested() && crate::rr::ready() && !tight_budget()) {
+        return false;
+    }
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
             Ok("1") => Some(true),

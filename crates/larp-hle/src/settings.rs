@@ -691,7 +691,7 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "rr_raw"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -1009,6 +1009,10 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
     }
+}
+
+pub(crate) fn apply_hooked() -> bool {
+    state().as_ref().is_some_and(|s| s.manager.is_some())
 }
 
 /// Whether the title's update's condition is hooked: a change made while
@@ -1350,7 +1354,8 @@ pub unsafe fn applying(block: *mut u8) {
         if first && o.def.key == "rt_local_shadows" {
             RT_LOCAL_BOOT.store(rt_local_boot(o.written().unwrap_or(was)), Ordering::Relaxed);
         }
-        match o.written() {
+        let written = if o.def.key == "reflection_quality" && larp_gpu::rrraw::armed() { Some(3.0) } else { o.written() };
+        match written {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1700,6 +1705,26 @@ mod tests {
             SETTINGS.iter().all(|s| s.key != "lod_scale"),
             "the old key is back as an option"
         );
+    }
+
+    #[test]
+    fn rt_local_shadows_restart_in_both_directions() {
+        let def = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").unwrap();
+        use super::{RT_LOCAL_BOOT, Ordering::Relaxed};
+        let _globals = test_globals();
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RT_LOCAL_BOOT.store(self.0, Relaxed);
+            }
+        }
+        let _restore = Restore(RT_LOCAL_BOOT.load(Relaxed));
+        for (from, to) in [(0, 1), (1, 0)] {
+            let opt = Opt { def, wanted: Some(to), running: Some(from), ..lod_opt(None) };
+            RT_LOCAL_BOOT.store(super::rt_local_boot(def.choices[from].value), Relaxed);
+            assert_eq!(super::rt_local_booted_off(), from == 0);
+            assert!(matches!(opt.when(true), super::When::Start(_)));
+        }
     }
 
     #[test]

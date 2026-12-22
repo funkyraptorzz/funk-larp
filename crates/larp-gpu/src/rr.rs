@@ -92,6 +92,7 @@ fn env_flag(name: &str) -> Option<bool> {
 }
 
 pub fn ask(on: Option<bool>) {
+    if crate::rrraw::armed() { return; }
     let was_on = asked();
     let code = match on {
         None => 0,
@@ -120,7 +121,7 @@ pub fn asked() -> bool {
     }
 }
 
-pub(crate) fn ready() -> bool {
+pub fn ready() -> bool {
     asked() && available() && crate::dlss::upscaler() == crate::dlss::DLSS
 }
 
@@ -418,7 +419,7 @@ fn translation_off() -> bool {
 /// Whether the guides are to have the title's water ([`water`]).
 pub(crate) fn wants_water() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    ready() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
+    !crate::rrraw::state::boot_mode() && ready() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
 }
 
 fn hit_off() -> bool {

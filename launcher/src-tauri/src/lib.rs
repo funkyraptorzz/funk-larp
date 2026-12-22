@@ -259,6 +259,7 @@ struct Settings {
 const ENGINE_ONLY: &[&str] = &[
     "frame_warp",
     "neural_rendering",
+    "rr_raw",
     "draw_scale",
     "crowd_density",
     "traffic_density",

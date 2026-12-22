@@ -343,7 +343,7 @@ unsafe fn guard_q3(base: usize) -> u32 {
 /// # Safety
 /// As [`guard_q3`].
 unsafe fn sync_upscale(base: usize) {
-    if UPSCALE_OK.load(Relaxed) {
+    if !larp_gpu::rrraw::armed() && UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
             write(base, SR_UPSCALE, u8::from(tier != 3));
@@ -513,15 +513,17 @@ pub fn frame() {
     let (which, t) = tune_now();
     // SAFETY: the retail build's live globals, checked at install.
     unsafe {
-        write(base, SR_DENOISE, u8::from(t.denoise));
-        write(base, SR_SPATIAL, if t.denoise { t.spatial } else { 0 });
-        write(base, SR_CAP1, t.cap);
-        write(base, SR_CAP2, t.cap);
-        write(base, SR_RAMP, t.ramp);
-        write(base, SR_MIN_BLEND, t.min_blend);
-        let alpha = STOCK_MIN_ALPHA2.map(|a| (a * t.min_alpha_scale).clamp(0.005, 0.5));
-        write(base, SR_MIN_ALPHA2, alpha);
-        write(base, SR_TRACE4, STOCK_TRACE4.map(|d| (d * t.trace_scale).clamp(50.0, 600.0)));
+        if !larp_gpu::rrraw::armed() {
+            write(base, SR_DENOISE, u8::from(t.denoise));
+            write(base, SR_SPATIAL, if t.denoise { t.spatial } else { 0 });
+            write(base, SR_CAP1, t.cap);
+            write(base, SR_CAP2, t.cap);
+            write(base, SR_RAMP, t.ramp);
+            write(base, SR_MIN_BLEND, t.min_blend);
+            let alpha = STOCK_MIN_ALPHA2.map(|a| (a * t.min_alpha_scale).clamp(0.005, 0.5));
+            write(base, SR_MIN_ALPHA2, alpha);
+            write(base, SR_TRACE4, STOCK_TRACE4.map(|d| (d * t.trace_scale).clamp(50.0, 600.0)));
+        }
         // Global illumination keeps the game's own denoising (its screen probes' and radiance cache's
         // history, iterations and batch) unless `LARP_RT_ULTRA_GI=1` (12 Dec, the user's: the presets'
         // faster values left sunlit floors speckled and boiling).

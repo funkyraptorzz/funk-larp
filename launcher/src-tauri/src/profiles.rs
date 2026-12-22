@@ -257,6 +257,7 @@ impl Profile {
             ("crowd_density", self.crowds),
             ("traffic_density", self.traffic),
             ("ray_reconstruction", if self.ray_reconstruction_off { "off" } else { "default" }),
+            ("rr_raw", if nvidia && matches!(self.id, "ps5_pro" | "pc_high_plus" | "pc_ultra") { "on" } else { "default" }),
         ];
         if self.frame_gen {
             out.push(("frame_generator", upscaler));

@@ -6054,8 +6054,38 @@ enum Step {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct QueueFence {
+    pub queue: usize,
+    pub value: u64,
+}
+
+impl QueueFence {
+    pub(crate) fn is_complete(self) -> bool {
+        capture_completed(self.queue) >= self.value
+    }
+}
+
+pub(crate) fn capture_completed(queue: usize) -> u64 {
+    host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
+}
+
+impl HostList {
+    pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
+        self.deferred().after_signal.push(Box::new(work));
+    }
+
+    fn notify_signal(&self, queue: usize, value: u64) {
+        let callbacks = std::mem::take(&mut self.deferred().after_signal);
+        for callback in callbacks {
+            callback(QueueFence { queue, value });
+        }
+    }
+}
+
 #[derive(Default)]
 struct Deferred {
+    after_signal: Vec<Box<dyn FnOnce(QueueFence) + Send>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -6144,6 +6174,7 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            after_signal,
             uploads,
             upload_bytes,
             kept,
@@ -6170,6 +6201,7 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+        after_signal.clear();
         copies.reuse();
         uploads.reuse();
         *upload_bytes = 0;
@@ -13407,6 +13439,7 @@ impl Host {
                 }
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
+                if cfg!(test) || crate::rrraw::armed() { list.notify_signal(queue, mark); }
                 let deferred = list.deferred();
                 for &(_, at, [row, rows, pitch]) in &deferred.backs {
                     if row > 0 && rows > 0 {
@@ -13479,6 +13512,11 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, queue, group).and_then(|value| {
                     self.card_sent_at(queue, value);
+                    if cfg!(test) || crate::rrraw::armed() {
+                        for (&list, &index) in runs.iter().zip(&groups_of) {
+                            if index == i { list.notify_signal(queue, value); }
+                        }
+                    }
                     self.fences[queue].SetEventOnCompletion(value, self.event)
                 });
                 match waited {
@@ -14338,7 +14376,26 @@ impl HostList {
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         subresource: u32,
     ) -> Option<u32> {
-        let initial = copy.layout_of(subresource)?;
+        self.layout_from(copy, subresource, None)
+    }
+
+    pub(crate) fn ordered_layout0(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        const LAYOUT_KEEP: u32 = u32::MAX - 1;
+        let initial = if copy.pooled() { LAYOUT_KEEP } else { prefix.unwrap_or(LAYOUT_KEEP) };
+        self.layout_from(copy, 0, Some(initial)).filter(|&layout| layout != LAYOUT_KEEP)
+    }
+
+    pub(crate) fn layout_from(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        let initial = prefix.or_else(|| copy.layout_of(subresource))?;
         let shape = copy.shape();
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let relevant = entries.iter().filter_map(|(held, sub, stated)| {
@@ -19971,6 +20028,7 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            crate::rrraw::present(copy);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -21499,6 +21557,9 @@ fn restored_style(saved: isize, current: isize) -> isize {
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
+    if !presenter_window_style().contains(WS_VISIBLE) {
+        return;
+    }
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -21785,6 +21846,30 @@ mod presenter_window_proc_tests {
     }
 }
 
+fn presenter_style(preload: &str, headless: &str) -> WINDOW_STYLE {
+    let enabled = |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+    if enabled(preload) && enabled(headless) { WS_OVERLAPPEDWINDOW } else { WS_OVERLAPPEDWINDOW | WS_VISIBLE }
+}
+
+fn presenter_window_style() -> WINDOW_STYLE {
+    presenter_style(
+        &std::env::var("LARP_PRELOAD").unwrap_or_default(),
+        &std::env::var("LARP_PRELOAD_HEADLESS").unwrap_or_default(),
+    )
+}
+
+#[test]
+fn presenter_visibility_requires_both_preload_flags_to_hide() {
+    for on in ["1", "on", "TRUE", " yes "] {
+        assert_eq!(presenter_style(on, on), WS_OVERLAPPEDWINDOW);
+        for off in ["", "false", "0", "no"] {
+            assert!(presenter_style(on, off).contains(WS_VISIBLE));
+            assert!(presenter_style(off, on).contains(WS_VISIBLE));
+            assert!(presenter_style(off, off).contains(WS_VISIBLE));
+        }
+    }
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
@@ -21810,7 +21895,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            presenter_window_style(),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             rect.right - rect.left,

@@ -2099,6 +2099,18 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        Self::new(texture, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new(texture, layout);
+        copy.pooled = true;
+        copy
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.

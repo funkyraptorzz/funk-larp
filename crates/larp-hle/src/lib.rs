@@ -162,3 +162,5 @@ mod hook_return_lost_tests {
         assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
     }
 }
+
+pub mod rrtitle;

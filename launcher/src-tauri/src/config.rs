@@ -312,6 +312,11 @@ const fn default_is(mut f: Field, default: &'static str) -> Field {
     f
 }
 
+const fn on_restart(mut f: Field) -> Field {
+    f.when = "Restart";
+    f
+}
+
 const TOGGLE: &[&str] = &["off", "on"];
 const RT: &[&str] = &["default", "low", "full"];
 /// The engine's draw distance and density scales (VODKA v0.7.2 `settings.rs`).
@@ -345,8 +350,9 @@ pub const FIELDS: &[Field] = &[
 
     set(2, "texture_detail", "Texture detail", "Use coarser textures to reduce video memory use.", &["default", "full", "1 level down", "2 levels down"], "picture"),
     set(2, "ray_reconstruction", "Ray reconstruction", "Denoise traced lighting with DLSS and nvngx_dlssd.dll.", &["default", "off", "on"], "picture"),
+    hint(on_restart(set(2, "rr_raw", "Beer RR (Raw Reflections)", "Feeds DLSS Ray Reconstruction raw reflection signals with water and glass guides.", &["default", "off", "on"], "layer")), "Needs DLSS + Ray Reconstruction. Restart."),
     opt(2, "dlss_preset", "DLSS model", "Choose a DLSS preset. Default uses model M.", &["default", "k", "l", "j", "e"], "default"),
-    hint(set(2, "rt_local_shadows", "RT local shadows", "Low avoids known blocky shadows from indoor lights.", RT, "untested"), "Low reduces blocky indoor shadows."),
+    hint(on_restart(set(2, "rt_local_shadows", "RT local shadows", "Low avoids known blocky shadows from indoor lights.", RT, "untested")), "Low reduces blocky indoor shadows. Restart."),
     set(2, "rt_directional_shadows", "RT sun shadows", "Set the detail of ray-traced outdoor shadows.", RT, "untested"),
     opt(2, "no_vignette", "Remove vignette", "Keep the corners of the picture bright.", TOGGLE, "off"),
     opt(2, "no_dof", "Remove depth of field", "Keep near and distant objects in focus.", TOGGLE, "off"),

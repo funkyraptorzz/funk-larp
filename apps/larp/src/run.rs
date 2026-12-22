@@ -64,6 +64,7 @@ pub fn run(
     // A missing manifest leaves id 0 and no storage quota.
     let title = title_from_dir(title_dir);
     let settings = settings_path(&cfg, title.id);
+    larp_gpu::rrraw::state::configure(larp_hle::settings::layer_value(&settings, "rr_raw").as_deref());
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
     larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(
@@ -318,6 +319,10 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if hash.as_str() == crate::hooks::RT_ULTRA_BUILD {
+        // SAFETY: the exact mapped build, before any title thread runs.
+        unsafe { larp_hle::rrtitle::arm_at_boot(image.base()) }.map_err(anyhow::Error::msg)?;
+    }
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());

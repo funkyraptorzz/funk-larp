@@ -656,6 +656,7 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    pub(crate) raw_pso: Option<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Created on the first indirect dispatch that needs a group base.
     pub(crate) split_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
@@ -1383,15 +1384,15 @@ impl HostPipeline {
             let wants_omm = !OMM_FLAG_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
                 && crate::omm::pipelines_want_flag()
                 && (bound[0].plan.structures || bound[0].heap_structures);
-            let make_pso = |flags: D3D12_PIPELINE_STATE_FLAGS, tag: &str| {
+            let make_pso = |flags: D3D12_PIPELINE_STATE_FLAGS, tag: &str, bytes: &[u8]| {
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     // SAFETY: a borrowed pointer the description never releases.
                     pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                    CS: code(0),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
                     Flags: flags,
                     ..Default::default()
                 };
-                let name = super::blobs::name("compute", &root_blob, &[dxil(0)], tag);
+                let name = super::blobs::name("compute", &root_blob, &[bytes], tag);
                 // Before the host compiles it: a crash in the driver's compiler
                 // leaves this line without the "made" line after it.
                 tracing::trace!(?shaders, "host pipeline: creating");
@@ -1402,7 +1403,7 @@ impl HostPipeline {
                     // blob outlives the call.
                     |cached| unsafe {
                         let _slot = super::drivercomp::admit(demand);
-                        let _nvapi = if larp_shader::emit::uses_nvapi_op98(dxil(0)) {
+                        let _nvapi = if larp_shader::emit::uses_nvapi_op98(bytes) {
                             Some(crate::nvapi::enter_extn_slot_space(
                                 device,
                                 larp_shader::emit::sites::NVAPI_REGISTER,
@@ -1417,9 +1418,9 @@ impl HostPipeline {
             };
             let omm_flag = D3D12_PIPELINE_STATE_FLAGS(crate::omm::d3d12::PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69);
             let mut made = if wants_omm {
-                make_pso(omm_flag, "omm")
+                make_pso(omm_flag, "omm", dxil(0))
             } else {
-                make_pso(D3D12_PIPELINE_STATE_FLAG_NONE, "")
+                make_pso(D3D12_PIPELINE_STATE_FLAG_NONE, "", dxil(0))
             };
             if wants_omm && !super::blobs::passed_over() {
                 match &made {
@@ -1438,7 +1439,7 @@ impl HostPipeline {
                                 "D3D12 refused RAYQUERY_ALLOW_OMM_PRE_SM69 (0x80) — Agility SDK 1.620 D3D12Core.dll missing or older; retrying compute pipelines without OMM flag"
                             );
                         }
-                        made = make_pso(D3D12_PIPELINE_STATE_FLAG_NONE, "");
+                        made = make_pso(D3D12_PIPELINE_STATE_FLAG_NONE, "", dxil(0));
                     }
                     Err(_) => {}
                 }
@@ -1454,8 +1455,38 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // The sibling has its own bytecode key and shares the stock root signature.
+            let raw_pso = crate::rrraw::state::preparing()
+                .then(|| u64::from_str_radix(&bound[0].shader.hash, 16).ok()).flatten()
+                .filter(|&hash| larp_shader::emit::rr_raw(hash))
+                .and_then(|hash| {
+                    use crate::rrraw::state::{self, Refusal};
+                    let keep = state::boot_keep();
+                    let build = || {
+                        let stage = &bound[0];
+                        let stock = stage.translated();
+                        if stage.quad || stock.replaced { return Err(Refusal::BoundOther); }
+                        let bytes = stage.shader.container_bytes().ok_or(Refusal::NoDxil)?;
+                        let variant = larp_shader::emit::translate_rr_raw(&bytes, larp_shader::emit::RrRaw { keep })
+                            .map_err(|_| Refusal::NoDxil)?;
+                        if let Some(field) = abi_difference(&stock.host, &variant) { return Err(Refusal::Abi(field)); }
+                        if stock.host.samplers != variant.samplers { return Err(Refusal::Abi("samplers")); }
+                        if variant.dxil == dxil(0) { return Err(Refusal::SameAsStock); }
+                        if larp_shader::emit::uses_nvapi_op98(&variant.dxil) != larp_shader::emit::uses_nvapi_op98(dxil(0)) {
+                            return Err(Refusal::Abi("nvapi_extn"));
+                        }
+                        let flags = if wants_omm && !OMM_FLAG_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                            omm_flag
+                        } else { D3D12_PIPELINE_STATE_FLAG_NONE };
+                        make_pso(flags, "rr_raw", &variant.dxil).map_err(|_| Refusal::PsoRefused)
+                    };
+                    let result = build();
+                    state::note_sibling(hash, keep, result.as_ref().map(|_| ()).map_err(|e| *e));
+                    result.ok()
+                });
             return Ok(HostPipeline {
                 compute: true,
+                raw_pso,
                 mesh: false,
                 pso,
                 root,
@@ -1517,6 +1548,7 @@ impl HostPipeline {
             let omm_hook = compute_omm_hook(&bound, &[], g.blend.AlphaToCoverageEnable.as_bool());
             return Ok(HostPipeline {
                 compute: false,
+            raw_pso: None,
                 mesh: true,
                 pso,
                 root,
@@ -1657,6 +1689,7 @@ impl HostPipeline {
         let omm_hook = compute_omm_hook(&bound, &gfx_inputs, g.blend.AlphaToCoverageEnable.as_bool());
         Ok(HostPipeline {
             compute: false,
+            raw_pso: None,
             mesh: false,
             pso,
             root,
@@ -2897,4 +2930,22 @@ mod root_sig_tests {
         }
         assert!(total <= 64, "the bucketed root signature exceeds 64 dwords");
     }
+}
+
+type AbiField = (&'static str, fn(&larp_shader::emit::HostShader, &larp_shader::emit::HostShader) -> bool);
+
+const ABI_FIELDS: [AbiField; 9] = [
+    ("stage", |a, b| a.stage == b.stage),
+    ("user_data", |a, b| a.user_data == b.user_data),
+    ("static_samplers", |a, b| a.static_samplers == b.static_samplers),
+    ("root_cbvs", |a, b| a.root_cbvs == b.root_cbvs),
+    ("root_srvs", |a, b| a.root_srvs == b.root_srvs),
+    ("root_uavs", |a, b| a.root_uavs == b.root_uavs),
+    ("root_indexed_views", |a, b| a.root_indexed_views == b.root_indexed_views),
+    ("half_views", |a, b| a.half_views == b.half_views),
+    ("slot_views", |a, b| a.slot_views == b.slot_views),
+];
+
+pub(super) fn abi_difference(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> Option<&'static str> {
+    ABI_FIELDS.iter().find(|(_, same)| !same(a, b)).map(|(name, _)| *name)
 }

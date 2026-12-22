@@ -2771,7 +2771,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
 }
 
 /// The retail build whose places `larp_hle::rtultra` maps (larp-rt-ultra 2.0's guide).
-const RT_ULTRA_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RT_ULTRA_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// RT Ultra (`larp_hle::rtultra`, after sov87's larp-rt-ultra; off unless `LARP_RT_ULTRA` or
 /// `LARP_RT_EXPERIMENTAL` asks for it): on the build whose table this is, the ray-tracing table's

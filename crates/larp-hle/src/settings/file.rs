@@ -238,7 +238,11 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Beer RR raw reflections require DLSS and Ray Reconstruction. Restart after changing.\n\
+         ; Use on, off or default (off). LARP_RR_RAW takes precedence.\n\
+         rr_raw = default\n",
     );
     out
 }

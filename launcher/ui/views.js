@@ -25,7 +25,7 @@ function lockReason(key){
  if(s.unsupported.includes(key))return'This build does not have this option.';
  if(s.engine_unknown.includes(key))return'This build\'s larp.exe does not know this setting.';
  if(['frame_generation','upscaler_mode','frame_generator'].includes(key)&&v.upscaler==='off')return'Requires an upscaler.';
- if(['dlss_preset','ray_reconstruction'].includes(key)&&['off','fsr','dittosr'].includes(v.upscaler))return'Needs DLSS upscaling.';
+ if(['dlss_preset','ray_reconstruction','rr_raw'].includes(key)&&['off','fsr','dittosr'].includes(v.upscaler))return'Needs DLSS upscaling.';
  if(['hdr_paper_white','renodx_hdr','hdr_peak_brightness','hdr_black_level','hdr_brightness'].includes(key)&&v.hdr==='off')return'Turn HDR on first.';
  if(key==='bg_prewarm_threads'&&v.bg_prewarm==='off')return'Turn background prewarm on first.';
  if(key==='vsync'&&v.fg_backend==='streamline'&&S.check?.dlls.some(d=>d.path.startsWith('streamline')&&d.present))return'Streamline ignores V-Sync. Choose NGX under Performance & Scaling.';

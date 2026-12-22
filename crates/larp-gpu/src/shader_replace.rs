@@ -445,6 +445,10 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
 /// only adds and overwrites files, so stale `.dxil` copies can linger in an
 /// installed folder; skipping them by name keeps the translation in use.
 const RETIRED: &[&str] = &[
+    // Unmeasured post-1.8 alpha-cutout replacements suspected in tree flashing.
+    // Keep the stock translation even with older replacement packs installed.
+    "3084ebdc38f9b9ec.pixel",
+    "41a3abc010f0e04d.pixel",
     // VODKA #16: vertex explosions on palms, plants and ground cover.
     "adc5c689b0552cc2.mesh",
     "89a622617919c92a.mesh",
@@ -1694,6 +1698,8 @@ mod tests {
     #[test]
     fn retired_list_blocks_known_broken_replacements_and_keeps_active_compute() {
         for name in [
+            "3084ebdc38f9b9ec.pixel.dxil",
+            "41a3abc010f0e04d.pixel.dxil",
             "89a622617919c92a.mesh.dxil",
             "adc5c689b0552cc2.mesh.dxil",
             "a6a6702e5c2a8ba9.mesh.dxil",

@@ -640,7 +640,7 @@ fn rules_digest_with_scoped(
     #[cfg(test)] mut tags: Option<&mut Vec<u64>>,
 ) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
+    let mut any = raw_sites::feed_rr_raw(h, &mut f);
     macro_rules! push_tag {
         ($tag:expr) => {{
             f.u64($tag);
@@ -1367,3 +1367,8 @@ mod shadow_classifier_tests {
         }
     }
 }
+
+#[path = "by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;

@@ -4125,18 +4125,19 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso = if crate::rrraw::state::boot_mode() { p.raw_pso.as_ref().unwrap_or(&p.pso) } else { &p.pso };
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
+            list.keep(pso);
             list.keep(&p.root);
-            crate::tape::maybe_record_pso(p.pso.as_raw() as u64);
+            crate::tape::maybe_record_pso(pso.as_raw() as u64);
         } else if self.host_pipeline != 0 {
             // Re-emit the same PSO into the tape (elision check inside).
-            crate::tape::maybe_record_pso(p.pso.as_raw() as u64);
+            crate::tape::maybe_record_pso(pso.as_raw() as u64);
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2-3x per draw.
@@ -5202,6 +5203,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::rrraw::state::boot_mode() && x != 0 && y != 0 && z != 0 {
+            self.raw_dispatched(list, p);
+        }
         self.keep_rr_water(list, p);
     }
 
@@ -6089,6 +6093,37 @@ impl State {
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
+        }
+    }
+
+    fn raw_view(&self, compute: bool, slot: usize, offset: u64) -> Option<View> {
+        let Root::Table(base) = self.roots_ref(compute).get(slot)? else { return None };
+        let heap = self.heap_of(*base)?;
+        if heap.samplers() { return None; }
+        let handle = crate::rrhit::checked_descriptor_handle(*base, offset, heap.start, heap.end())?;
+        let view = crate::descriptor::view(handle)?;
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
+    fn raw_dispatched(&mut self, list: &HostList, p: &HostPipeline) {
+        use crate::rrraw::state::{self, BootNote};
+        let Some(program) = p.stages.first().and_then(|s| u64::from_str_radix(&s.shader.hash, 16).ok()) else { return };
+        if state::role_of(program).is_none() { return; }
+        let Some(frame) = state::boot_frame() else { return };
+        if state::program_bit(program) != 0 {
+            let sibling = p.raw_pso.as_ref().is_some_and(|s| s.as_raw() as usize == self.host_pipeline);
+            state::boot_note(list, frame, BootNote::Dispatch { program, sibling });
+        }
+        if crate::rrraw::dispatched(list, program, &|slot, offset| self.raw_view(true, slot, offset), Some(frame)) {
+            self.after_foreign(list);
+        }
+    }
+
+    fn raw_drawn(&self, list: &HostList) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if crate::rrraw::trace_stages(p.stages.iter().filter_map(|s| u64::from_str_radix(&s.shader.hash, 16).ok())) {
+            let viewport = self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
+            crate::rrraw::trace_drawn(list, viewport, &|slot, offset| self.raw_view(false, slot, offset));
         }
     }
 
@@ -7739,6 +7774,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if crate::rrraw::state::boot_mode() { self.raw_drawn(list); }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -8042,6 +8078,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if crate::rrraw::state::boot_mode() { self.raw_drawn(list); }
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -8319,6 +8356,21 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let raw_gate = if kind == DISPATCH && crate::rrraw::state::boot_mode() {
+            counter.as_ref().and_then(|(source, address)| {
+                let program = u64::from_str_radix(&p.stages.first()?.shader.hash, 16).ok()?;
+                crate::rrraw::state::role_of(program)?;
+                Some(if crate::rrraw::indirect::supported(program) {
+                    crate::rrraw::indirect::prepare(list, &source.buffer, source.offset(*address))
+                } else {
+                    Err("unknown raw indirect count")
+                })
+            })
+        } else { None };
+        let (count_buffer, count_offset) = match &raw_gate {
+            Some(Ok(gate)) => (Some(gate.buffer()), 0),
+            _ => (counter.as_ref().map(|(s, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at)| s.offset(*at))),
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -8351,8 +8403,8 @@ impl State {
                     max,
                     &bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    count_buffer,
+                    count_offset,
                 )
             }
         };
@@ -8370,6 +8422,18 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if crate::rrraw::state::boot_mode() {
+                match raw_gate {
+                    Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
+                    Some(Err(why)) => {
+                        if let Some(frame) = crate::rrraw::state::boot_frame() {
+                            crate::rrraw::state::boot_refused(frame, why);
+                        }
+                    }
+                    None if counter.is_none() => self.raw_dispatched(list, p),
+                    None => {}
+                }
+            }
             self.keep_rr_water(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);

@@ -2240,3 +2240,12 @@ mod parse_once_tests {
         assert_eq!(rules_for(&pc), rules_for_parsed(&c, translated_in(&c, &programs).ok()));
     }
 }
+
+pub use by_hash::{RR_RAW, RrRaw, rr_raw, rr_raw as rr_raw_for};
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    by_hash::with_rr_raw(raw, || translate(container))
+}
+
+pub fn rules_for_rr_raw(container: &[u8], raw: RrRaw) -> [u8; 32] {
+    by_hash::with_rr_raw(raw, || rules_for(container))
+}

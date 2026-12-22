@@ -178,6 +178,7 @@ fn asked_for() -> u64 {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
+    if crate::rrraw::armed() { return; }
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
@@ -277,6 +278,7 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    crate::rrraw::guides::surfaces::render_frame_begins();
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -306,6 +308,10 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    if crate::rrraw::armed() {
+        crate::rrraw::clear();
+        *RAW_SIZES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     crate::slotfree::frame_reset();
     if crate::rr::asked() {
         crate::rr::reset_guides(None);
@@ -1221,6 +1227,13 @@ impl Drop for Feature {
 }
 
 /// A context the title made.
+type RawSizes = ([u32; 2], [u32; 2]);
+static RAW_SIZES: Mutex<Option<RawSizes>> = Mutex::new(None);
+
+pub(crate) fn live_sizes() -> Option<RawSizes> {
+    *RAW_SIZES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Context {
     flags: u32,
     max_render: [u32; 2],
@@ -1364,6 +1377,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         dispatches: AtomicU64::new(0),
         fsr,
     };
+    if crate::rrraw::armed() {
+        *RAW_SIZES.lock().unwrap_or_else(|e| e.into_inner()) = Some((ctx.max_render, ctx.max_upscale));
+    }
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -1958,6 +1974,23 @@ impl<T> FeatureSlot<T> {
     }
 }
 
+pub(crate) fn raw_trace_camera_matrices(
+    camera: crate::rrraw::hit::Camera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if render.contains(&0) || (camera.projection[3][2] > 0.0) != depth_inverted {
+        return None;
+    }
+    let scale = [camera.projection[0][0], camera.projection[1][1]];
+    let pose = crate::rrhit::GpuCamera::from_rh_pose(camera.world_to_view, camera.position, scale)?;
+    let mut clip = view_to_clip(planes, fov, pose.scale[1] / pose.scale[0], depth_inverted)?;
+    clip[2] = clip[2].map(|v| -v);
+    Some([pose.world_to_view_lh, clip])
+}
+
 fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
@@ -2142,6 +2175,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let title_jitter = jitter;
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
@@ -2203,6 +2237,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let rr_requested = crate::rr::asked();
+    if crate::rrraw::armed() {
+        *RAW_SIZES.lock().unwrap_or_else(|e| e.into_inner()) = Some((render, upscale));
+    }
     let rr_ready = rr_requested && crate::rr::available();
     if reset && rr_ready {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
@@ -2259,16 +2296,54 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
 
         if rr_ready
-            && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res, depth_res)
+            && let Some(mut guides) = crate::rr::gather(list, render, ctx.flags, color_res, depth_res)
         {
             let rr_request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, raw, render, rr_request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
-                let rr_reset = reset || crate::rr::switching(true);
+                let mut wtv = guides.view.map(|v| v.world_to_view);
+                let mut vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let boot = crate::rrraw::state::boot_frame();
+                let mut hit_recorded = false;
+                if let Some(frame) = boot {
+                    let trace_camera = depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
+                    // VODKA's stock matrices are right-handed. The Beer interface
+                    // and its fallback camera use left-handed matrices.
+                    if let Some([view, clip]) = trace_camera.and_then(|camera| {
+                        raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted)
+                    }) {
+                        wtv = Some(view);
+                        vtc = Some(clip);
+                    } else {
+                        if let Some(view) = &mut wtv {
+                            for row in view { row[2] = -row[2]; }
+                        }
+                        if let Some(clip) = &mut vtc { clip[2] = clip[2].map(|v| -v); }
+                    }
+                    let record = || {
+                        use crate::rrraw::{self, guides};
+                        let depth = depth_res.ok_or("no raw scene depth")?;
+                        let hit = guides.hit.as_ref().ok_or("no raw hit target")?;
+                        let camera = trace_camera
+                            .or_else(|| Some(rrraw::hit::Camera::from_lh([wtv?, vtc?])))
+                            .ok_or("no raw camera")?;
+                        let trace = rrraw::boot_hit_trace(frame, depth, render, camera)?;
+                        let targets = guides::Targets { specular: &guides.specular, normals: &guides.normals, hit };
+                        rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets,
+                            title_jitter, frame.token, guides::surfaces::capture_key())
+                    };
+                    match record() {
+                        Ok(()) => hit_recorded = true,
+                        Err(why) => {
+                            crate::rrraw::state::boot_refused(frame, why);
+                            guides.hit = None;
+                        }
+                    }
+                }
+                let rr_reset = reset || crate::rr::switching(true)
+                    || (boot.is_some() && crate::rrraw::state::boot_eval_reset());
                 let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let (result, rr_reset) = {
@@ -2291,6 +2366,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
+                if let Some(frame) = boot {
+                    crate::rrraw::state::boot_evaluated(frame, hit_recorded, succeeded(result), true);
+                }
                 if succeeded(result) {
                     let keep = keep_sr_with_rr();
                     if keep != Some(true)

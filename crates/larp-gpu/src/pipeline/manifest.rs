@@ -1162,6 +1162,8 @@ mod tests {
             ("LARP_TITLE_WATCHDOG", "0"),
             ("LARP_RR", "1"),
             ("LARP_RAY_RECONSTRUCTION", "1"),
+            ("LARP_RR_RAW", "1"),
+            ("LARP_RR_RAW_TITLE", "beer"),
             ("LARP_RR_FRESH_FRAMES", "2"),
             ("LARP_RR_PREWARM_SR", "0"),
             ("LARP_DLSS_KEEP_SR", "0"),
