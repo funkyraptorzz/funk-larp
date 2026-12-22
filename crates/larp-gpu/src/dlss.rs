@@ -2399,9 +2399,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let boot = crate::rrraw::state::boot_frame();
         // Fetch the Beer RR camera before `rr::gather` so `rr::convert` has real per-pixel
         // view rays (N.V) for EnvBRDFApprox2 instead of falling back to hardcoded nov = 0.5.
+        // When `ffxDispatch` records ahead of `boot_trace` on another worker thread, fall back
+        // to the live CPU viewport camera (`dlssfg::rr_view`) so `WorldToViewMatrix`, `rr::convert`,
+        // and `rrraw::boot_hit_trace` never lose their camera or falsely reset RR history.
         let trace_camera = boot.and_then(|frame| {
             depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter))
         });
+        let override_view = trace_camera
+            .map(crate::rr::View::from_raw_camera)
+            .or_else(|| boot.and_then(|_| crate::dlssfg::rr_view(planes, fov, depth_inverted)));
         let mask_mode = rr_mask_mode();
         let rr_masks = if mask_mode == RrMaskMode::Bias {
             [
@@ -2420,7 +2426,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 ctx.flags,
                 color_res,
                 depth_res,
-                trace_camera.map(crate::rr::View::from_raw_camera),
+                override_view,
                 mask_mode != RrMaskMode::Off,
                 rr_masks,
             )

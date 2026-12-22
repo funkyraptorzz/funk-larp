@@ -1568,6 +1568,19 @@ impl View {
     }
 }
 
+/// Reads the title's live CPU viewport camera into an RH `crate::rr::View`
+/// for DLSS Ray Reconstruction when no GPU-recorded camera (`71883e40` or
+/// `boot_trace_camera`) has recorded yet on this frame.
+pub(crate) fn rr_view(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<crate::rr::View> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    let world_to_view = single(&view.from_world);
+    let view_to_world = single(&view.to_world);
+    let position = [view_to_world[3][0], view_to_world[3][1], view_to_world[3][2]];
+    let scale = [view.to_clip[0][0] as f32, view.to_clip[1][1] as f32];
+    Some(crate::rr::View { world_to_view, view_to_world, position, scale })
+}
+
 /// A list of ours and its allocator, our fence's value behind its last
 /// run, and that run's marks for the card's time.
 struct OwnList {
