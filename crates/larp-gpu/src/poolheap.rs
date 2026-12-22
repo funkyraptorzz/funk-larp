@@ -65,8 +65,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 
 const PAGE: usize = 64 << 10;
@@ -162,10 +165,32 @@ pub(crate) fn gone(object: usize, address: usize) {
     }
 }
 
+/// Whether `desc` matches one of the title's opaque deferred G-buffer guide targets
+/// (slots 0..=2: diffuse albedo, normals+smoothness, specular albedo).
+fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && desc.MipLevels <= 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count <= 1
+        && desc.Width >= 512
+        && desc.Height >= 288
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        )
+}
+
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    if crate::dlss::rr_available() && is_rr_guide_target(desc) {
+        return None;
+    }
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);

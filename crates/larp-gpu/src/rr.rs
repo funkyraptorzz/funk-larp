@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use crate::host::HostList;
 
@@ -382,6 +384,23 @@ impl View {
         world_to_view[3][3] = 1.0;
         Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
+
+    /// Converts a stamped Beer RR trace camera (RH `-Z` forward, world-space eye) into `View`.
+    pub(crate) fn from_raw_camera(c: crate::rrraw::hit::Camera) -> View {
+        let mut world_to_view = c.world_to_view;
+        for j in 0..3 {
+            world_to_view[3][j] = -(0..3)
+                .map(|i| f64::from(c.position[i]) * f64::from(world_to_view[i][j]))
+                .sum::<f64>() as f32;
+        }
+        world_to_view[3][3] = 1.0;
+        View {
+            world_to_view,
+            view_to_world: c.view_to_world,
+            position: c.position,
+            scale: [c.projection[0][0], c.projection[1][1]],
+        }
+    }
 }
 
 pub(crate) fn note_view(words: &[u32]) {
@@ -426,6 +445,12 @@ pub(crate) fn wants_water() -> bool {
 pub(crate) fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
+}
+
+/// `LARP_RR_SANITIZE_COLOR` (default ON): clamps NaN/Inf/negative HDR texels before RR evaluation.
+pub(crate) fn sanitize_color_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_SANITIZE_COLOR").unwrap_or(true))
 }
 
 fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
@@ -503,6 +528,7 @@ pub(crate) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    pub color: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
@@ -580,12 +606,16 @@ fn said_once(why: String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
+    override_view: Option<View>,
+    want_reactive: bool,
+    masks: [Option<(&ID3D12Resource, DXGI_FORMAT)>; 2],
 ) -> Option<Guides> {
     let taken_water = water::take(render);
     let map = match map() {
@@ -628,7 +658,7 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh);
+    let view = override_view.or_else(|| view(&fresh));
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -669,12 +699,72 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
+        // Bracket non-aliased G-buffer guide inputs with explicit SHADER_RESOURCE barriers
+        // if their current host layout is not already shader-readable (matches LMB transition_rr_guides).
+        let mut guide_enter = smallvec::SmallVec::<[crate::barriers::Texture; 4]>::new();
+        let mut guide_leave = smallvec::SmallVec::<[crate::barriers::Texture; 4]>::new();
+        let mut seen_raw = smallvec::SmallVec::<[usize; 4]>::new();
+        for &slot in &[map.albedo, map.normals, map.roughness_slot(), map.specular] {
+            let Some(&addr) = bound.slots.get(slot) else { continue };
+            let title = addr as crate::object::This;
+            if crate::resource::alias_of(title).is_some() {
+                continue;
+            }
+            let Some(copy) = crate::resource::host_copy(title) else { continue };
+            if copy.rest().is_some() {
+                continue;
+            }
+            let raw_ptr = copy.texture.as_raw() as usize;
+            if seen_raw.contains(&raw_ptr) {
+                continue;
+            }
+            seen_raw.push(raw_ptr);
+            match list.guide_layout_of_now(&copy, 0) {
+                Some(crate::barriers::LAYOUT_UNDEFINED) => {
+                    static UNDEF_LOGGED: AtomicU64 = AtomicU64::new(0);
+                    let n = UNDEF_LOGGED.fetch_add(1, Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        tracing::warn!(slot, n, "Ray Reconstruction: G-buffer guide is in LAYOUT_UNDEFINED before convert");
+                    }
+                }
+                Some(layout) if !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => {
+                    let [enter, leave] = crate::barriers::around(
+                        &copy.texture,
+                        [0; 6],
+                        layout,
+                        crate::barriers::ACCESS_SHADER_RESOURCE,
+                    );
+                    guide_enter.push(enter);
+                    guide_leave.push(leave);
+                }
+                _ => {}
+            }
+        }
+        if !guide_enter.is_empty() {
+            crate::barriers::record_textures(&list.list, &guide_enter);
+        }
+        let made = convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            color,
+            want_reactive,
+            &masks,
+            sanitize_color_on(),
+            view,
+            water.as_ref(),
+        );
+        if !guide_leave.is_empty() {
+            crate::barriers::record_textures(&list.list, &guide_leave);
+        }
+        let made = match made {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        // The hit distance, reactive mask, and sanitized color are made only where their input is.
+        let convert::Outputs { albedo, specular, normals, hit, reactive, color: clean_color } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -682,6 +772,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
+            color: clean_color,
             specular_mv,
             packed: true,
             converted: true,
@@ -721,6 +812,7 @@ pub(crate) fn gather(
         roughness,
         hit,
         reactive: None,
+        color: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,

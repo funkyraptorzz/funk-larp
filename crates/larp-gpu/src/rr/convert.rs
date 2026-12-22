@@ -94,6 +94,16 @@ RWTexture2D<unorm float> reactive_out : register(u4);
 // For keep_water alone.
 RWTexture2D<float> water_depth_out : register(u5);
 RWTexture2D<unorm float4> water_out : register(u6);
+// Sanitized HDR InColor for Ray Reconstruction (bit 5 = 32u).
+RWTexture2D<float4> color_out : register(u7);
+
+float clean_mask(float v) {
+    return isfinite(v) ? saturate(v) : 0.0;
+}
+
+float clean_hdr(float v) {
+    return (isfinite(v) && v > 0.0) ? min(v, 65000.0) : 0.0;
+}
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -139,13 +149,14 @@ void scene(uint3 id) {
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
-    if ((flags & 2u) != 0u) {
-        float bias = 0.0;
-        if ((flags & 4u) != 0u) {
-            bias = saturate(reactive_in[id.xy]);
-        } else {
-            float3 c = color_in[id.xy].rgb;
-            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+    if ((flags & (2u | 32u)) != 0u) {
+        float4 c4 = color_in[id.xy];
+        float3 safe = float3(clean_hdr(c4.x), clean_hdr(c4.y), clean_hdr(c4.z));
+        if ((flags & 32u) != 0u) {
+            color_out[id.xy] = float4(safe, isfinite(c4.w) ? saturate(c4.w) : 1.0);
+        }
+        if ((flags & 2u) != 0u) {
+            float bias = 0.0;
             float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
             if (luma > 4.0) {
                 // Local 3x3 spatial-contrast guard (LMB v0.8.1): flat sunlit daylight
@@ -165,7 +176,7 @@ void scene(uint3 id) {
                             continue;
                         }
                         float3 nc = color_in[uint2(nq)].rgb;
-                        float3 nsafe = all(isfinite(nc)) ? max(nc, 0.0) : float3(0.0, 0.0, 0.0);
+                        float3 nsafe = float3(clean_hdr(nc.x), clean_hdr(nc.y), clean_hdr(nc.z));
                         n_sum += dot(nsafe, float3(0.2126, 0.7152, 0.0722));
                         n_cnt += 1u;
                     }
@@ -179,11 +190,14 @@ void scene(uint3 id) {
                     }
                 }
             }
+            if ((flags & 4u) != 0u) {
+                bias = max(bias, clean_mask(reactive_in[id.xy]));
+            }
+            if ((flags & 8u) != 0u) {
+                bias = max(bias, clean_mask(transparency_in[id.xy]));
+            }
+            reactive_out[id.xy] = bias;
         }
-        if ((flags & 8u) != 0u) {
-            bias = max(bias, saturate(transparency_in[id.xy]));
-        }
-        reactive_out[id.xy] = bias;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -274,9 +288,9 @@ void keep_water(uint3 id : SV_DispatchThreadID) {
 const CONSTANTS: u32 = 16;
 /// The table's shader resource views, `t0..t10`, from its start.
 const SRVS: u32 = 11;
-/// The table's unordered access views, `u0..u6`, after the SRVs: the [`GUIDES`], then the kept
-/// water's depth and surface ([`super::water`]).
-const UAVS: u32 = 7;
+/// The table's unordered access views, `u0..u7`, after the SRVs: the [`GUIDES`], the kept
+/// water's depth and surface ([`super::water`]), and sanitized `color_out`.
+const UAVS: u32 = 8;
 
 /// The root table's ranges, as [`Table`] fills a slot.
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -551,6 +565,7 @@ enum Guide {
     Normals,
     Hit,
     Reactive,
+    Color(DXGI_FORMAT),
 }
 
 impl Guide {
@@ -559,12 +574,26 @@ impl Guide {
             Guide::Albedo | Guide::Specular | Guide::Normals => FORMAT,
             Guide::Hit => HIT_FORMAT,
             Guide::Reactive => REACTIVE_FORMAT,
+            Guide::Color(fmt) => fmt,
         }
     }
 }
 
+/// Maps an HDR `InColor` texture format to its exact UAV-compatible typed format for NaN sanitization.
+pub(super) fn sanitize_color_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    Some(match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_UNORM => DXGI_FORMAT_R16G16B16A16_UNORM,
+        _ => return None,
+    })
+}
+
 /// The targets made for one render size: the three guides always, the hit
-/// distance and the reactive mask from the first frame that has their
+/// distance, reactive mask, and sanitized color from the first frame that has their
 /// input, then kept while the size holds (an input that comes and goes
 /// makes nothing again).
 struct Targets<T> {
@@ -572,24 +601,27 @@ struct Targets<T> {
     guides: [T; 3],
     hit: Option<T>,
     reactive: Option<T>,
+    color: Option<(T, DXGI_FORMAT)>,
 }
 
-/// A conversion's outputs: the hit distance and the reactive mask only
-/// where their input is.
+/// A conversion's outputs: the hit distance, reactive mask, and sanitized color
+/// only where their input is.
 pub(super) struct Outputs<T = ID3D12Resource> {
     pub albedo: T,
     pub specular: T,
     pub normals: T,
     pub hit: Option<T>,
     pub reactive: Option<T>,
+    pub color: Option<T>,
 }
 
 /// This frame's targets from `held`, made with `make` where the size
-/// changed or an output `want`ed (hit distance, reactive mask) has none.
+/// changed or an output `want`ed (hit distance, reactive mask, sanitized color) has none.
 fn fill<T: Clone, E>(
     held: &mut Option<Targets<T>>,
     size: [u32; 2],
     want: [bool; 2],
+    want_color: Option<DXGI_FORMAT>,
     mut make: impl FnMut(Guide) -> Result<T, E>,
 ) -> Result<Outputs<T>, E> {
     // The old size's go first: the card need not hold both sizes at once.
@@ -597,7 +629,7 @@ fn fill<T: Clone, E>(
         Some(t) => held.insert(t),
         None => {
             let guides = [make(Guide::Albedo)?, make(Guide::Specular)?, make(Guide::Normals)?];
-            held.insert(Targets { size, guides, hit: None, reactive: None })
+            held.insert(Targets { size, guides, hit: None, reactive: None, color: None })
         }
     };
     if want[0] && t.hit.is_none() {
@@ -606,6 +638,11 @@ fn fill<T: Clone, E>(
     if want[1] && t.reactive.is_none() {
         t.reactive = Some(make(Guide::Reactive)?);
     }
+    if let Some(fmt) = want_color
+        && t.color.as_ref().is_none_or(|(_, existing)| *existing != fmt)
+    {
+        t.color = Some((make(Guide::Color(fmt))?, fmt));
+    }
     let [albedo, specular, normals] = t.guides.clone();
     Ok(Outputs {
         albedo,
@@ -613,6 +650,7 @@ fn fill<T: Clone, E>(
         normals,
         hit: t.hit.clone().filter(|_| want[0]),
         reactive: t.reactive.clone().filter(|_| want[1]),
+        color: want_color.and_then(|fmt| t.color.as_ref().filter(|(_, f)| *f == fmt).map(|(tex, _)| tex.clone())),
     })
 }
 
@@ -666,9 +704,14 @@ pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI
     Ok(texture)
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
+fn targets(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    want: [bool; 2],
+    want_color: Option<DXGI_FORMAT>,
+) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    fill(&mut held.0, size, want, |guide| {
+    fill(&mut held.0, size, want, want_color, |guide| {
         let made = create_texture(device, size, guide.format());
         if made.is_ok() {
             tracing::info!(?size, ?guide, "Ray Reconstruction: guide texture made");
@@ -737,9 +780,10 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
-    masks: &[Option<(ID3D12Resource, DXGI_FORMAT)>; 2],
+    masks: &[Option<(&ID3D12Resource, DXGI_FORMAT)>; 2],
     water: Option<&Water>,
     outputs: &[Option<&ID3D12Resource>; 5],
+    color_out: Option<(&ID3D12Resource, DXGI_FORMAT)>,
 ) {
     // SAFETY: live resources.
     let own = |t: Option<&ID3D12Resource>, or| t.map_or(or, |t| unsafe { t.GetDesc() }.Format);
@@ -747,9 +791,12 @@ fn make_views(
         table.srv(i, Some(input.texture), view_format(input));
     }
     table.srv(4, hit, own(hit, DXGI_FORMAT_R32_FLOAT));
-    table.srv(5, color, own(color, FORMAT));
+    let color_srv_fmt = color
+        .and_then(|c| sanitize_color_format(unsafe { c.GetDesc() }.Format))
+        .unwrap_or_else(|| own(color, FORMAT));
+    table.srv(5, color, color_srv_fmt);
     for (i, mask) in (6..).zip(masks) {
-        let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
+        let (resource, format) = mask.map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), f));
         table.srv(i, resource, format);
     }
     table.srv(8, water.map(|w| &w.surface), super::water::SURFACE);
@@ -761,6 +808,8 @@ fn make_views(
     }
     table.uav(5, None, super::water::DEPTH);
     table.uav(6, None, super::water::SURFACE);
+    let (co_tex, co_fmt) = color_out.map_or((None, FORMAT), |(r, f)| (Some(r), f));
+    table.uav(7, co_tex, co_fmt);
 }
 
 /// The outputs in the order of the shader's `u0..u4`.
@@ -774,13 +823,13 @@ struct Has {
     masks: [bool; 2],
     /// The turn the water was kept in.
     water: Option<u32>,
+    sanitize_color: bool,
 }
 
 impl Has {
     fn flags(self) -> u32 {
-        let Has { hit, reactive, masks, water } = self;
-        // Bit 5 is free.
-        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), false]
+        let Has { hit, reactive, masks, water, sanitize_color } = self;
+        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), sanitize_color]
             .into_iter()
             .rev()
             .fold(water.unwrap_or(0), |flags, bit| flags << 1 | u32::from(bit))
@@ -852,6 +901,7 @@ pub(super) fn record_keep(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -859,6 +909,9 @@ pub(super) fn record(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    want_reactive: bool,
+    masks: &[Option<(&ID3D12Resource, DXGI_FORMAT)>; 2],
+    sanitize_color: bool,
     view: Option<super::View>,
     water: Option<&Water>,
 ) -> Result<Outputs, String> {
@@ -866,24 +919,43 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some() || crate::rrraw::replaces_hit(), color.is_some()])?;
-    let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
+    let want_color = color
+        .filter(|_| sanitize_color)
+        .and_then(|c| sanitize_color_format(unsafe { c.GetDesc() }.Format));
+    let reactive_on = want_reactive && color.is_some();
+    let outputs = targets(
+        &host.device,
+        render,
+        [hit.is_some() || crate::rrraw::replaces_hit(), reactive_on],
+        want_color,
+    )?;
+    let present = [
+        Some(&outputs.albedo),
+        Some(&outputs.specular),
+        Some(&outputs.normals),
+        outputs.hit.as_ref(),
+        outputs.reactive.as_ref(),
+    ];
+    let color_out = outputs.color.as_ref().zip(want_color);
     let table = Table::new(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let masks = [None, None];
-    make_views(&table, inputs, hit, color, &masks, water, &present);
+    make_views(&table, inputs, hit, color, masks, water, &present, color_out);
     for (texture, _) in masks.iter().flatten() {
-        list.keep(texture);
+        list.keep(*texture);
     }
     for texture in water.iter().flat_map(|w| [&w.surface, &w.depth]) {
         list.keep(texture);
     }
     let has = Has {
         hit: hit.is_some(),
-        reactive: color.is_some(),
-        masks: masks.each_ref().map(Option::is_some),
+        reactive: reactive_on,
+        masks: masks.map(|m| m.is_some()),
         water: water.map(|w| w.turn),
+        sanitize_color: color_out.is_some(),
     };
-    let writes: SmallVec<[&ID3D12Resource; 5]> = present.into_iter().flatten().collect();
+    let mut writes: SmallVec<[&ID3D12Resource; 6]> = present.into_iter().flatten().collect();
+    if let Some((c, _)) = color_out {
+        writes.push(c);
+    }
     run(list, (&made.root, &made.pso), &table, &constants(render, view, has), &writes);
     drop(writes);
     Ok(outputs)
@@ -950,7 +1022,7 @@ mod tests {
             assert_eq!(SOURCE.matches(&format!("register(u{u})")).count(), 1, "u{u}");
         }
         assert!(!SOURCE.contains(&format!("register(u{UAVS})")));
-        assert_eq!(GUIDES.len() + 2, UAVS as usize, "the guides, and the kept water's depth and surface");
+        assert_eq!(GUIDES.len() + 3, UAVS as usize, "the guides, the kept water's depth and surface, and sanitized color");
 
         // The table as `Table` fills a slot: the SRVs, then the UAVs.
         let ranges = ranges();
@@ -991,7 +1063,11 @@ mod tests {
     fn optional_guides_are_written_only_when_their_input_is_there() {
         // A frame without the input binds a null view for the optional target:
         // the shader writes it only under its flag.
-        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] =")] {
+        for (flag, write) in [
+            ("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="),
+            ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] ="),
+            ("if ((flags & 32u) != 0u) {", "color_out[id.xy] ="),
+        ] {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
@@ -1003,7 +1079,8 @@ mod tests {
             let flags_of = |has| constants([1280, 720], None, has)[15];
             assert_eq!(flags_of(Has { reactive: true, masks, ..Has::default() }), flags);
             assert_eq!(flags_of(Has { hit: true, masks, ..Has::default() }), 1);
-            assert_eq!(flags_of(Has { hit: true, reactive: true, masks, water: Some(2) }), flags + 17 + (2 << 6));
+            assert_eq!(flags_of(Has { hit: true, reactive: true, masks, water: Some(2), sanitize_color: false }), flags + 17 + (2 << 6));
+            assert_eq!(flags_of(Has { reactive: true, masks, sanitize_color: true, ..Has::default() }), flags + 32);
         }
         assert_eq!(Has { water: Some(0), ..Has::default() }.flags(), 16);
     }
@@ -1125,7 +1202,7 @@ mod tests {
             // The second time for the water of another frame than was kept last.
             for wet in [true, false] {
                 let water = water(if wet { turn } else { (turn + 1) % TURNS });
-                let made = record(&list, size, kinds, &inputs, scene.then_some(&scene_hit), None, None, Some(&water)).unwrap();
+                let made = record(&list, size, kinds, &inputs, scene.then_some(&scene_hit), None, false, &[None, None], false, None, Some(&water)).unwrap();
                 assert_eq!(made.hit.is_some(), scene);
                 let hit = made.hit.as_ref().map(|hit| copied(&list, device, hit));
                 seen.push((scene, wet, copied(&list, device, &made.albedo), hit));
@@ -1172,15 +1249,14 @@ mod tests {
     }
 
     #[test]
-    fn mask_combine_uses_luminance_only_without_a_title_mask() {
+    fn mask_combine_combines_firefly_with_title_and_transparency_masks() {
+        let reactive_block = block_after("if ((flags & 2u) != 0u) {");
+        assert!(reactive_block.contains("neighbor_mean * 2.5"));
+        assert!(reactive_block.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;"));
         let title = block_after("if ((flags & 4u) != 0u) {");
-        assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
-        let fallback = block_after("} else {");
-        assert!(fallback.contains("color_in[id.xy]"));
-        assert!(fallback.contains("neighbor_mean * 2.5"));
-        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;"));
+        assert_eq!(title.trim(), "bias = max(bias, clean_mask(reactive_in[id.xy]));");
         let glass = block_after("if ((flags & 8u) != 0u) {");
-        assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
+        assert_eq!(glass.trim(), "bias = max(bias, clean_mask(transparency_in[id.xy]));");
     }
 
     #[test]
@@ -1216,18 +1292,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eighteen_views_a_slot() {
-        assert_eq!(VIEWS, 18);
-        assert_eq!(ring_descriptors(RING_SLOTS), 18 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 36 * RING_SLOTS as u32);
+    fn ring_holds_nineteen_views_a_slot() {
+        assert_eq!(VIEWS, 19);
+        assert_eq!(ring_descriptors(RING_SLOTS), 19 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 38 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 18 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 18 * 32);
+        assert_eq!(slot_offset(1, step), 19 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 19 * 32);
     }
 
     #[test]
@@ -1290,7 +1366,7 @@ mod tests {
     #[ignore = "requires D3D12; real guide textures, no title, no DLSS"]
     fn a_frame_reset_without_dlss_lets_the_guides_go() {
         let host = crate::host::host().unwrap();
-        targets(&host.device, [64, 32], [true, true]).unwrap();
+        targets(&host.device, [64, 32], [true, true], None).unwrap();
         assert!(TARGETS.lock().unwrap().0.is_some());
         crate::dlss::resetting();
         assert!(TARGETS.lock().unwrap().0.is_none());
@@ -1306,8 +1382,8 @@ mod tests {
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         ready(&host.device, kinds);
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, false, &[None, None], false, None, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), true, &[None, None], true, None, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
@@ -1334,7 +1410,7 @@ mod tests {
         want: [bool; 2],
         made: &mut Vec<Guide>,
     ) -> Outputs<(Guide, u32)> {
-        fill(held, size, want, |g| {
+        fill(held, size, want, None, |g| {
             made.push(g);
             Ok::<_, ()>((g, made.len() as u32))
         })

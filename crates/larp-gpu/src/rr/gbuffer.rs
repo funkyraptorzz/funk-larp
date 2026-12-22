@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use smallvec::SmallVec;
@@ -63,8 +63,44 @@ impl SizeCache {
 }
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
+static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static GUIDE_DISCARDS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+    if resource == 0 || !super::ready() {
+        return None;
+    }
+    GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+}
+
+/// Whether a title barrier taking a G-buffer guide target to `LAYOUT_UNDEFINED`
+/// should keep its host layout (no `DISCARD` flag, private unpooled non-aliased
+/// backing) so DLSS Ray Reconstruction can still sample the guides written this frame.
+pub(crate) fn keeps_guide_layout(layout: [u32; 2], flags: u32, guide: bool, pooled: bool, aliased: bool) -> bool {
+    const UNDEFINED: u32 = u32::MAX;
+    const DISCARD: u32 = 1;
+    guide && !pooled && !aliased && flags & DISCARD == 0 && layout[0] != UNDEFINED && layout[1] == UNDEFINED
+}
+
+pub(crate) fn guide_discarded(slot: usize, layout: [u32; 2], kept: bool) {
+    let seen = GUIDE_DISCARDS.fetch_add(1, Relaxed);
+    if seen < 8 || seen % 4096 == 0 {
+        tracing::info!(
+            slot,
+            ?layout,
+            kept,
+            seen = seen + 1,
+            "Ray Reconstruction: title transitioned G-buffer guide target to UNDEFINED"
+        );
+    }
+}
 
 pub(super) fn reset(keep_frame: Option<u64>) {
+    if keep_frame.is_none() {
+        for target in &GUIDE_TARGETS {
+            target.store(0, Relaxed);
+        }
+    }
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
 }
 
@@ -311,6 +347,11 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 .collect();
             tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
         }
+        for (dst, slot) in GUIDE_TARGETS.iter().zip([map.albedo, map.normals, map.specular]) {
+            if let Some(s) = resolved.get(slot) {
+                dst.store(s.resource, Relaxed);
+            }
+        }
         LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
             frame,
             slots: resolved.iter().map(|s| s.resource).collect(),
@@ -325,6 +366,20 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_guide_layout_only_for_unpooled_non_aliased_non_discard_undef_transitions() {
+        let undef = u32::MAX;
+        assert!(keeps_guide_layout([1, undef], 0, true, false, false));
+        assert!(keeps_guide_layout([2, undef], 0, true, false, false));
+        assert!(!keeps_guide_layout([1, undef], 1, true, false, false));
+        assert!(!keeps_guide_layout([1, undef], 0, false, false, false));
+        assert!(!keeps_guide_layout([1, undef], 0, true, true, false));
+        assert!(!keeps_guide_layout([1, undef], 0, true, false, true));
+        assert!(!keeps_guide_layout([undef, undef], 0, true, false, false));
+        assert!(!keeps_guide_layout([undef, 2], 0, true, false, false));
+        assert!(!keeps_guide_layout([1, 2], 0, true, false, false));
+    }
 
     #[test]
     fn tracking_rechecks_eligibility_and_requires_an_exact_valid_layout() {

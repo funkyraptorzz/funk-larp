@@ -2130,6 +2130,62 @@ const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 const MASK_OFFSET: usize = 0xD8;
 const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
 const _: () = assert!(MASK_STATE == 0x100);
+const TRANSPARENCY_OFFSET: usize = 0x108;
+const TRANSPARENCY_STATE: usize = TRANSPARENCY_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(TRANSPARENCY_STATE == 0x130);
+
+/// `LARP_DLSS_RR_MASK=bias|firefly|off` (default `bias`): controls `DLSS.Input.Bias.Current.Color.Mask` for RR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RrMaskMode {
+    Bias,
+    Firefly,
+    Off,
+}
+
+fn rr_mask_mode() -> RrMaskMode {
+    static MODE: OnceLock<RrMaskMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_DLSS_RR_MASK").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("none") => {
+            RrMaskMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("firefly") => RrMaskMode::Firefly,
+        _ => RrMaskMode::Bias,
+    })
+}
+
+fn rr_mask_srv_format(
+    texture: &ID3D12Resource,
+    render: [u32; 2],
+) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize == 0
+        || desc.SampleDesc.Count != 1
+        || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != D3D12_RESOURCE_FLAG_NONE
+        || desc.Width < u64::from(render[0])
+        || desc.Height < render[1]
+    {
+        return None;
+    }
+    Some(match desc.Format {
+        DXGI_FORMAT_R8_TYPELESS | DXGI_FORMAT_R8_UNORM => DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_FLOAT => DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R8G8_TYPELESS | DXGI_FORMAT_R8G8_UNORM => DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        }
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        _ => return None,
+    })
+}
 
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
@@ -2202,6 +2258,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    let raw_transparency = resource(TRANSPARENCY_OFFSET);
+    let title_transparency = if raw_transparency == title_mask { std::ptr::null_mut() } else { raw_transparency };
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     let title_jitter = jitter;
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
@@ -2306,11 +2364,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mask_state = (!title_mask.is_null() && crate::resource::host_side(title_mask).is_some())
             .then(|| read::<u32>(desc, MASK_STATE));
         let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
-        let (reactive, restore_mask) = reactive_input(
+        let (reactive_res, restore_mask) = reactive_input(
             mask_state,
             mask_alias.is_some(),
             |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
-            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+            || resolved_input(list, title_mask, mask_alias),
+        );
+        let reactive = reactive_res.map(ID3D12Resource::as_raw);
+        let transparency_state = (rr_ready
+            && rr_mask_mode() == RrMaskMode::Bias
+            && !title_transparency.is_null()
+            && crate::resource::host_side(title_transparency).is_some())
+        .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
+        let transparency_alias = transparency_state.and_then(|_| crate::resource::alias_of(title_transparency));
+        let (transparency_res, restore_transparency) = reactive_input(
+            transparency_state,
+            transparency_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_transparency as usize, u32::MAX, from, to),
+            || resolved_input(list, title_transparency, transparency_alias),
         );
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
@@ -2326,11 +2397,39 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let raw_eval = crate::rrraw::begin_eval(rr_ready);
         let boot = crate::rrraw::state::boot_frame();
+        // Fetch the Beer RR camera before `rr::gather` so `rr::convert` has real per-pixel
+        // view rays (N.V) for EnvBRDFApprox2 instead of falling back to hardcoded nov = 0.5.
+        let trace_camera = boot.and_then(|frame| {
+            depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter))
+        });
+        let mask_mode = rr_mask_mode();
+        let rr_masks = if mask_mode == RrMaskMode::Bias {
+            [
+                reactive_res.and_then(|t| rr_mask_srv_format(t, render).map(|f| (t, f))),
+                transparency_res.and_then(|t| rr_mask_srv_format(t, render).map(|f| (t, f))),
+            ]
+        } else {
+            [None, None]
+        };
         let mut reconstructed = None;
         let mut hit_recorded = false;
-        if rr_ready
-            && let Some(mut guides) = crate::rr::gather(list, render, ctx.flags, color_res, depth_res)
-        {
+        let gathered = if rr_ready {
+            crate::rr::gather(
+                list,
+                render,
+                ctx.flags,
+                color_res,
+                depth_res,
+                trace_camera.map(crate::rr::View::from_raw_camera),
+                mask_mode != RrMaskMode::Off,
+                rr_masks,
+            )
+        } else {
+            None
+        };
+        // Only the conversion reads the transparency texture.
+        drop(restore_transparency);
+        if let Some(mut guides) = gathered {
             // NGX DLSS-RR contract (LMB v0.8.1): never set DLSS_AUTO_EXPOSURE on RR;
             // ExposureTexture is bound when present and NULL when absent.
             let rr_request = FeatureRequest { packed: Some(guides.packed), auto_exposure: false, ..request };
@@ -2342,7 +2441,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let mut vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
 
                 if let Some(frame) = boot {
-                    let trace_camera = depth_res.and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
                     // VODKA's stock matrices are right-handed. The Beer interface
                     // and its fallback camera use left-handed matrices.
                     if let Some([view, clip]) = trace_camera.and_then(|camera| {
@@ -2414,12 +2512,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 let rr_reset = reset || raw_eval.reset || crate::rr::switching(true)
                     || (boot.is_some() && crate::rrraw::state::boot_eval_reset());
-                let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
+                let rr_reactive = match mask_mode {
+                    RrMaskMode::Off => None,
+                    RrMaskMode::Firefly => guides.reactive.as_ref().map(Interface::as_raw),
+                    RrMaskMode::Bias => guides.reactive.as_ref().map(Interface::as_raw).or(reactive),
+                };
+                let rr_color = guides.color.as_ref().map_or(color, Interface::as_raw);
+                {
+                    static LOGGED_RR_INPUTS: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_RR_INPUTS.swap(true, Relaxed) {
+                        tracing::info!(
+                            ?mask_mode,
+                            reactive_given = reactive_res.is_some(),
+                            transparency_given = transparency_res.is_some(),
+                            rr_mask_bound = rr_reactive.is_some(),
+                            rr_color_sanitized = guides.color.is_some(),
+                            rr_camera_valid = guides.view.is_some(),
+                            trace_camera_valid = trace_camera.is_some(),
+                            wtv_valid = wtv.is_some(),
+                            vtc_valid = vtc.is_some(),
+                            hit_bound = guides.hit.is_some(),
+                            "DLSS Ray Reconstruction: evaluation inputs active"
+                        );
+                    }
+                }
+                // Flush any held/folded barriers on the host command list before NGX runs.
+                list.list.flush();
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let (result, rr_reset) = {
                     let _held = lock();
                     let rr_reset = feature.history.needs_reset(dispatch, rr_reset);
-                    set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
+                    set_eval_common(&map, rr_color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
                     map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
