@@ -148,7 +148,7 @@ pub const PROFILES: &[Profile] = &[
             ("hair_simulation_quality", "high"),
             ("pom_quality", "high"),
             ("directional_shadow_quality", "high"),
-            ("local_shadow_quality", "medium"),
+            ("local_shadow_quality", "high"),
             ("shadow_soft_shadows", "high"),
             ("shadow_alpha_shadow_quality", "full"),
             ("shadow_grass_shadows", "high"),
@@ -256,7 +256,13 @@ impl Profile {
             ("draw_scale", self.draw),
             ("crowd_density", self.crowds),
             ("traffic_density", self.traffic),
-            ("ray_reconstruction", if self.ray_reconstruction_off { "off" } else { "default" }),
+            ("ray_reconstruction", if self.ray_reconstruction_off {
+                "off"
+            } else if nvidia && matches!(self.id, "ps5_pro" | "pc_high_plus" | "pc_ultra") {
+                "on"
+            } else {
+                "default"
+            }),
             ("rr_raw", if nvidia && matches!(self.id, "ps5_pro" | "pc_high_plus" | "pc_ultra") { "on" } else { "default" }),
         ];
         if self.frame_gen {
@@ -284,6 +290,7 @@ impl Profile {
         out.extend([
             ("aniso_16", "on"),
             ("rt_ultra", "off"),
+            ("rt_local_shadows", "low"),
             ("stream_budget", "default"),
             ("kept_mips_mb", "default"),
         ].into_iter().filter(|(key, _)| !self.extra.iter().any(|(extra_key, _)| extra_key == key)));

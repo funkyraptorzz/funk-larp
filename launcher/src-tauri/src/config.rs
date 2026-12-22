@@ -668,7 +668,7 @@ pub const PRESETS: &[Preset] = &[
             ("hair_simulation_quality", "high"),
             ("pom_quality", "high"),
             ("directional_shadow_quality", "high"),
-            ("local_shadow_quality", "medium"),
+            ("local_shadow_quality", "high"),
             ("shadow_soft_shadows", "high"),
             ("shadow_alpha_shadow_quality", "full"),
             ("shadow_grass_shadows", "high"),
