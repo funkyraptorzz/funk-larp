@@ -4446,7 +4446,7 @@ pub(crate) struct HostList {
     /// host queue `crate::queues::COMPUTE` with `crate::queues::async_compute`
     /// ([`HostList::is_compute`]); its prelude and list behind are made of
     /// the same type. Fixed when the list is made.
-    compute: bool,
+    pub(crate) compute: bool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.

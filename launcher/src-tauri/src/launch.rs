@@ -139,6 +139,20 @@ fn command_text(script: &Path, args: &[String]) -> String {
     )
 }
 
+/// Runs the script headlessly (no console, never blocks on `Read-Host`).
+fn headless_command_text(script: &Path, args: &[String]) -> String {
+    let mut call = format!("& {}", quote(&script.display().to_string()));
+    for arg in args {
+        call.push(' ');
+        if arg.starts_with('-') {
+            call.push_str(arg);
+        } else {
+            call.push_str(&quote(arg));
+        }
+    }
+    format!("try {{ {call}; $c = $LASTEXITCODE }} catch {{ $c = 1 }}; exit $c")
+}
+
 pub fn start(install: &Install, values: &BTreeMap<String, String>) -> Result<Child, String> {
     let script = check_game(install)?;
     let script_text = fs::read_to_string(&script).unwrap_or_default();
@@ -208,10 +222,9 @@ impl PrepOutcome {
     }
 }
 
-/// Prepare Shaders: `bin\launch-funk.ps1 -Preload` with the same arguments as
-/// Play plus `-SeriesS` for the Series S profile, in a console of its own
-/// (kept open when it fails, so its message can be read). This compiles the
-/// GPU pipelines (PSOs) Play would otherwise compile while drawing.
+/// Prepare Shaders: `bin\launch-funk.ps1 -Preload` (and `-Headless` when supported)
+/// in the background with no visible console or game window, streaming progress
+/// through `preload-funk.log` to the launcher's progress bar.
 pub fn preload(install: &Install, console: &str, values: &BTreeMap<String, String>) -> Result<Child, String> {
     let script = check_game(install)?;
     let text = fs::read_to_string(&script).map_err(|e| format!("Cannot read {}: {e}", script.display()))?;
@@ -222,11 +235,18 @@ pub fn preload(install: &Install, console: &str, values: &BTreeMap<String, Strin
     args.extend(script_args(values)?);
     args.extend(switch_args(values, &text)?);
     args.push("-Preload".into());
+    if script_has_switch(&text, "Headless") {
+        args.push("-Headless".into());
+    }
     let mut command = Command::new("powershell.exe");
     command
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command_text(&script, &args)])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &headless_command_text(&script, &args)])
+        .env("LARP_PRELOAD_HEADLESS", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .current_dir(&install.root);
-    crate::process::in_new_console(&mut command)
+    crate::process::hidden(&mut command)
         .spawn()
         .map_err(|e| format!("Cannot start PowerShell: {e}"))
 }

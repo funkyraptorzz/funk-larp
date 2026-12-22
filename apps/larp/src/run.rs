@@ -306,6 +306,8 @@ pub fn run(
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base());
+    apply_level_patches(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
@@ -733,6 +735,20 @@ mod runtimes_hint_tests {
         std::fs::create_dir_all(dir.join("fsr")).unwrap();
         assert!(super::runtimes_hint(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A quality level costs the same after another level as from the start.
+fn apply_level_patches(hash: &str, base: usize) {
+    let Some(build) = larp_game::identify(hash) else {
+        return;
+    };
+    for p in build.level_leftovers {
+        // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+        match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+            Ok(()) => tracing::info!(patch = p.name, "quality levels: title code patched"),
+            Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "quality levels: patch skipped: {e}"),
+        }
     }
 }
 

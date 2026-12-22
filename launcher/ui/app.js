@@ -59,7 +59,7 @@ function render(){
  $('#footlinks').innerHTML=btn('open:root','Open folder','folder','link',false,'Open folder')+btn('classic','Classic .cmd','cmd','link',false,'Classic .cmd mode')+btn('about','About','info','preview',false,'About and shortcuts');
  $('#social').innerHTML=btn('link:discord','Discord','chat','link',false,'discord.gg/dvuUxj8F7')+btn('link:kofi','Ko-fi','heart','link',false,'ko-fi.com/funkyraptorz');
  $('#build').innerHTML=`<button class="link mono" data-do="copybuild" title="Copy build folder name"><span class="buildname">${esc(S.snap.build)}</span>${icon('copy')}</button>`;
- $('#launchinfo').innerHTML=launchInfo()+(S.snap.running?progressBar():'');
+ $('#launchinfo').innerHTML=launchInfo()+((S.snap.running||S.snap.preparing)?progressBar():'');
  view.innerHTML=({home,settings,controls,mods:modsView,saves,benchmarks,updates})[S.page]();
  // Indicators draw in only when the page or tab actually changed, not on every re-render.
  const moved=seen.page!==S.page;
@@ -317,7 +317,7 @@ reduced.addEventListener('change',e=>{
   if(!payload.running&&S.page!=='home')load(S.page)
  });
  const on=(n,f)=>window.__TAURI__.event.listen(n,({payload})=>f(payload));
- await on('launch-progress',p=>{if(S.snap?.running){S.snap.progress=p;$('#launchinfo').innerHTML=launchInfo()+progressBar()}});
+ await on('launch-progress',p=>{if(S.snap?.running||S.snap?.preparing){S.snap.progress=p;$('#launchinfo').innerHTML=launchInfo()+progressBar()}});
  await on('runtime-progress',p=>{S.rprog=p;if(S.page==='updates')render()});
  await on('release-progress',p=>{S.relprog=p;if(S.page==='updates')render()});
  await on('vise-progress',p=>{S.viseprog=p;if(S.page==='mods')render()});

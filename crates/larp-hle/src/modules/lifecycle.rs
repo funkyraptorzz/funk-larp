@@ -151,6 +151,15 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn preload_headless() -> bool {
+    let val = |k: &str| {
+        std::env::var(k).ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    };
+    val("LARP_PRELOAD") && val("LARP_PRELOAD_HEADLESS")
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -166,6 +175,11 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let style = if parent.is_null() && preload_headless() {
+        style & !wm::WS_VISIBLE
+    } else {
+        style
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -192,6 +206,11 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let style = if parent.is_null() && preload_headless() {
+        style & !wm::WS_VISIBLE
+    } else {
+        style
+    };
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(

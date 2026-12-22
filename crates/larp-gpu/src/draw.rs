@@ -5202,6 +5202,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.keep_rr_water(list, p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6089,6 +6090,30 @@ impl State {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
         }
+    }
+
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if p.stages.iter().any(|s| matches!(s.shader.hash.as_str(), "049459e0c78e0d50" | "11276d0c8bbe180a"))
+            && crate::rr::wants_water()
+            && let Some(bound) = self.rr_water_bound()
+            && crate::rr::water::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The two textures the water ray prepass reads, each by its first mip and plane. Views of
+    /// memory are none of these.
+    fn rr_water_bound(&self) -> Option<crate::rr::water::Bound> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table + offset * 4)? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d)) if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 => Some(r),
+            _ => None,
+        };
+        Some(crate::rr::water::Bound { surface: read(72)?, depth: read(24)? })
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
@@ -8345,6 +8370,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.keep_rr_water(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

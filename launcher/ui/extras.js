@@ -163,8 +163,8 @@ function relAsk(i,action){
 // ------------------------------------------------------- Launch & crash help
 function progressBar(){
  const p=S.snap?.progress;if(!p)return'';
- const pct=p.total?` · ${p.done||0} / ${p.total}`:'',fps=p.fps?` · ${Math.round(p.fps)} fps`:'';
- return `<div class="progress" aria-live="polite"><span class="sub">${esc(p.message)}${pct}${fps}</span>${p.stage==='playing'?'':bar(p.done,p.total,p.message)}</div>`
+ const ratio=p.total?` · ${Math.min(100,Math.round(((p.done||0)/p.total)*100))}% (${(p.done||0).toLocaleString('en-GB')} / ${p.total.toLocaleString('en-GB')})`:'',fps=p.fps?` · ${Math.round(p.fps)} fps`:'';
+ return `<div class="progress" aria-live="polite"><span class="sub">${esc(p.message)}${ratio}${fps}</span>${p.stage==='playing'?'':bar(p.done,p.total,p.message)}</div>`
 }
 function crashModal(d){
  const act={setup:['go:benchmarks','Open PC Setup','gpu'],runtimes:['go:updates','Runtime libraries','download'],preset:['preset:low_vram_8gb','Apply 8 GB Limited','layers'],support:['support','Export Support ZIP','download'],log:['log','View log','cmd']};

@@ -4385,7 +4385,24 @@ fn record_jobs(
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        // Seed the VRAM prefix with the mapped zeros, including slots the driver skips.
+        let bytes = 8 * u64::from(slots);
+        let stage = post.as_ref().filter(|_| bytes != 0 && stage_post_build()).and_then(|p| {
+            let gpu = buffer(bytes, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: size queries")?;
+            l.keep(&gpu);
+            l4.ResourceBarrier(&[
+                transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&gpu, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            l4.CopyBufferRegion(&gpu, 0, &p.resource, 0, bytes);
+            l4.ResourceBarrier(&[
+                transition(&gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&p.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            Some((gpu, &p.resource))
+        });
+        let post_gpu = stage.as_ref().map(|(gpu, _)| gpu).or_else(|| post.as_ref().map(|p| &p.resource))
+            .map_or(0, |gpu| gpu.GetGPUVirtualAddress());
         // The ranges written (scratch, destination) and read (inputs, update source) since the
         // last UAV barrier: a build that writes what one of them touches, or reads what one of
         // them wrote (the title handing two builds of a call the same scratch, building and
@@ -4407,6 +4424,12 @@ fn record_jobs(
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+        }
+        if let Some((gpu, mapped)) = stage {
+            l4.ResourceBarrier(&[transition(&gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l4.CopyBufferRegion(mapped, 0, &gpu, 0, bytes);
+            // Restore the state expected by give_sizes.
+            l4.ResourceBarrier(&[transition(mapped, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         }
         compact::record(l, &l4);
         compact::built(l, to_compact);
@@ -4549,6 +4572,21 @@ mod compaction_tests {
         assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
         assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
     }
+}
+
+fn stage_post_build() -> bool {
+    static STAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STAGE.get_or_init(|| crate::host::is_amd_vendor() && host().is_some_and(|h| rdna2_device(h.device_id())))
+}
+
+fn rdna2_device(device: u32) -> bool {
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+#[test]
+fn post_build_staging_excludes_newer_radeon_devices() {
+    assert!([0x73bf, 0x73df, 0x743f].into_iter().all(rdna2_device));
+    assert!([0, 0x73f0, 0x744c, 0x7550].into_iter().all(|id| !rdna2_device(id)));
 }
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be

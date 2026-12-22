@@ -80,7 +80,7 @@ const MAX_SHADERS: usize = 8;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, the launchers'
 /// input, controller and overlay knobs, and this switch itself.
-const RUNTIME_ONLY: [&str; 148] = [
+const RUNTIME_ONLY: [&str; 150] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -204,6 +204,8 @@ const RUNTIME_ONLY: [&str; 148] = [
     // The radar's placement and scale (`crate::hud_layout`), applied at HUD composition.
     "LARP_HUD_PLACEMENT",
     "LARP_HUD_SCALE",
+    "LARP_MENU_SCALE",
+    "LARP_OVERLAY_OPACITY",
     // Frontier-ported runtime-only knobs (sampler LOD bias, D3D12 background
     // processing, tile/shadow/allocator/pacing/RT/water/hair/jobpool/letterbox/files):
     // none alters a pipeline description or shader translation.
@@ -1145,6 +1147,9 @@ mod tests {
             ("LARP_DS_LIGHTBAR", "1"),
             ("LARP_DS_TOUCHPAD", "1"),
             ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_PANEL_POSITION", "left"),
+            ("LARP_MENU_SCALE", "1.5"),
+            ("LARP_OVERLAY_OPACITY", "80"),
             ("LARP_PANEL_SCALE", "1.5"),
             ("LARP_PANEL_CORNER", "top-left"),
             ("LARP_PANEL_OPACITY", "80"),

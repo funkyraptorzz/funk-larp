@@ -8,6 +8,8 @@ param(
     # Prepare Shaders: a LARP_PRELOAD=1 session with the same profile, catalog,
     # cache and adapter as Play; compiles every catalog pipeline to its blob, then exits.
     [switch]$Preload,
+    # Run -Preload without showing a game window (used by funk-launcher.exe background shader prep).
+    [switch]$Headless,
     [string]$Resolution,
     [string]$FrameRate,
     [string]$Cores,
@@ -70,7 +72,7 @@ $opt = @{
     bg_prewarm_threads  = '2'
     quad_fallback       = 'on'
     patch_zen2          = 'on'
-    reflex_sleep        = 'off'
+    reflex_sleep        = 'on'
     kept_mips_mb        = 'default'
     stream_budget       = 'default'
     audio_gain          = '1'
@@ -156,7 +158,9 @@ if ($Profile -and -not $FrameRate) { $opt['frame_rate'] = '60' }
 # (e.g. `set LARP_PRELOAD=1 && play-funk.cmd`): read it before the clean-up below.
 $inheritedPreload = $env:LARP_PRELOAD
 $inheritedFlushS = $env:LARP_PRELOAD_FLUSH_S
+$inheritedPreloadHeadless = $env:LARP_PRELOAD_HEADLESS
 $preloadRun = $Preload.IsPresent -or ($inheritedPreload -and ($inheritedPreload.Trim().ToLowerInvariant() -in @('1', 'on', 'true', 'yes')))
+$preloadHeadless = $Headless.IsPresent -or ($inheritedPreloadHeadless -and ($inheritedPreloadHeadless.Trim().ToLowerInvariant() -in @('1', 'on', 'true', 'yes')))
 
 # Start with a clean LARP_* environment.
 Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "env:$($_.Name)" }
@@ -251,6 +255,7 @@ $env:LARP_RAIN_FIX = $opt['rain_fix']
 if ($preloadRun) {
     $env:LARP_PRELOAD = '1'
     $env:LARP_WARM = 'all'
+    if ($preloadHeadless) { $env:LARP_PRELOAD_HEADLESS = '1' }
     Remove-Item Env:LARP_PRELOAD_COLD -ErrorAction SilentlyContinue
     if ($opt['shader_prep'] -eq 'fast') { Remove-Item Env:LARP_PRELOAD_THREADS -ErrorAction SilentlyContinue }
     if ($inheritedFlushS) { $env:LARP_PRELOAD_FLUSH_S = $inheritedFlushS.Trim() }

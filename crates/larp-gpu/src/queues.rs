@@ -580,3 +580,7 @@ mod tests {
         assert!(!parse_one_queue(Some("true")));
     }
 }
+
+pub(crate) fn told_by_list() -> bool {
+    one() || async_compute()
+}

@@ -167,7 +167,8 @@ async function passportAction(act,arg){
  case 'lensswap':[L.a,L.b]=[L.b,L.a];[L.runA,L.runB]=[L.runB,L.runA];L.canvas=null;render();break;
  case 'lenszoom':lensZoom(Number(arg));break;
  case 'lensdiff':L.diff=!L.diff;L.stat=L.diff?L.stat:'';render();break;
- case 'prepare':{if(dlg.open)dlg.close();const r=await call('prepare_shaders');if(r.ok){toast('Prepare Shaders started in its own window. It compiles every pipeline, then exits.');refresh()}break}
+ case 'prepare':{if(dlg.open)dlg.close();const r=await call('prepare_shaders');if(r.ok){toast('Preparing shaders in the background. You can track progress right here.');refresh()}break}
+ case 'stopprepare':{const r=await call('cancel_prepare_shaders');if(r.ok){toast('Stopping Prepare Shaders…');refresh()}break}
  case 'translate':{const r=await call('translate_shaders');if(r.ok)toast('Shader translation (CPU only) started in its own window.');break}
  case 'link':call('open_link',{which:arg});break;
  case 'pickfile':{const r=await call('choose_setting_file',{key:arg});if(r.ok&&r.value)refresh();break}

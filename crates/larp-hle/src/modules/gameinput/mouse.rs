@@ -2436,6 +2436,7 @@ type RegisterHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 struct MockOsState {
     register_result: bool,
     register_hook: Option<RegisterHook>,
+    raw_owner_override: Option<usize>,
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
@@ -2467,6 +2468,53 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         hwndTarget: hwnd,
     };
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+/// Checks whether Windows currently routes Raw Input mouse packets to `hwnd`.
+/// Returns `Some(true)` if `hwnd` is the registered mouse target, `Some(false)` if
+/// another component (e.g. an overlay) replaced or unregistered mouse Raw Input,
+/// or `None` if the OS query failed (so callers stay conservative and never thrash).
+#[cfg(windows)]
+fn os_raw_mouse_registered_to(hwnd: usize) -> Option<bool> {
+    #[cfg(test)]
+    if let Some(override_owner) = with_mock_os(|mock| mock.raw_owner_override) {
+        return match override_owner {
+            Some(owner) => Some(owner == hwnd),
+            None => None,
+        };
+    }
+    use windows_sys::Win32::UI::Input::{
+        GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE,
+    };
+    let mut count: u32 = 0;
+    let elem_size = size_of::<RAWINPUTDEVICE>() as u32;
+    let probe = unsafe { GetRegisteredRawInputDevices(std::ptr::null_mut(), &mut count, elem_size) };
+    if probe == 0 && count == 0 {
+        return Some(false);
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut devices = vec![
+        RAWINPUTDEVICE {
+            usUsagePage: 0,
+            usUsage: 0,
+            dwFlags: 0,
+            hwndTarget: std::ptr::null_mut(),
+        };
+        count as usize
+    ];
+    let got = unsafe { GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, elem_size) };
+    if got == u32::MAX {
+        return None;
+    }
+    let registered = devices.iter().take(got as usize).any(|d| {
+        d.usUsagePage == 0x01
+            && d.usUsage == 0x02
+            && (d.dwFlags & RIDEV_REMOVE) == 0
+            && (d.hwndTarget as usize) == hwnd
+    });
+    Some(registered)
 }
 
 #[cfg(windows)]
@@ -2615,28 +2663,44 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     let outcome = {
         let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
         let current = *guard;
-        if current == hwnd {
+        let reclaimed = current == hwnd
+            && force_retarget
+            && os_raw_mouse_registered_to(hwnd) == Some(false);
+        if current == hwnd && !reclaimed {
             return true;
         }
-        if !needs_raw_input_registration(current, hwnd, force_retarget) {
+        if !reclaimed && !needs_raw_input_registration(current, hwnd, force_retarget) {
             return false;
         }
         if os_register_raw_mouse(raw_hwnd) {
             *guard = hwnd;
-            Ok(current)
+            #[cfg(test)]
+            let _ = with_mock_os(|mock| {
+                if mock.raw_owner_override.is_some() {
+                    mock.raw_owner_override = Some(hwnd);
+                }
+            });
+            Ok((current, reclaimed))
         } else {
             Err(())
         }
     };
     match outcome {
-        Ok(0) => {
+        Ok((_, true)) => {
+            tracing::info!(
+                hwnd = format_args!("{raw_hwnd:p}"),
+                "mouse: reclaimed Raw Input after external overlay takeover or removal"
+            );
+            true
+        }
+        Ok((0, false)) => {
             tracing::info!(
                 hwnd = format_args!("{raw_hwnd:p}"),
                 "mouse: Raw Input registered for KB+M camera control"
             );
             true
         }
-        Ok(prev) => {
+        Ok((prev, false)) => {
             tracing::info!(
                 from = format_args!("{prev:#x}"),
                 to = format_args!("{raw_hwnd:p}"),
@@ -5053,6 +5117,7 @@ mod tests {
             *guard = Some(MockOsState {
                 register_result: true,
                 register_hook: None,
+                raw_owner_override: None,
                 raw_mouse_delta: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
@@ -6063,5 +6128,40 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_reclaims_raw_mouse_after_overlay_steals_or_unregisters_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_GAME: usize = 0x7101;
+        const HWND_OVERLAY: usize = 0x7999;
+        let hwnd = HWND_GAME as windows_sys::Win32::Foundation::HWND;
+
+        // Initial capture registers Raw Input to the game window.
+        assert!(set_capture(hwnd, true));
+        assert_eq!(raw_input_hwnd(), HWND_GAME);
+        let _ = MockOsGuard::take_ops();
+
+        // Simulate an external overlay stealing Raw Input to its own HWND.
+        with_mock_os(|m| m.raw_owner_override = Some(HWND_OVERLAY));
+        assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::RegisterRaw(HWND_GAME)));
+
+        // Once reclaimed, another WM_SETFOCUS does not redundantly re-register.
+        assert!(!handle_window_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+        assert!(!MockOsGuard::take_ops().contains(&MockOsOp::RegisterRaw(HWND_GAME)));
+
+        // Simulate an overlay unregistering Raw Input (RIDEV_REMOVE -> owner 0) on close.
+        with_mock_os(|m| m.raw_owner_override = Some(0));
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, 1, 0));
+        assert!(MockOsGuard::take_ops().contains(&MockOsOp::RegisterRaw(HWND_GAME)));
     }
 }

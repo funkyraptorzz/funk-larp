@@ -22,6 +22,30 @@ pub fn in_new_console(command: &mut Command) -> &mut Command {
     command
 }
 
+pub fn hidden(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Terminates a child process and its descendants (e.g. PowerShell + `larp.exe`).
+pub fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill.exe");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hidden(&mut cmd);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
 /// Runs a helper without a window and returns its output, stopping it after
 /// `limit`.
 pub fn capture(command: &mut Command, limit: Duration) -> Result<String, String> {

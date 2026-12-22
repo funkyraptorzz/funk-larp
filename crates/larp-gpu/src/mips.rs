@@ -151,7 +151,7 @@
 //! slots, their holds and lingers) is the registry's, by handle.
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
-//! (`crate::cardmem`): they may hold what the target leaves. While the
+//! (`crate::cardmem`): they use the base target, without FG burst room. While the
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
@@ -1168,6 +1168,19 @@ fn free(m: &mut Mips, handle: u64) {
     crate::texevents::handle_released(handle);
 }
 
+fn level_delta(r: &Record, first: u32) -> (u32, u32) {
+    let before = r.target;
+    if first < before
+        && r.key[0] == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > before)
+            || r.changes.iter().any(|c| c.first > before))
+    {
+        return (first, levels_of(r).max(first));
+    }
+    (first, before.max(first))
+}
+
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
@@ -1182,7 +1195,8 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let delta = level_delta(r, first);
+        open_change(&mut m.store, r, first, delta);
     });
 }
 
@@ -2048,7 +2062,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, handle, r, c, exchange);
     }
 }
 
@@ -2059,7 +2073,10 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(
+    store: &mut Store, handle: u64, r: &mut Record, c: Change,
+    show: impl FnOnce(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -2068,7 +2085,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        show(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -2139,7 +2156,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    // Keep a complete source for future retained-level copies. A volume
+    // must be complete even on its first publication.
+    if (layout.desc.dimension == larp_formats::texture::Dimension::Tex3d || r.shown_whole)
+        && (!whole || c.first >= layout.desc.mips)
+    {
+        return;
+    }
+    show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -2150,6 +2174,114 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn texture(slices: u32) -> Record {
+        // RGBA8 with seven mip levels, SW_64KB_S.
+        let key = [3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0];
+        let layout = crate::resource::placed_layout(&key).unwrap();
+        Record {
+            range: Range {
+                kind: Kind::InPlace,
+                texinfo: 0,
+                class: 0,
+                desc: key,
+                first: 2,
+                size: layout.size,
+                cpu_read: false,
+                shifted: false,
+                content: Some(Content { path: 3, index: 2 }),
+            },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 2,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        }
+    }
+
+    fn publish(store: &mut Store, r: &mut Record) {
+        let change = r.changes.pop_front().unwrap();
+        complete(store, HANDLE, r, change, |_, _, _, _, _, ops| assert!(ops.is_empty()));
+    }
+
+    #[test]
+    fn a_full_in_place_read_repairs_an_incomplete_or_coarser_texture() {
+        for (slices, partial) in [(1, true), (2, true), (1, false)] {
+            let mut store = Store::default();
+            let mut r = texture(slices);
+            let levels = levels_of(&r);
+            open_change(&mut store, &mut r, 2, (2, levels));
+            let initial = r.changes.front_mut().unwrap();
+            initial.done.extend((2..levels).flat_map(|l| (0..slices).map(move |s| (l, s))));
+            if partial {
+                initial.done.remove(&(levels - 1, slices - 1));
+            }
+            publish(&mut store, &mut r);
+            assert_eq!(r.shown.as_ref().unwrap().0, 2);
+            assert_eq!(r.shown_whole, !partial);
+            if !partial {
+                // A failed growth left the previous target ahead of the shown base.
+                r.target = 1;
+            }
+
+            let delta = level_delta(&r, 0);
+            open_change(&mut store, &mut r, 0, delta);
+            let c = r.changes.front().unwrap();
+            let shape = c.shape.clone().unwrap();
+            let bytes = shape.layout().size as usize;
+            assert_eq!(read_levels(&r, c, &shape, 0, bytes - 1), delta);
+            let new = read_levels(&r, c, &shape, 0, bytes);
+            assert_eq!(new, (0, levels));
+
+            let mut pieces: Vec<_> = (0..levels)
+                .flat_map(|l| (0..slices).map(move |s| (l, s)))
+                .collect();
+            let last = pieces.pop().unwrap();
+            let c = r.changes.front_mut().unwrap();
+            record_pieces(c, new, slices, pieces);
+            assert_eq!(c.new, delta);
+            record_pieces(c, new, slices, vec![last]);
+            assert_eq!(c.new, new);
+
+            publish(&mut store, &mut r);
+            assert!(r.shown_whole);
+            assert_eq!(r.shown.as_ref().unwrap().0, 0);
+        }
+    }
+
+    #[test]
+    fn incomplete_growth_keeps_the_complete_texture_and_its_store_entry() {
+        let mut store = Store::default();
+        let mut r = texture(2);
+        let levels = levels_of(&r);
+        open_change(&mut store, &mut r, 2, (2, levels));
+        r.changes.front_mut().unwrap().done.extend((2..levels).flat_map(|l| [(l, 0), (l, 1)]));
+        publish(&mut store, &mut r);
+        let old = r.shown.as_ref().unwrap().2.clone();
+        let name = r.shown_name.unwrap();
+
+        let delta = level_delta(&r, 1);
+        assert_eq!(delta, (1, 2));
+        open_change(&mut store, &mut r, 1, delta);
+        r.changes.front_mut().unwrap().done.insert((1, 0));
+        let growth = r.changes.pop_front().unwrap();
+        complete(&mut store, HANDLE, &mut r, growth, |_, _, _, _, _, _| panic!("published partial growth"));
+
+        assert!(r.shown_whole && Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
+        assert_eq!(r.shown_name, Some(name));
+        assert_eq!(store.by_name[&name].users, 1);
+    }
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture

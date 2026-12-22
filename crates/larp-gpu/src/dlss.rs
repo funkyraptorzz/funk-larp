@@ -312,6 +312,9 @@ pub fn resetting() {
     }
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if upscaler_of(asked) != DLSS {
+        crate::rr::release_guides();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -364,7 +367,7 @@ const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
-const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
@@ -377,7 +380,7 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the Performance preset.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -758,7 +761,10 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    /// The preset asked, or `None` to choose by mode ([`sr_preset`]).
+    preset: Option<u32>,
+    /// The card computes presets L and M slowly.
+    without_fp8: bool,
     negate_jitter: bool,
     rr_available: bool,
 }
@@ -927,15 +933,20 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
-    let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
+fn asked_preset(value: Option<&str>) -> Option<u32> {
+    value.filter(|v| !v.trim().is_empty()).and_then(|v| parse_preset(Some(v)).ok())
+}
+
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
+/// The preset for a perf-quality value: the one asked, else NVIDIA's own choice, K up to Balanced,
+/// M for Performance and L for Ultra Performance. RTX 20 and 30 cards keep K: they compute M and L
+/// without FP8, which costs more than the lower render size gains.
+fn sr_preset(asked: Option<u32>, without_fp8: bool, quality: i32) -> u32 {
+    asked.unwrap_or(match quality {
+        0 if !without_fp8 => PRESET_M,
+        3 if !without_fp8 => PRESET_L,
+        _ => PRESET_K,
     })
 }
 
@@ -1102,7 +1113,11 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let preset = asked_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref());
+    let without_fp8 = !host.nr_adapter().is_some_and(|adapter| {
+        let name = String::from_utf16_lossy(&adapter.Description).to_ascii_lowercase().replace(' ', "");
+        adapter.VendorId == 0x10de && ["rtx40", "rtx50", "ada", "blackwell"].iter().any(|arch| name.contains(arch))
+    });
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1114,13 +1129,14 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        without_fp8,
         negate_jitter,
         rr_available,
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.map_or_else(|| "by mode".to_owned(), preset_name),
         if rr_available { "available" } else { "unavailable" },
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -1573,7 +1589,7 @@ fn make_feature(
                 c"DLSS.Hint.Render.Preset.UltraPerformance",
                 c"DLSS.Hint.Render.Preset.UltraQuality",
             ],
-            ngx.preset,
+            sr_preset(ngx.preset, ngx.without_fp8, quality),
         )
     };
     for hint in hints {
@@ -2203,7 +2219,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color);
-        let found = (color_res.map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
+        let depth_res = input_resource(list, depth);
+        let found = (color_res.map(Interface::as_raw), depth_res.map(Interface::as_raw), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2242,7 +2259,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
 
         if rr_ready
-            && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res)
+            && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res, depth_res)
         {
             let rr_request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, raw, render, rr_request);
@@ -2512,6 +2529,22 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn the_default_preset_follows_the_mode_and_the_card() {
+        let name = |asked: Option<&str>, without_fp8, scale| {
+            super::preset_name(super::sr_preset(super::asked_preset(asked), without_fp8, perf_quality(scale)))
+        };
+        for (scale, newer) in [(1.0, "K"), (2.0 / 3.0, "K"), (0.58, "K"), (0.5, "M"), (1.0 / 3.0, "L")] {
+            assert_eq!(name(None, false, scale), newer, "{scale}");
+            assert_eq!(name(None, true, scale), "K", "{scale} without FP8");
+            // One asked for holds in every mode and on every card.
+            for (asked, preset) in [("M", "M"), (" l ", "L"), ("5", "E")] {
+                assert_eq!((name(Some(asked), false, scale), name(Some(asked), true, scale)), (preset.into(), preset.into()));
+            }
+            assert_eq!(name(Some("default"), false, scale), newer, "not a preset: as if unset");
+        }
     }
 
     #[test]

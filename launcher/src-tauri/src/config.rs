@@ -372,7 +372,7 @@ pub const FIELDS: &[Field] = &[
     opt(4, "memory_saver", "Memory saver", "Release idle copies in system memory sooner.", TOGGLE, "on"),
     // Engine tuning of the launch script: the rest of its option table.
     opt(4, "descriptor_stripes", "Descriptor lock stripes", "1 gives 1024 cache-line locks, which removes contention between recording threads.", &["default", "1"], "1"),
-    opt(4, "reflex_sleep", "Pre-tick Reflex sleep", "Off keeps Reflex and Streamline PCL active for frame generation without pre-tick CPU bubbles.", TOGGLE, "off"),
+    opt(4, "reflex_sleep", "Pre-tick Reflex sleep", "On (default) keeps mouse input smooth under Reflex and Frame Generation. Off skips pre-tick CPU sleep.", TOGGLE, "on"),
     opt(4, "nv_fast_float", "NVIDIA fast float", "Shader float optimisation for NVIDIA GPUs.", TOGGLE, "off"),
     opt(4, "memory_fast_fault", "Fast page faults", "Faster handling of first-touch memory pages.", TOGGLE, "on"),
     opt(4, "bvh_same_page", "BVH same page", "Keep ray-tracing BVH data in one page (Blackwell 16 B layout).", TOGGLE, "on"),

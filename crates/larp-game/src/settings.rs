@@ -1286,7 +1286,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "No effect found (the title has no reader of it): Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun. Full: the title's medium, high and ultra, which do the same.", 0x588, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Full: the title's medium, high and ultra, which do the same. Started at low, turning them on takes effect at the next start: their pool is made once, at boot.", 0x58c, Kind::I32, LOW_FULL_AT_MEDIUM, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights. Full: the title's medium, high and ultra, which do the same. Their scene is allocated at startup.", 0x58c, Kind::I32, LOW_FULL_AT_MEDIUM, When::Start("the scene is allocated once at startup")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of the shadows of see-through surfaces, as a part of the full one.", 0x59c, Kind::I32, SEE_THROUGH_SIZES, When::Now),

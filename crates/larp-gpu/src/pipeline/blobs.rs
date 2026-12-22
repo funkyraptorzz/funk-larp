@@ -1167,8 +1167,13 @@ pub(crate) fn checkpoint_acknowledged(limit: Duration) -> Checkpointed {
 /// At the end (`end_title`): waits up to 10 s for the writer's queue to be
 /// written, says what is left, then says the counts.
 pub(crate) fn end() {
+    flush(Duration::from_secs(10));
+    say("the end");
+}
+
+fn flush(limit: Duration) {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(10) {
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < limit {
         std::thread::sleep(Duration::from_millis(10));
     }
     let remaining = COUNTS.queue.load(Relaxed);
@@ -1179,7 +1184,6 @@ pub(crate) fn end() {
             "pipeline blobs: some entries were not written before the end, they will be compiled again by the next run"
         );
     }
-    say("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

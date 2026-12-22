@@ -41,6 +41,10 @@ impl Env {
         self.funk_local().join("logs").join("play-funk.log")
     }
 
+    pub fn preload_log_file(&self) -> PathBuf {
+        self.funk_local().join("logs").join("preload-funk.log")
+    }
+
     /// The launcher's own state file.
     pub fn state_file(&self) -> PathBuf {
         self.appdata.join("funk-larp").join("launcher.json")

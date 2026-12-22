@@ -87,6 +87,8 @@ struct App {
     launched: AtomicBool,
     /// A Prepare Shaders run (`launch-funk.ps1 -Preload`) has not ended.
     preparing: AtomicBool,
+    /// PID of the active background Prepare Shaders PowerShell process (for cancellation).
+    prep_pid: Mutex<Option<u32>>,
     /// How the last run ended, until the page dismisses it.
     last_exit: Mutex<Option<crash::Diagnosis>>,
     /// A runtime download or a release install is running.
@@ -405,7 +407,8 @@ fn snapshot(app: State<'_, App>) -> Snapshot {
             .unwrap_or_default(),
         settings,
         error: error.or(settings_error),
-        progress: app.running().then(|| current_progress(&app.env)),
+        progress: (app.running() || app.preparing.load(Ordering::SeqCst))
+            .then(|| current_progress(&app.env, app.preparing.load(Ordering::SeqCst))),
         last_exit: app
             .last_exit
             .lock()
@@ -425,9 +428,18 @@ fn snapshot(app: State<'_, App>) -> Snapshot {
     }
 }
 
-fn current_progress(env: &Env) -> crash::Progress {
-    let text = diagnostics::tail_bytes(&env.log_file(), 256 * 1024).unwrap_or_default();
-    crash::progress_from(&text)
+fn current_progress(env: &Env, preparing: bool) -> crash::Progress {
+    let path = if preparing {
+        env.preload_log_file()
+    } else {
+        env.log_file()
+    };
+    let text = diagnostics::tail_bytes(&path, 256 * 1024).unwrap_or_default();
+    let mut progress = crash::progress_from(&text);
+    if preparing && progress.stage == "starting" {
+        progress.message = "Starting background shader preparation".into();
+    }
+    progress
 }
 
 #[derive(Serialize)]
@@ -1823,11 +1835,25 @@ fn prepare_shaders(handle: AppHandle, app: State<'_, App>) -> Result<(), String>
     files.release_env_locks(&defaults, |kind| config_backups(&install, kind))?;
     files.release_retired(&defaults, |kind| config_backups(&install, kind))?;
     let values = files.values(&defaults)?;
+    let _ = fs::remove_file(app.env.preload_log_file());
     let mut child = launch::preload(&install, app.console(Some(&install)), &values)?;
+    let pid = child.id();
+    if let Ok(mut slot) = app.prep_pid.lock() {
+        *slot = Some(pid);
+    }
     app.preparing.store(true, Ordering::SeqCst);
+    let _ = handle.emit(
+        "launch-progress",
+        current_progress(&app.env, true),
+    );
     std::thread::spawn(move || {
         let exit_code = child.wait().ok().and_then(|s| s.code());
         let app = handle.state::<App>();
+        if let Ok(mut slot) = app.prep_pid.lock() {
+            if *slot == Some(pid) {
+                *slot = None;
+            }
+        }
         app.preparing.store(false, Ordering::SeqCst);
         let outcome = launch::PrepOutcome::of(exit_code);
         let _ = handle.emit(
@@ -1840,6 +1866,16 @@ fn prepare_shaders(handle: AppHandle, app: State<'_, App>) -> Result<(), String>
         );
         let _ = handle.emit("checks-changed", ());
     });
+    Ok(())
+}
+
+/// Cancels a running background Prepare Shaders job cleanly.
+#[tauri::command(async)]
+fn cancel_prepare_shaders(app: State<'_, App>) -> Result<(), String> {
+    let pid = app.prep_pid.lock().ok().and_then(|g| *g);
+    if let Some(pid) = pid {
+        process::kill_tree(pid);
+    }
     Ok(())
 }
 
@@ -1887,9 +1923,10 @@ fn watch_processes(handle: AppHandle) {
         let mut was = false;
         loop {
             let app = handle.state::<App>();
-            let now = app.running();
+            let preparing = app.preparing.load(Ordering::SeqCst);
+            let now = app.running() || preparing;
             if now {
-                let _ = handle.emit("launch-progress", current_progress(&app.env));
+                let _ = handle.emit("launch-progress", current_progress(&app.env, preparing));
             }
             if now != was {
                 if was {
@@ -1958,6 +1995,7 @@ pub fn run() {
             work: Mutex::new(None),
             launched: AtomicBool::new(false),
             preparing: AtomicBool::new(false),
+            prep_pid: Mutex::new(None),
             last_exit: Mutex::new(None),
             installing: AtomicBool::new(false),
             vendor: OnceLock::new(),
@@ -2064,6 +2102,7 @@ pub fn run() {
             passport_cancel,
             choose_setting_file,
             prepare_shaders,
+            cancel_prepare_shaders,
             translate_shaders,
             lens_pick,
         ])
