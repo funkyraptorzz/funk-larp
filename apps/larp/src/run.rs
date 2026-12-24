@@ -162,7 +162,9 @@ pub fn run(
     //   LARP_PROMPTS=auto (default): live-switches between KB+M, Xbox, and PlayStation by last input
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPTS=xbox: keep stock Xbox prompts, every SDL pad read by position
+    //   LARP_PROMPTS=switch: stock Xbox prompts, SDL pads read with
+    //     A/B and X/Y swapped (`larp_hle::modules::gameinput::sdl`)
     {
         use larp_game::prompts::{Style, hook::Mode};
         let mode = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
@@ -902,7 +904,8 @@ mod loader_lock_tests {
 enum PromptsAsked {
     /// `auto`, and unset, empty or unknown: chosen at start.
     Auto,
-    /// `xbox`: the title's own prompts.
+    /// `xbox`, and `switch`, whose pads are read with A/B and
+    /// X/Y swapped instead: the title's own prompts.
     Xbox,
     /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
     Forced(larp_game::prompts::Style),
@@ -921,9 +924,10 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "keyboard",
         "kb",
         "xbox",
+        "switch",
     ];
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
-        Some("xbox") => PromptsAsked::Xbox,
+        Some("xbox" | "switch") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
         _ => PromptsAsked::Auto,
@@ -990,7 +994,9 @@ mod prompt_style_tests {
         let asked = |v: &str| prompts_asked(Some(OsStr::new(v)));
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
-        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        for v in ["xbox", "switch", " Switch "] {
+            assert_eq!(asked(v), PromptsAsked::Xbox, "{v:?}");
+        }
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
@@ -1061,6 +1067,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
+            "switch" => Some("switch"),
             "keys" => Some("keys"),
             _ => None,
         }),
