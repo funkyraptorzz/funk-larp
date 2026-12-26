@@ -27,7 +27,7 @@ fn maker() -> &'static [u8; 32] {
             all.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
         };
         larp_shader::sources().iter().for_each(|s| add(s.as_bytes()));
-        [include_str!("bindings.rs"), include_str!("kept.rs"), include_str!("words.rs"), include_str!("written.rs")].iter().for_each(|s| add(s.as_bytes()));
+        [include_str!("bindings.rs"), include_str!("evennoise.rs"), include_str!("kept.rs"), include_str!("words.rs"), include_str!("written.rs")].iter().for_each(|s| add(s.as_bytes()));
         list::feed(&mut add);
         let card = [emit::host_uses_wave32(), emit::host_nvidia(), emit::native_fp16_enabled(), emit::host_half_nearest(), emit::host_half_toward_zero(), emit::user_buffer()];
         add(&card.map(u8::from));
@@ -47,6 +47,9 @@ pub(super) fn key(hash: u64, stage: Stage, code: &[u8]) -> [u8; 32] {
     // (Six programs are made another way with the option on.)
     if list::at_night(hash, stage) {
         all.update(b"night lights");
+    }
+    if super::evennoise::has(hash, stage) {
+        all.update(b"even noise");
     }
     *all.finalize().as_bytes()
 }

@@ -29,6 +29,7 @@ use super::plan::Source;
 
 mod bindings;
 pub(super) mod blocks;
+mod evennoise;
 pub(super) mod host;
 mod kept;
 mod list;
@@ -149,10 +150,10 @@ pub(super) fn state(folder: &Path) -> Vec<u8> {
     list::feed(&mut |bytes| {
         all.update(bytes);
     });
-    for switch in larp_shader::SWITCHES.iter().chain(&[SWITCH]) {
+    for switch in larp_shader::SWITCHES.iter().chain(&[SWITCH, evennoise::SWITCH]) {
         all.update(switch.as_bytes()).update(std::env::var(switch).unwrap_or_default().as_bytes());
     }
-    all.update(&[u8::from(words::expected()), u8::from(night::on())]);
+    all.update(&[u8::from(words::expected()), u8::from(night::on()), u8::from(evennoise::on())]);
     // (The rules for single programs are not among the translator's sources: each program's are asked for by its code.)
     let met = std::fs::read_dir(folder.join(FOLDER)).into_iter().flatten().flatten().filter_map(|f| {
         let key = of_file(f.file_name().to_str()?)?;
@@ -406,6 +407,7 @@ fn made_of(hash: u64, stage: Stage, container: &[u8]) -> Result<(Ours, Option<Ou
         // (There is no form with the quad mask: the few draws that want one have the pack's.)
         return Ok((Ours { code: Code::made(written.code), bindings: bindings.into() }, None));
     }
+    let container = evennoise::of(hash, stage, container);
     let night = list::at_night(hash, stage);
     let ours = |host: emit::HostShader| -> Result<Ours, String> {
         let mut bindings = bindings::of(&host, None)?;
@@ -418,8 +420,8 @@ fn made_of(hash: u64, stage: Stage, container: &[u8]) -> Result<(Ours, Option<Ou
         Ok(Ours { code: Code::made(host.dxil), bindings: bindings.into() })
     };
     emit::with_night_windows(night, || {
-        let whole = ours(emit::translate(container).map_err(|e| e.to_string())?)?;
-        let quad = if stage == Stage::Pixel { Some(ours(emit::translate_quad_masked(container).map_err(|e| e.to_string())?)?) } else { None };
+        let whole = ours(emit::translate(&container).map_err(|e| e.to_string())?)?;
+        let quad = if stage == Stage::Pixel { Some(ours(emit::translate_quad_masked(&container).map_err(|e| e.to_string())?)?) } else { None };
         Ok((whole, quad))
     })
 }

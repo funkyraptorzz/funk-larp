@@ -23,7 +23,7 @@ use eframe::egui::{
     ViewportCommand, pos2, vec2,
 };
 
-use crate::launcher::{Ask, CREDITS, Control, FOLDER_KEYS, Heap, Item, Launcher, MADE, PAGES, Style, Tone, brief, page};
+use crate::launcher::{Ask, CREDITS, Control, DwmVram, FOLDER_KEYS, Heap, Item, Launcher, MADE, PAGES, Style, Tone, brief, page};
 use crate::launcher_more::PcWarnings;
 
 #[path = "check.rs"]
@@ -508,6 +508,7 @@ impl App {
         if !l.no_spawn {
             l.find_game();
             l.look_at_heap();
+            l.look_at_vram();
             l.go_on();
         }
         let page = l.first_page();
@@ -616,7 +617,8 @@ impl App {
         if !self.startup_warn_checked && !self.l.no_spawn && self.shots.is_none() && self.check.is_none() {
             let nvidia = self.l.pc.as_ref().is_some_and(|pc| pc.nvidia.is_some());
             let heap_ready = !nvidia || self.l.heap != Heap::Unknown || now - opened >= 2.5;
-            if self.l.pc.is_some() && heap_ready {
+            let vram_ready = self.l.dwm_vram != DwmVram::Unknown || now - opened >= 2.5;
+            if self.l.pc.is_some() && heap_ready && vram_ready {
                 self.startup_warn_checked = true;
                 if self.prompt.is_none() {
                     let warnings = self.l.pc_warnings();
@@ -628,12 +630,12 @@ impl App {
                         self.hold_keys();
                     }
                 }
-            } else if nvidia {
+            } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
-        // What is done for the game says how far it is.
-        if self.l.job.is_some() {
+        // What is done for the game (and live startup progress while it runs) says how far it is.
+        if self.l.job.is_some() || self.l.playing {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if let Some((_, until)) = self.confirm {
@@ -747,6 +749,7 @@ impl App {
         #[derive(Clone, Copy)]
         enum Choice {
             FixHeap,
+            FixVram,
             OpenPc,
             Dismiss,
         }
@@ -786,6 +789,12 @@ impl App {
                     (Choice::OpenPc, "Open This PC", false, Tint::Secondary),
                     (Choice::Dismiss, "Dismiss", false, Tint::Ghost),
                 ]
+            } else if warnings.dwm_vram_high {
+                vec![
+                    (Choice::FixVram, "Free Stuck VRAM", true, Tint::Secondary),
+                    (Choice::OpenPc, "Open This PC", false, Tint::Secondary),
+                    (Choice::Dismiss, "Dismiss", false, Tint::Ghost),
+                ]
             } else {
                 vec![
                     (Choice::OpenPc, "Open This PC", true, Tint::Secondary),
@@ -813,7 +822,13 @@ impl App {
         }
         let key_choice = self.answer.take().map(|yes| {
             if yes {
-                if warnings.heap_low { Choice::FixHeap } else { Choice::OpenPc }
+                if warnings.heap_low {
+                    Choice::FixHeap
+                } else if warnings.dwm_vram_high {
+                    Choice::FixVram
+                } else {
+                    Choice::OpenPc
+                }
             } else {
                 Choice::Dismiss
             }
@@ -827,6 +842,7 @@ impl App {
         self.prompt_gone();
         match choice {
             Choice::FixHeap => self.l.activate(Item::Heap),
+            Choice::FixVram => self.l.activate(Item::FreeVram),
             Choice::OpenPc => self.set_page(page("THIS PC"), now),
             Choice::Dismiss => {}
         }
@@ -1945,7 +1961,7 @@ impl App {
             theme::play_mark(p, tile.center() + vec2(2.0, 0.0), 20.0, col(tone, 1.0));
         }
         let (head, sub, sub_ink) = if running {
-            let sub = if self.l.game_running { "The launcher comes back when the game ends." } else { "It was not started from here." };
+            let sub = self.l.play_status();
             ("Game running".to_owned(), sub.to_owned(), ink(FG_SECONDARY))
         } else if let Some(doing) = doing {
             ("One moment".to_owned(), format!("{doing}."), ink(FG_SECONDARY))

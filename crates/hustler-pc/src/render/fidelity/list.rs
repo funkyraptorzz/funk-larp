@@ -3,7 +3,7 @@
 //! Not in the list: what Fidelity changed and Hustler has as well, or has better. The water's programs and the clouds' are the pack's: nobody who saw
 //! both wants ours.
 use super::super::desc::Stage::{self, Compute, Pixel, Vertex};
-use super::{night, words};
+use super::{evennoise, night, words};
 use super::written::Written;
 
 /// Those Fidelity's translator makes another way, by its rules for single programs (`larp-shader`, `emit/by_hash`).
@@ -178,6 +178,7 @@ pub(super) fn has(hash: u64, stage: Stage) -> bool {
     TRANSLATED.contains(&(hash, stage))
         || (words::expected() && FOR_RAY_RECONSTRUCTION.contains(&(hash, stage)))
         || at_night(hash, stage)
+        || evennoise::has(hash, stage)
         || (stage == Compute && WRITTEN.iter().any(|w| w.0 == hash))
 }
 
@@ -198,6 +199,7 @@ pub(super) fn together(hash: u64, stage: Stage) -> Option<(usize, &'static [(u64
 /// All that a program here comes of besides the translator.
 pub(super) fn feed(to: &mut dyn FnMut(&[u8])) {
     TRANSLATED.iter().chain(FOR_RAY_RECONSTRUCTION).chain(FOR_NIGHT_LIGHTS).for_each(|(hash, _)| to(&hash.to_le_bytes()));
+    evennoise::PROGRAMS.iter().for_each(|(hash, _)| to(&hash.to_le_bytes()));
     TOGETHER.iter().for_each(|group| to(&group.iter().flat_map(|(hash, _)| hash.to_le_bytes()).collect::<Vec<_>>()));
     for (hash, w) in WRITTEN {
         [&hash.to_le_bytes()[..], w.code, w.views.as_bytes(), w.interface.as_bytes()].into_iter().for_each(&mut *to);
@@ -215,8 +217,14 @@ mod tests {
 
     #[test]
     fn each_program_stands_in_the_list_once() {
-        let mut all: Vec<(u64, Stage)> =
-            TRANSLATED.iter().chain(FOR_RAY_RECONSTRUCTION).chain(FOR_NIGHT_LIGHTS).copied().chain(WRITTEN.iter().map(|w| (w.0, Compute))).collect();
+        let mut all: Vec<(u64, Stage)> = TRANSLATED
+            .iter()
+            .chain(FOR_RAY_RECONSTRUCTION)
+            .chain(FOR_NIGHT_LIGHTS)
+            .copied()
+            .chain(evennoise::PROGRAMS.iter().map(|&(h, _)| (h, Compute)))
+            .chain(WRITTEN.iter().map(|w| (w.0, Compute)))
+            .collect();
         let count = all.len();
         all.sort_unstable();
         all.dedup();

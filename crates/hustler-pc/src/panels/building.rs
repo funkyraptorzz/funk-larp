@@ -17,7 +17,7 @@ use super::waiting;
 /// How often it is looked how far it is.
 pub(crate) const LOOK: Duration = Duration::from_millis(250);
 /// So many looks in a row draws waited before the window comes, and none did before it goes.
-const COMES: u32 = 4;
+const COMES: u32 = 2;
 const GOES: u32 = 4;
 
 /// What the renderer knows, each from the start on but the first.
@@ -78,7 +78,7 @@ impl Looks {
     }
 }
 
-const SIZE_OF: [f32; 2] = [30.0, 7.4];
+const SIZE_OF: [f32; 2] = [34.0, 8.2];
 
 fn page(says: Says) -> Page {
     const MARGIN: f32 = 1.6;
@@ -88,8 +88,8 @@ fn page(says: Says) -> Page {
     page.covers = 1.0;
     page.fill([0.0, 0.0], [0.3, SIZE_OF[1]], ACCENT);
     page.words([MARGIN, 0.8], [ROOM, 1.8], i18n::text(if says.builds { "building.build" } else { "building.load" }), How::of(TEXT).em(1.25).bold());
-    page.words([MARGIN, 2.7], [ROOM, 2.7], i18n::text("building.why"), How::of(QUIET).em(0.92).wrap());
-    page.words([MARGIN, 5.5], [ROOM, 1.4], i18n::format("building.done", &[&says.done]), How::of(TEXT));
+    page.words([MARGIN, 2.7], [ROOM, 3.3], i18n::text("building.why"), How::of(QUIET).em(0.92).wrap());
+    page.words([MARGIN, 6.2], [ROOM, 1.4], i18n::format("building.done", &[&says.done]), How::of(TEXT));
     page
 }
 
@@ -182,9 +182,9 @@ mod tests {
         assert_eq!(l.look(quiet), None);
         // A short wait, as during play, is not worth a window.
         let waits = Counts { standing: 1, ..quiet };
-        assert_eq!([l.look(waits), l.look(waits), l.look(quiet)], [None; 3]);
+        assert_eq!([l.look(waits), l.look(quiet)], [None; 2]);
         // A long one is, and what is only given back is not called building.
-        assert_eq!([l.look(waits), l.look(waits), l.look(waits)], [None; 3]);
+        assert_eq!(l.look(waits), None);
         assert_eq!(l.look(Counts { compiled: 13, ..waits }), Some(Says { builds: true, done: 3 }));
         assert_eq!(l.look(Counts { compiled: 13, loaded: 90, ..waits }), Some(Says { builds: false, done: 43 }));
         // A moment between two waits does not take it away.

@@ -50,7 +50,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     }
     // SAFETY: two of the engine's variables, on 8 bytes and in a program that stays mapped. It reads and writes them as we do, whole.
     let (alive, leaves) = unsafe { (AtomicU64::from_ptr((base + ALIVE) as *mut u64), AtomicU8::from_ptr((base + LEAVES) as *mut u8)) };
-    let away = std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0");
+    let away = !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "1");
     let help = move || {
         let mut work = Work { waiting: 0, since: Instant::now() };
         let mut told = false;
@@ -69,7 +69,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     };
     std::thread::Builder::new().name("the engine's watchdog".into()).spawn(help).map_err(|e| format!("the engine: nobody tells its watchdog anything: {e}"))?;
     if away {
-        tracing::info!("the engine: its watchdog is sent away (LARP_TITLE_WATCHDOG=0)");
+        tracing::info!("the engine: its watchdog is disabled by default so first-start shader compiles never crash (LARP_TITLE_WATCHDOG=1 re-enables)");
     }
     Ok(())
 }

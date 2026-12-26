@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::game;
+use crate::gpumem;
 use crate::heap;
 use crate::ini::{self, Place};
-use crate::launcher::{Ask, Control, FOLDER_KEYS, Heap, Item, Job, Launcher, PAGES, Row, Tone, capital, page, short, style_of};
+use crate::launcher::{Ask, Control, DwmVram, FOLDER_KEYS, Heap, Item, Job, Launcher, PAGES, Row, Tone, capital, page, short, style_of};
 use crate::more::{self, KEY_OPTIONS};
 use crate::presets;
 
@@ -75,6 +76,7 @@ const NOT_OF_PRESETS: [&str; 5] = ["LARP_DATA_DIR", "LARP_CACHE_DIR", crate::lau
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PcWarnings {
     pub heap_low: bool,
+    pub dwm_vram_high: bool,
     pub items: Vec<String>,
 }
 
@@ -161,6 +163,14 @@ impl Launcher {
                         heap::size(room.wants).replace(' ', "\u{a0}"),
                     ));
                 }
+            }
+        }
+        if let DwmVram::Mb(mb) = self.dwm_vram {
+            if mb >= gpumem::STUCK_DWM_MB {
+                out.dwm_vram_high = true;
+                out.items.push(format!(
+                    "Windows desktop (dwm.exe) is holding {mb} MB of stuck VRAM \u{2014} freeing it gives the game more GPU memory."
+                ));
             }
         }
         if !pc.runtime && !self.paths.bin.join("vcruntime140.dll").is_file() {
@@ -456,6 +466,9 @@ impl Launcher {
                 if self.pc.as_ref().is_some_and(|pc| pc.nvidia.is_some()) {
                     // (After the card and its memory.)
                     all.insert(2, Item::Heap);
+                    all.insert(3, Item::FreeVram);
+                } else {
+                    all.insert(2, Item::FreeVram);
                 }
                 vec![("This PC", all)]
             }
@@ -673,8 +686,10 @@ impl Launcher {
             Item::Pc(_) => {
                 self.look_at_pc();
                 self.look_at_heap();
+                self.look_at_vram();
                 self.set_note("This PC read again.", Tone::Dim);
             }
+            Item::FreeVram => self.free_stuck_vram(),
             Item::Heap => match self.heap {
                 Heap::Room(room) if !room.is_enough() => {
                     if let Some((job, _)) = self.job {
@@ -1302,6 +1317,33 @@ impl Launcher {
                     }
                 };
                 action("NVIDIA shader heap", button, value, about, effect, if low { Tone::Fixed } else { Tone::Dim }, low)
+            }
+            Item::FreeVram => {
+                let about = "Dedicated GPU memory currently held by Windows' Desktop Window Manager (dwm.exe). Over time dwm.exe can leak 1+ GB of VRAM; restarting it for this session releases the stuck memory (one UAC prompt, brief black flash). Not available while the game is running.";
+                let button = if self.free_vram_busy { "Working\u{2026}" } else { "Free stuck VRAM" };
+                let (value, effect, high) = match &self.dwm_vram {
+                    DwmVram::Unknown => (
+                        "Reading\u{2026}".to_owned(),
+                        "Restarts Windows' desktop (dwm.exe) for this session to release leaked VRAM.".to_owned(),
+                        false,
+                    ),
+                    DwmVram::Unsaid(why) => (
+                        "Not known".to_owned(),
+                        format!("Could not read GPU memory counter: {why}."),
+                        false,
+                    ),
+                    DwmVram::Mb(mb) if *mb >= gpumem::STUCK_DWM_MB => (
+                        format!("{mb} MB"),
+                        format!("Holding {mb} MB of stuck VRAM (over 1,100 MB). Click Free stuck VRAM to restart dwm.exe."),
+                        true,
+                    ),
+                    DwmVram::Mb(mb) => (
+                        format!("{mb} MB"),
+                        "Normal. Restarts Windows' desktop (dwm.exe) for this session to release leaked VRAM.".to_owned(),
+                        false,
+                    ),
+                };
+                action("Desktop VRAM (dwm.exe)", button, value, about, effect, if high { Tone::Fixed } else { Tone::Dim }, high)
             }
             Item::CacheOpen => action(
                 "The cache",
@@ -2046,5 +2088,70 @@ mod tests {
         assert!(matches!(row.control, Control::Action("Build Native Shaders")));
         assert!(row.fixed);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dwm_vram_warning_and_free_vram_row() {
+        use crate::launcher::DwmVram;
+        let root = package("dwm-vram-row");
+        let mut l = launcher(&root);
+        l.pc = Some(more::Pc {
+            nvidia: Some(24 << 30),
+            vram_mb: 24 << 10,
+            ram_mb: 32 << 10,
+            commit_mb: 64 << 10,
+            disk_free_gb: 100.0,
+            avx2: true,
+            build: 26_100,
+            hags: Some(true),
+            runtime: true,
+            ..Default::default()
+        });
+        l.heap = Heap::Room(heap::Room { has: 2 << 30, wants: 2 << 30 });
+        l.dwm_vram = DwmVram::Mb(450);
+        assert!(l.pc_warnings().is_empty());
+        assert!(!l.row(Item::FreeVram).fixed);
+        assert_eq!(l.row(Item::FreeVram).value, "450 MB");
+        assert!(l.page_groups("THIS PC").iter().any(|g| g.1.contains(&Item::FreeVram)));
+
+        l.dwm_vram = DwmVram::Mb(1450);
+        let w = l.pc_warnings();
+        assert!(!w.heap_low && w.dwm_vram_high);
+        assert!(w.items.iter().any(|s| s.contains("1450 MB") && s.contains("dwm.exe")));
+        assert!(l.row(Item::FreeVram).fixed);
+
+        // Refuses while game is running.
+        l.game_running = true;
+        l.activate(Item::FreeVram);
+        assert!(l.spawned.is_empty());
+        assert!(l.note.as_ref().is_some_and(|(s, ..)| s.contains("Close the game first")));
+
+        // Succeeds in test mode when game is not running.
+        l.game_running = false;
+        l.activate(Item::FreeVram);
+        assert_eq!(l.spawned, ["free-stuck-vram"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_stage_milestones_from_log() {
+        use crate::launcher::play_stage_from_log;
+        assert!(play_stage_from_log("INFO starting up\r\n").contains("Starting FUNK 3"));
+        assert!(
+            play_stage_from_log("INFO texture detail fix: patched 42 shaders\r\n")
+                .contains("First launch: shaders patched")
+        );
+        assert!(
+            play_stage_from_log("INFO texture detail fix: done\r\nINFO the picture waits for pipelines\r\n")
+                .contains("Compiling GPU pipelines")
+        );
+        assert!(
+            play_stage_from_log("INFO the picture waits for pipelines\r\nINFO Ray Reconstruction: made for 2560x1440\r\n")
+                .contains("DLSS / Ray Reconstruction active")
+        );
+        assert!(
+            play_stage_from_log("INFO DLSS: 1 pictures made\r\n")
+                .contains("DLSS / Ray Reconstruction active")
+        );
     }
 }

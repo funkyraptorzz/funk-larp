@@ -20,6 +20,7 @@
 
 mod app;
 mod game;
+mod gpumem;
 mod heap;
 mod ini;
 mod launcher;

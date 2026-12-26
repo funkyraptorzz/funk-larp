@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crate::game;
+use crate::gpumem;
 use crate::heap;
 use crate::ini;
 use crate::more;
@@ -51,6 +52,7 @@ pub fn more_item(item: Item) -> bool {
             | Item::KeysFile
             | Item::Pc(_)
             | Item::Heap
+            | Item::FreeVram
             | Item::Need(_)
             | Item::CacheOpen
             | Item::CacheClear
@@ -112,6 +114,8 @@ pub enum Item {
     Pc(u8),
     /// The room that NVIDIA's driver keeps for the game's shaders: raised, if it is too little.
     Heap,
+    /// Windows desktop (`dwm.exe`) dedicated VRAM usage, with a 1-click restart to free leaked VRAM.
+    FreeVram,
     /// Builds or rebuilds native PC shaders (`bin\render.pack`) via `bin\shadermaker.exe`.
     BuildShaders,
     /// Everything the engine is known to draw with is compiled now, or no more of it.
@@ -584,6 +588,17 @@ pub enum Heap {
     Unsaid(String),
 }
 
+/// Dedicated VRAM held by Windows' desktop (`dwm.exe`), as far as it is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DwmVram {
+    /// Being read, or not yet read.
+    Unknown,
+    /// Dedicated VRAM in MB.
+    Mb(u64),
+    /// Could not be read, and why.
+    Unsaid(String),
+}
+
 /// What is to happen as soon as nothing stands before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Then {
@@ -616,6 +631,8 @@ pub struct Launcher {
     then: Option<Then>,
     /// How far [`Job::Compile`] is, and when that was read.
     progress: Option<(Instant, String)>,
+    /// Current first-start / runtime milestone read from `logs\play.log`, and when it was read.
+    play_stage: Option<(Instant, &'static str)>,
     /// Why the game's program could not be made, or not be set up, the last time.
     pub trouble: Option<String>,
     /// When it was last looked whether somebody plays.
@@ -637,6 +654,14 @@ pub struct Launcher {
     pub(crate) heap_seen: bool,
     /// A start has waited for what the driver says.
     heap_waited: bool,
+    /// Dedicated VRAM held by `dwm.exe`, read in a background thread.
+    pub dwm_vram: DwmVram,
+    dwm_tx: Sender<DwmVram>,
+    dwm_rx: Receiver<DwmVram>,
+    /// Whether `dwm.exe` is currently being restarted to free stuck VRAM.
+    pub free_vram_busy: bool,
+    free_vram_tx: Sender<Result<gpumem::Freed, String>>,
+    free_vram_rx: Receiver<Result<gpumem::Freed, String>>,
     /// The launcher's window, for Windows' own questions (nought: none).
     pub window: isize,
     /// Nothing is written or started (the `--shot` pictures).
@@ -727,6 +752,22 @@ pub(crate) fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Live startup / runtime milestone parsed from the tail of `logs\play.log`.
+pub(crate) fn play_stage_from_log(log: &str) -> &'static str {
+    if log.contains("Ray Reconstruction: made for") || log.contains("DLSS: 1 pictures made") {
+        return "Running \u{00b7} DLSS / Ray Reconstruction active";
+    }
+    for line in log.lines().rev() {
+        if line.contains("the picture waits for pipelines") {
+            return "Compiling GPU pipelines (not stuck \u{2014} first launch takes ~3-5 min once)";
+        }
+        if line.contains("texture detail fix:") {
+            return "First launch: shaders patched \u{2014} finishing pipeline compile (not stuck, happens once)";
+        }
+    }
+    "Starting FUNK 3\u{2026} (first launch compiles pipelines once, ~3-5 min)"
+}
+
 /// What a first start says it copied from Fidelity: from where, and what.
 fn taken_over(log: &str) -> Option<(String, String)> {
     let said = log.lines().find_map(|line| Some(line.split_once("Fidelity kept the player's things in ")?.1))?;
@@ -767,6 +808,8 @@ impl Launcher {
         let ini = ini::Ini::load(&paths.ini);
         let (ended_tx, ended_rx) = channel();
         let (heap_tx, heap_rx) = channel();
+        let (dwm_tx, dwm_rx) = channel();
+        let (free_vram_tx, free_vram_rx) = channel();
         let mut l = Self {
             series_s: false,
             paths,
@@ -779,6 +822,7 @@ impl Launcher {
             job: None,
             then: None,
             progress: None,
+            play_stage: None,
             trouble: None,
             looked: Instant::now(),
             made_from: None,
@@ -791,6 +835,12 @@ impl Launcher {
             heap_why: None,
             heap_seen: false,
             heap_waited: false,
+            dwm_vram: DwmVram::Unknown,
+            dwm_tx,
+            dwm_rx,
+            free_vram_busy: false,
+            free_vram_tx,
+            free_vram_rx,
             window: 0,
             read_only,
             no_spawn: read_only,
@@ -1251,6 +1301,57 @@ impl Launcher {
         }
     }
 
+    /// Current live status line shown in the PLAY hero banner while the game runs.
+    pub fn play_status(&self) -> &'static str {
+        self.play_stage
+            .map_or("Starting FUNK 3\u{2026} (first launch compiles pipelines once, ~3-5 min)", |(_, stage)| stage)
+    }
+
+    // ---- Desktop VRAM (dwm.exe) ---------------------------------------------------------------------------------------
+
+    /// Reads how much dedicated VRAM `dwm.exe` holds in a background thread.
+    pub(crate) fn look_at_vram(&mut self) {
+        if self.no_spawn {
+            return;
+        }
+        let (tx, waker) = (self.dwm_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(gpumem::dwm_mb().map_or_else(DwmVram::Unsaid, DwmVram::Mb));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Restarts `dwm.exe` for the current session only (1 UAC prompt) to release leaked desktop VRAM.
+    pub(crate) fn free_stuck_vram(&mut self) {
+        if self.free_vram_busy {
+            self.set_note("Restarting Windows' desktop already: one moment.", Tone::Dim);
+            return;
+        }
+        if self.somebody_plays() || self.game_running {
+            self.set_note("Close the game first.", Tone::Fixed);
+            return;
+        }
+        if !self.writable() {
+            return;
+        }
+        if self.no_spawn {
+            self.spawned.push("free-stuck-vram".into());
+            self.set_note("Desktop VRAM freed.", Tone::Now);
+            return;
+        }
+        self.free_vram_busy = true;
+        self.set_note("Restarting Windows' desktop (dwm.exe) to free stuck VRAM\u{2026}", Tone::Now);
+        let (window, tx, waker) = (self.window, self.free_vram_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(gpumem::free(window));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     // ---- NVIDIA's shader heap ------------------------------------------------------------------------------------------
 
     /// The file that says that the player was asked and the driver's setting stayed as it was.
@@ -1448,6 +1549,26 @@ impl Launcher {
         if !matches!(self.job, Some((Job::Heap, _))) {
             self.heap_heard(Duration::ZERO);
         }
+        while let Ok(vram) = self.dwm_rx.try_recv() {
+            self.dwm_vram = vram;
+        }
+        while let Ok(res) = self.free_vram_rx.try_recv() {
+            self.free_vram_busy = false;
+            match res {
+                Ok(freed) => {
+                    self.dwm_vram = DwmVram::Mb(freed.after);
+                    if freed.before > freed.after {
+                        self.set_note(
+                            format!("Freed {} MB of stuck desktop VRAM ({} MB \u{2192} {} MB).", freed.before - freed.after, freed.before, freed.after),
+                            Tone::Now,
+                        );
+                    } else {
+                        self.set_note(format!("Windows' desktop restarted ({} MB held).", freed.after), Tone::Now);
+                    }
+                }
+                Err(why) => self.set_note(why, Tone::Fixed),
+            }
+        }
         // (A game that was started elsewhere has an end, too, and has written its settings.)
         if self.looked.elapsed() >= Duration::from_secs(1) {
             self.looked = Instant::now();
@@ -1455,6 +1576,14 @@ impl Launcher {
             if self.playing && !self.somebody_plays() {
                 self.reload();
             }
+        }
+        if self.playing {
+            if self.play_stage.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1)) {
+                let tail = more::end_of(&self.paths.log, 4 << 10);
+                self.play_stage = Some((Instant::now(), play_stage_from_log(&tail)));
+            }
+        } else {
+            self.play_stage = None;
         }
         if let Some((Job::Compile, _)) = self.job {
             if self.progress.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1)) {
@@ -1473,6 +1602,7 @@ impl Launcher {
 
     fn game_ended(&mut self, code: u32) {
         self.game_running = false;
+        self.play_stage = None;
         let log = more::end_of(&self.paths.log, 64 << 10);
         if let Some(start) = self.run_start.take() {
             more::add_run(&self.data_dir(), start, code, &self.paths.log);
