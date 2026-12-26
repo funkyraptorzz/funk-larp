@@ -28,6 +28,6 @@ if not exist "%HERE%logs" mkdir "%HERE%logs"
 cd /d "%HERE%"
 echo Compiling all pipelines on %NUMBER_OF_PROCESSORS% threads. That takes about ten minutes on eight cores.
 echo Log: "%HERE%logs\compile.log"
-"%HERE%bin\hustler.exe" > "%HERE%logs\compile.log" 2>&1
+"%HERE%bin\FUNK.exe" > "%HERE%logs\compile.log" 2>&1
 echo It ended with code %errorlevel%
 pause

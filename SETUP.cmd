@@ -34,10 +34,10 @@ if not exist "%GAME%\game_scarlett_master.exe" (
 
 :build
 echo.
-echo Making bin\hustler.exe from your copy of the game...
-"%HERE%bin\hustler_builder.exe" pc-program "%GAME%\game_scarlett_master.exe" "%HERE%bin\hustler.exe" "d137"
+echo Making bin\FUNK.exe from your copy of the game...
+"%HERE%bin\hustler_builder.exe" pc-program "%GAME%\game_scarlett_master.exe" "%HERE%bin\FUNK.exe" "d137"
 if errorlevel 1 (
-  echo bin\hustler.exe could not be made.
+  echo bin\FUNK.exe could not be made.
   pause
   exit /b 1
 )

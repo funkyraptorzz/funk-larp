@@ -25,7 +25,7 @@ if not exist "%LARP_CACHE_DIR%" mkdir "%LARP_CACHE_DIR%"
 if not exist "%HERE%logs" mkdir "%HERE%logs"
 echo The first start prepares about 100,000 graphics programs. That can take a while.
 cd /d "%HERE%"
-"%HERE%bin\hustler.exe" -skipToIIS > "%HERE%logs\play.log" 2>&1
+"%HERE%bin\FUNK.exe" -skipToIIS > "%HERE%logs\play.log" 2>&1
 set "CODE=%errorlevel%"
 echo The game ended with code %CODE%
 if not "%CODE%"=="0" echo README.md says what that means, under "When something goes wrong".

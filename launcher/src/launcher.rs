@@ -2,7 +2,7 @@
 //! presets, the logs, env.ini, and the start of the game. Mouse first: a click acts on a row directly; the keyboard moves
 //! a focus ring over the same rows. (Fidelity-Enhance's launcher, which was ported from bandaid-enhance's, for Hustler.)
 //!
-//! It starts `bin\hustler.exe` as START.cmd does. Before that it does what SETUP.cmd does: the program is made from the
+//! It starts `bin\FUNK.exe` as START.cmd does. Before that it does what SETUP.cmd does: the program is made from the
 //! player's own copy of the game, if there is none yet or if the copy or the builder is another one ([`Job::Make`]). The
 //! game's first start takes over what the player has in Fidelity and writes settings.ini and bindings.ini; the launcher
 //! asks for that alone ([`Job::Settle`]) before anybody plays, for where a settings.ini is already nothing is taken over
@@ -482,7 +482,7 @@ impl Paths {
         Self {
             ini: root.join("options.ini"),
             game_file: root.join("game-dir.txt"),
-            exe: bin.join("hustler.exe"),
+            exe: bin.join("FUNK.exe"),
             library: bin.join("hustler_game.dll"),
             builder: bin.join("hustler_builder.exe"),
             shadermaker: bin.join("shadermaker.exe"),
@@ -637,7 +637,7 @@ pub struct Launcher {
     pub trouble: Option<String>,
     /// When it was last looked whether somebody plays.
     looked: Instant,
-    /// What bin\hustler.exe is and was made from, as its files' marks (`launcher-data\state.ini`).
+    /// What bin\FUNK.exe is and was made from, as its files' marks (`launcher-data\state.ini`).
     pub made_from: Option<String>,
     /// Out of the way while the things of a Fidelity of the player's choice are taken over.
     before: Option<Before>,
@@ -1055,14 +1055,14 @@ impl Launcher {
 
     // ---- before the game starts --------------------------------------------------------------------------------------
 
-    /// What bin\hustler.exe is, and what it is made from, as the files stand.
+    /// What bin\FUNK.exe is, and what it is made from, as the files stand.
     fn made_now(&self, game: &Path) -> Option<String> {
         let marks = [&self.paths.exe, &game.join(PROGRAM), &self.paths.builder].map(|file| more::mark_of(file));
         let [Some(exe), Some(game), Some(builder)] = marks else { return None };
         Some(format!("{exe} {game} {builder}"))
     }
 
-    /// bin\hustler.exe is not there, or it was made from another copy of the game or by another builder.
+    /// bin\FUNK.exe is not there, or it was made from another copy of the game or by another builder.
     fn program_is_old(&self, game: &Path) -> bool {
         if !self.paths.exe.is_file() {
             return true;
@@ -1271,13 +1271,13 @@ impl Launcher {
                     self.put_aside();
                 }
                 self.asked = true;
-                ("The game is set up: your saves, settings and keys\u{2026}", "hustler.exe")
+                ("The game is set up: your saves, settings and keys\u{2026}", "FUNK.exe")
             }
             Job::Compile => {
                 start.env = self.switches(game);
                 start.env.push(("LARP_PC_RENDER_COMPILE", std::thread::available_parallelism().map_or(8, usize::from).to_string()));
                 start.log = self.paths.compile_log.clone();
-                ("Everything is compiled now. It can be stopped at any time and goes on where it was.", "hustler.exe")
+                ("Everything is compiled now. It can be stopped at any time and goes on where it was.", "FUNK.exe")
             }
         };
         self.trouble = None;
@@ -1533,7 +1533,7 @@ impl Launcher {
                 self.minimise = true;
                 self.set_note(format!("Started as Series {}. Log: logs\\play.log", if series_s { 'S' } else { 'X' }), Tone::Now);
             }
-            Err(e) => self.set_note(format!("Could not start bin\\hustler.exe: {e}"), Tone::Fixed),
+            Err(e) => self.set_note(format!("Could not start bin\\FUNK.exe: {e}"), Tone::Fixed),
         }
     }
 
@@ -2256,7 +2256,7 @@ impl Launcher {
                 action(
                     "Your copy of the game",
                     "Browse",
-                    format!("Your own copy of the game, build 1.0.2.1 of the Xbox Series: Browse opens a file picker for its {PROGRAM}. Its folder is kept in game-dir.txt beside the launcher. The game's PC program (bin\\hustler.exe) is made from it at once.{without}"),
+                    format!("Your own copy of the game, build 1.0.2.1 of the Xbox Series: Browse opens a file picker for its {PROGRAM}. Its folder is kept in game-dir.txt beside the launcher. The game's PC program (bin\\FUNK.exe) is made from it at once.{without}"),
                     effect,
                     if fixed || incomplete { Tone::Fixed } else { Tone::Dim },
                     fixed,
@@ -2277,7 +2277,7 @@ impl Launcher {
                 action(
                     "The program's files",
                     "Open bin",
-                    "What has to be in bin: hustler_game.dll, hustler_builder.exe, and shadermaker.exe (this version's own). bin\\shadermaker.exe builds render.pack and render.pipelines from your copy of the game and fetches D3D12, DLSS, and Streamline locally (run SETUP.cmd or shadermaker.exe). hustler.exe is made from your copy of the game.".into(),
+                    "What has to be in bin: hustler_game.dll, hustler_builder.exe, and shadermaker.exe (this version's own). bin\\shadermaker.exe builds render.pack and render.pipelines from your copy of the game and fetches D3D12, DLSS, and Streamline locally (run SETUP.cmd or shadermaker.exe). FUNK.exe is made from your copy of the game.".into(),
                     effect,
                     if fixed || wanting.is_some() { Tone::Fixed } else { Tone::Now },
                     fixed,
@@ -2321,7 +2321,7 @@ impl Launcher {
                     if s { "Play as Series S" } else { "Play as Series X" },
                     "Play",
                     format!(
-                        "Starts bin\\hustler.exe as START.cmd does, without a console. The game sees a Series {}{}. The launcher minimises and comes back when the game ends.",
+                        "Starts bin\\FUNK.exe as START.cmd does, without a console. The game sees a Series {}{}. The launcher minimises and comes back when the game ends.",
                         if s { 'S' } else { 'X' },
                         if s { " (less memory, the Series S's picture)" } else { "" },
                     ),

@@ -23,7 +23,7 @@ pub fn package(dir: &Path) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(at.parent().unwrap_or(&dir))?;
         std::fs::write(at, text)
     };
-    for file in ["hustler_builder.exe", "hustler.exe", "render.pack", "render.pipelines", "D3D12/D3D12Core.dll", "vcruntime140.dll", "dlss/nvngx_dlss.dll", "dlss/nvngx_dlssd.dll", "streamline/sl.interposer.dll"] {
+    for file in ["hustler_builder.exe", "FUNK.exe", "render.pack", "render.pipelines", "D3D12/D3D12Core.dll", "vcruntime140.dll", "dlss/nvngx_dlss.dll", "dlss/nvngx_dlssd.dll", "streamline/sl.interposer.dll"] {
         write(root.join("bin").join(file), "a file of the launcher's test")?;
     }
     write(root.join("bin").join("hustler_game.dll"), "a file of the launcher's test: LARP_PC_SETTLE")?;
@@ -456,7 +456,7 @@ impl App {
 
         // 5. What the buttons would start or open.
         let bin = |file: &str| self.l.paths.bin.join(file).display().to_string();
-        let (exe, bin_dir) = (bin("hustler.exe"), self.l.paths.bin.display().to_string());
+        let (exe, bin_dir) = (bin("FUNK.exe"), self.l.paths.bin.display().to_string());
         let root = self.l.paths.root.clone();
         let under = |name: &str| format!("open {}", root.join(name).display());
         let started = |app: &mut App, a: Act| {

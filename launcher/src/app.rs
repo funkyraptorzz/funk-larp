@@ -35,34 +35,28 @@ use crate::theme::{
     SURFACE, T_BASE, T_HEADING, T_LG, T_SM, T_XS, Tint, WARNING, col, ease_out, ink, white,
 };
 
-// ---- the layout: a compact window, the settings column with 20 points either side ---------------------------------
+// ---- the layout: top chrome + horizontal tab bar, left-aligned settings column ------------------------------------
 
-/// The settings column, and the space either side of it.
-const CONTENT_W: f32 = 680.0;
+/// The settings column, left-aligned with PAD_X margin so the ribbon breathes on the right.
+const CONTENT_W: f32 = 700.0;
 const PAD_X: f32 = 32.0;
-/// The left panel.
-const SIDE_W: f32 = 248.0;
-/// The window's size in points (the window is this at zoom 1; smaller screens zoom it down): the panel and the
-/// column with its padding, nothing more.
-pub const W: f32 = 970.0;
+/// The window's size in points (the window is this at zoom 1; smaller screens zoom it down).
+pub const W: f32 = 1040.0;
 pub const H: f32 = 760.0;
-/// The smallest the window may be made: 860 x 560. The column is
-/// then 524 points, where every row's control still fits beside its (fading) name.
-pub const MIN_W: f32 = 860.0;
+/// The smallest the window may be made: 900 x 560 so all 12 top tabs and every row fit cleanly.
+pub const MIN_W: f32 = 900.0;
 pub const MIN_H: f32 = 560.0;
 /// The window's resize borders (it has no frame of its own): an edge's grip and a corner's.
 const GRIP: f32 = 6.0;
 const GRIP_CORNER: f32 = 14.0;
-/// The strip at the top (drag it to move the window) and the window's buttons in it.
+/// Top chrome: draggable title bar (Row 1), horizontal page tabs (Row 2), and compact bottom footer strip.
 const TOOLBAR: f32 = 40.0;
+const TAB_BAR: f32 = 38.0;
+const FOOTER_H: f32 = 24.0;
 const CAPTION_W: f32 = 46.0;
 /// For so many seconds a question that has just come takes no key, and none after another key that is pressed while it is there:
 /// the player goes on with what they were typing.
 const QUESTION_KEYS: f64 = 1.0;
-/// A page in the left panel: its height, its icon (mint when shown) and the gap from the icon to the name.
-const NAV_ROW: f32 = 30.0;
-const NAV_ICON: f32 = 16.0;
-const NAV_GAP: f32 = 12.0;
 /// A settings row and its inner padding.
 const ROW_H: f32 = 60.0;
 const ROW_PAD: f32 = 16.0;
@@ -672,7 +666,6 @@ impl App {
         // (Only now: a list that a key has opened opens where the last frame drew its row.)
         self.parts.clear();
         self.kb_a = self.anim.unit(&ctx, Id::unique("kb-ring"), self.kb_show && self.kb.is_some(), 22.0);
-        self.sidebar(ui, &p, full, now, &mut acts);
         self.main_surface(ui, &p, full, now, &mut acts);
         self.grips(ui, full);
         self.popup_ui(&ctx, &mut acts, now);
@@ -1142,9 +1135,9 @@ impl App {
             };
             match focus {
                 Focus::Side => match k {
-                    K::ArrowUp if nav_order().first() != Some(&self.page) => self.set_page(nav_step(self.page, -1), now),
-                    K::ArrowDown if nav_order().last() != Some(&self.page) => self.set_page(nav_step(self.page, 1), now),
-                    K::ArrowRight | K::Enter | K::Space => self.enter_page(false),
+                    K::ArrowLeft | K::ArrowUp if nav_order().first() != Some(&self.page) => self.set_page(nav_step(self.page, -1), now),
+                    K::ArrowRight if nav_order().last() != Some(&self.page) => self.set_page(nav_step(self.page, 1), now),
+                    K::ArrowDown | K::Enter | K::Space => self.enter_page(false),
                     K::Tab => self.enter_page(shift),
                     _ => {}
                 },
@@ -1155,6 +1148,8 @@ impl App {
                         K::ArrowUp => {
                             if si > 0 {
                                 self.go(stops[si - 1], Self::first_part(stops[si - 1]));
+                            } else {
+                                self.kb = Some(Focus::Side);
                             }
                         }
                         K::ArrowDown => {
@@ -1384,110 +1379,7 @@ impl App {
         }
     }
 
-    // ---- the left panel: the mark and the pages -------------------------------------------------------------------
-
-    fn sidebar(&mut self, ui: &mut Ui, p: &Painter, full: Rect, _now: f64, acts: &mut Vec<Act>) {
-        let ctx = ui.ctx().clone();
-        let x0 = full.left();
-        let top = full.top();
-        let side = Rect::from_min_max(full.min, pos2(x0 + SIDE_W, full.bottom()));
-
-        // The head: the app's mark and name; drag it (or any empty part of the panel) to move the window.
-        let drag = ui.interact(side, Id::unique("side-drag"), Sense::click_and_drag());
-        if drag.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        // A double click on the title row (the mark's) maximises, as on a title bar.
-        if drag.double_clicked() && drag.interact_pointer_pos().is_some_and(|q| q.y < top + TOOLBAR) {
-            acts.push(Act::Maximise);
-        }
-        let mid = top + TOOLBAR * 0.5;
-        crate::sauce::paint_brand_mark(p, Rect::from_center_size(pos2(x0 + 16.0 + 13.0, mid), vec2(26.0, 22.0)));
-        theme::text(p, x0 + 16.0 + 26.0 + 10.0, mid, Align::Min, "FUNK 3", T_BASE + 1.5, true, white(FG));
-
-        // The pages, in three runs (playing, the game's settings, the machine's) parted by a short gap and hairline.
-        // Room under the name before the first page.
-        let mut y = top + TOOLBAR + 2.0 + 14.0;
-        let mut item_y = [0.0f32; PAGES.len()];
-        let rx0 = x0 + 8.0;
-        let rx1 = x0 + SIDE_W - 8.0;
-        for (si, run) in NAV.iter().enumerate() {
-            if si > 0 {
-                p.rect_filled(Rect::from_min_max(pos2(rx0 + 8.0, y + 7.0), pos2(rx1 - 8.0, y + 8.0)), CornerRadius::ZERO, white(0.06));
-                y += 16.0;
-            }
-            for name in run.iter() {
-                item_y[page(name)] = y;
-                // A 2-point gap between tabs, so a highlight never touches its neighbour.
-                y += NAV_ROW + 2.0;
-            }
-        }
-        // The page shown: Kelvaroq's selection with the accent's mark at its left, sliding to it.
-        let ly = self.anim.follow(&ctx, Id::unique("nav-light"), item_y[self.page], 22.0, 0.3);
-        p.rect_filled(Rect::from_min_max(pos2(rx0, ly), pos2(rx1, ly + NAV_ROW)), CornerRadius::ZERO, col(MENU, 1.0));
-        p.rect_filled(Rect::from_min_max(pos2(rx0, ly), pos2(rx0 + 3.0, ly + NAV_ROW)), CornerRadius::ZERO, col(ACCENT, 1.0));
-        // Only the pages the panel lists: the others have no place in it (drawn at its top, they covered the name).
-        for i in nav_order() {
-            let r = Rect::from_min_max(pos2(rx0, item_y[i]), pos2(rx1, item_y[i] + NAV_ROW));
-            let Some(resp) = self.hit(ui, Some(Target::Rail(i)), r, side, Id::unique(("nav", i)), Sense::click()) else { continue };
-            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            let active = i == self.page;
-            let hot = self.anim.unit(&ctx, Id::unique(("nav-h", i)), resp.hovered() && !active, 22.0);
-            if hot > 0.0 {
-                p.rect_filled(r, CornerRadius::ZERO, white(HOVER * hot));
-            }
-            // The label muted, the ink under the pointer and when shown; the icon faint, muted under the pointer,
-            // turning the mint as its page is chosen (as fast as the selection slides to it).
-            let sel = self.anim.unit(&ctx, Id::unique(("nav-sel", i)), active, 22.0);
-            let ink = theme::ink(FG_SECONDARY + (FG - FG_SECONDARY) * hot.max(sel));
-            let c = r.center().y;
-            let icon_ink = lerp_color(theme::ink(FG_TERTIARY + (FG_SECONDARY - FG_TERTIARY) * hot), col(ACCENT, 1.0), sel);
-            theme::glyph(p, Glyph::Page(PAGES[i].icon), pos2(r.left() + 8.0 + NAV_ICON * 0.5, c), NAV_ICON, icon_ink, self.icons);
-            theme::text(p, r.left() + 8.0 + NAV_ICON + NAV_GAP, c, Align::Min, &title_case(PAGES[i].name), T_BASE, active, ink);
-            if active && self.kb == Some(Focus::Side) {
-                theme::focus_ring(p, r.shrink(2.0), self.kb_a);
-            }
-            if resp.clicked() {
-                acts.push(Act::Page(i));
-            }
-        }
-
-        // The foot: which build this folder holds (version.json's name), credits, and community links.
-        let links_y = full.bottom() - 16.0;
-        let foot = links_y - 20.0;
-        let name_y = foot - 16.0 * CREDITS.len() as f32;
-        if name_y - 16.0 > y {
-            p.rect_filled(Rect::from_min_max(pos2(rx0 + 8.0, name_y - 16.0), pos2(rx1 - 8.0, name_y - 15.0)), CornerRadius::ZERO, white(0.06));
-            theme::text(p, x0 + 16.0, name_y, Align::Min, self.l.release_name(), T_SM, true, white(FG));
-            for (i, line) in CREDITS.iter().rev().enumerate() {
-                theme::mono_text(p, x0 + 16.0, foot - 16.0 * i as f32, Align::Min, line, T_XS - 0.5, ink(FG_TERTIARY));
-            }
-            let mut lx = x0 + 16.0;
-            for (i, &(label, url)) in COMMUNITY.iter().enumerate() {
-                if i > 0 {
-                    let sep = theme::text(p, lx, links_y, Align::Min, " \u{00b7} ", T_XS, false, ink(FG_TERTIARY));
-                    lx = sep.right();
-                }
-                let tw = theme::measure(p, label, T_XS, false);
-                let lr = Rect::from_min_max(pos2(lx, links_y - 9.0), pos2(lx + tw, links_y + 9.0));
-                let id = Id::unique(("community", i));
-                let mut hot = 0.0;
-                if let Some(resp) = self.hit(ui, None, lr.expand2(vec2(2.0, 2.0)), side, id, Sense::click()) {
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    hot = self.anim.unit(&ctx, id.with("h"), resp.hovered(), 22.0);
-                    if resp.clicked() {
-                        acts.push(Act::OpenUrl(url));
-                    }
-                    if resp.hovered() {
-                        self.want_tip(id.with("tip"), url.to_owned(), lr, 0.4);
-                    }
-                }
-                let link_ink = lerp_color(ink(FG_TERTIARY), col(ACCENT, 1.0), hot);
-                theme::text(p, lx, links_y, Align::Min, label, T_XS, false, link_ink);
-                lx += tw;
-            }
-        }
-    }
+    // ---- the top chrome: Row 1 (brand, status, Play, links, caption) + Row 2 (horizontal tabs) + footer ---------
 
     /// Something worth knowing before playing: the game running, what is done for it, why Play cannot start. Nothing when
     /// all is ready.
@@ -1507,75 +1399,65 @@ impl App {
         None
     }
 
-    // ---- the main surface: its toolbar and the page --------------------------------------------------------------
+    // ---- the main surface: full-width canvas, top toolbar, horizontal tab bar, page, and footer -----------------
 
     fn main_surface(&mut self, ui: &mut Ui, p: &Painter, full: Rect, now: f64, acts: &mut Vec<Act>) {
         let ctx = ui.ctx().clone();
-        let m = Rect::from_min_max(pos2(full.left() + SIDE_W, full.top()), full.max);
-        self.main_rect = m;
-        // The surface: Kelvaroq's base with its sky's glows and FUNK's calligraphic teal ribbon, the rail's edge a hairline at its left.
+        let bar = Rect::from_min_max(full.min, pos2(full.right(), full.top() + TOOLBAR));
+        let tab_bar = Rect::from_min_max(pos2(full.left(), bar.bottom()), pos2(full.right(), bar.bottom() + TAB_BAR));
+        let footer = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOTER_H), full.max);
+        let view = Rect::from_min_max(pos2(full.left(), tab_bar.bottom()), pos2(full.right(), footer.top()));
+        self.main_rect = view;
+
+        // The full-width main canvas: obsidian-slate base with sky glows and FUNK's calligraphic teal ribbon.
         let live_anim = !self.l.no_spawn && self.shots.is_none() && self.check.is_none();
         let anim_t = if live_anim { now as f32 } else { 0.0 };
         if live_anim {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
-        p.rect_filled(m, CornerRadius::ZERO, col(SURFACE, 1.0));
-        let surface_p = p.with_clip_rect(m.intersect(p.clip_rect()));
-        theme::sky(&surface_p, m);
-        crate::sauce::paint_ribbon_bg(&surface_p, m, anim_t);
-        p.rect_filled(Rect::from_min_max(m.min, pos2(m.left() + 1.0, m.bottom())), CornerRadius::ZERO, white(BORDER));
+        p.rect_filled(full, CornerRadius::ZERO, col(SURFACE, 1.0));
+        let surface_p = p.with_clip_rect(view.intersect(p.clip_rect()));
+        theme::sky(&surface_p, view);
+        crate::sauce::paint_ribbon_bg(&surface_p, view, anim_t);
 
-        // The toolbar: drag it to move the window; the page's name shows once its title has scrolled away.
-        let bar = Rect::from_min_max(m.min, pos2(m.right(), m.top() + TOOLBAR));
+        self.page_view(ui, p, view, now, acts);
+        self.top_bar(ui, p, bar, now, acts);
+        self.tab_bar(ui, p, tab_bar, acts);
+        self.footer(p, footer);
+    }
+
+    /// Top Bar Row 1 (`TOOLBAR = 40px`): draggable window chrome with brand mark on the left, and status pill,
+    /// quick Play button (off the Play page), community links, and window caption buttons on the right.
+    fn top_bar(&mut self, ui: &mut Ui, p: &Painter, bar: Rect, now: f64, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        let mid = bar.center().y;
+        p.rect_filled(bar, CornerRadius::ZERO, col(SIDEBAR, 1.0));
+        p.rect_filled(Rect::from_min_max(pos2(bar.left(), bar.bottom() - 1.0), bar.max), CornerRadius::ZERO, white(0.05));
+
+        // Dragging empty chrome moves the window; double-clicking maximises.
         let drag = ui.interact(bar, Id::unique("main-drag"), Sense::click_and_drag());
         if drag.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        // A double click maximises (and back), as on Windows' title bars.
         if drag.double_clicked() {
             acts.push(Act::Maximise);
         }
-        self.hits.push((Target::Toolbar, Rect::from_min_max(pos2(bar.left() + 40.0, bar.top() + 6.0), pos2(bar.left() + 80.0, bar.bottom() - 6.0))));
-        let view = Rect::from_min_max(pos2(m.left(), bar.bottom()), m.max);
-        self.page_view(ui, p, view, now, acts);
-        // The toolbar's separator, always shown.
-        p.rect_filled(Rect::from_min_max(pos2(m.left() + 1.0, bar.bottom() - 1.0), pos2(m.right(), bar.bottom())), CornerRadius::ZERO, white(0.07));
+        self.hits.push((Target::Toolbar, Rect::from_min_max(pos2(bar.left() + 180.0, bar.top() + 6.0), pos2(bar.left() + 260.0, bar.bottom() - 6.0))));
 
+        // Left: 3-bar slanted FUNK brand mark + "FUNK 3" bold title.
+        crate::sauce::paint_brand_mark(p, Rect::from_center_size(pos2(bar.left() + 16.0 + 13.0, mid), vec2(26.0, 22.0)));
+        let title_r = theme::text(p, bar.left() + 16.0 + 26.0 + 10.0, mid, Align::Min, "FUNK 3", T_BASE + 1.5, true, white(FG));
+        let mut left_end = title_r.right() + 14.0;
         let sc = self.anim.follow(&ctx, Id::unique(("scroll", self.page)), self.scroll[self.page], 18.0, 0.3);
         let ta = ((sc - 40.0) / 30.0).clamp(0.0, 1.0);
-        // Play, always at hand at the right, 12 points before the window buttons' divider: a secondary button (as Load).
-        let play_left = {
-            let usable = self.l.ready().is_ok() && !self.l.playing;
-            let item = self.l.play_item();
-            let bh = 28.0;
-            let w = 14.0 + 10.0 + 8.0 + theme::measure(p, "Play", T_SM, true) + 16.0;
-            let x1 = m.right() - 3.0 * CAPTION_W - 6.0 - 12.0;
-            let r = Rect::from_min_size(pos2(x1 - w, bar.center().y - bh * 0.5), vec2(w, bh));
-            let id = Id::unique("bar-play");
-            if let Some(resp) = self.hit(ui, None, r, bar, id, Sense::click()) {
-                let resp = if usable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp.on_hover_cursor(CursorIcon::NotAllowed) };
-                let hot = self.anim.unit(&ctx, id.with("h"), resp.hovered() && usable, 22.0);
-                let down = resp.is_pointer_button_down_on() && usable;
-                let ink = theme::button_face(p, r, Tint::Secondary, hot, down, usable);
-                theme::play_mark(p, pos2(r.left() + 14.0 + 5.0, r.center().y), 10.0, if usable { col(ACCENT, 1.0) } else { ink });
-                theme::text(p, r.left() + 14.0 + 10.0 + 8.0, r.center().y, Align::Min, "Play", T_SM, true, ink);
-                if resp.hovered() {
-                    let row = self.l.row(item);
-                    let text = if usable { row.about } else { format!("{}\n\n{}", row.about, row.effect) };
-                    self.want_tip(id.with("tip"), text, r, TIP_DELAY);
-                }
-                if resp.clicked() && usable {
-                    acts.push(Act::Activate(item));
-                }
-            }
-            r.left()
-        };
         if ta > 0.0 {
-            theme::text(p, m.left() + 20.0, bar.center().y, Align::Min, &title_case(PAGES[self.page].name), T_BASE, false, white(FG).gamma_multiply(ta));
+            let sub = format!("\u{00b7}  {}", title_case(PAGES[self.page].name));
+            let sr = theme::text(p, left_end, mid, Align::Min, &sub, T_SM, false, ink(FG_SECONDARY).gamma_multiply(ta));
+            left_end = sr.right() + 14.0;
         }
 
-        // The window's buttons.
-        let mut right = m.right();
+        // Far right: window caption buttons (Minimise / Maximise / Close).
+        let mut right = bar.right();
         let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let size_glyph = if maxed { Glyph::Restore } else { Glyph::Maximise };
         for (target, glyph, act) in [(Target::Close, Glyph::Close, Act::Close), (Target::Maximise, size_glyph, Act::Maximise), (Target::Minimise, Glyph::Minimise, Act::Minimise)] {
@@ -1608,46 +1490,186 @@ impl App {
             }
             right -= CAPTION_W;
         }
-        p.rect_filled(Rect::from_center_size(pos2(right - 6.0, bar.center().y), vec2(1.0, 16.0)), CornerRadius::ZERO, white(BORDER));
-        let right = right.min(play_left) - 12.0;
+        p.rect_filled(Rect::from_center_size(pos2(right - 6.0, mid), vec2(1.0, 16.0)), CornerRadius::ZERO, white(BORDER));
+        right -= 18.0;
 
+        // Subtle Discord · GitHub · Ko-fi links just left of the caption divider.
+        let sep_w = theme::measure(p, " \u{00b7} ", T_XS, false);
+        let link_ws: [f32; 3] = [
+            theme::measure(p, COMMUNITY[0].0, T_XS, false),
+            theme::measure(p, COMMUNITY[1].0, T_XS, false),
+            theme::measure(p, COMMUNITY[2].0, T_XS, false),
+        ];
+        let links_total = link_ws.iter().sum::<f32>() + sep_w * (COMMUNITY.len() - 1) as f32;
+        let mut lx = right - links_total;
+        let links_left = lx;
+        for (i, &(label, url)) in COMMUNITY.iter().enumerate() {
+            if i > 0 {
+                theme::text(p, lx, mid, Align::Min, " \u{00b7} ", T_XS, false, ink(FG_TERTIARY));
+                lx += sep_w;
+            }
+            let tw = link_ws[i];
+            let lr = Rect::from_min_max(pos2(lx, mid - 10.0), pos2(lx + tw, mid + 10.0));
+            let id = Id::unique(("community", i));
+            let mut hot = 0.0;
+            if let Some(resp) = self.hit(ui, None, lr.expand2(vec2(2.0, 2.0)), bar, id, Sense::click()) {
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                hot = self.anim.unit(&ctx, id.with("h"), resp.hovered(), 22.0);
+                if resp.clicked() {
+                    acts.push(Act::OpenUrl(url));
+                }
+                if resp.hovered() {
+                    self.want_tip(id.with("tip"), url.to_owned(), lr, 0.4);
+                }
+            }
+            let link_ink = lerp_color(ink(FG_TERTIARY), col(ACCENT, 1.0), hot);
+            theme::text(p, lx, mid, Align::Min, label, T_XS, false, link_ink);
+            lx += tw;
+        }
+        right = links_left - 16.0;
 
-        // What stands in the way of playing, as a small pill beside the window's buttons (its whole text on hover;
-        // a click shows PLAY).
+        // Quick "Play" button when not on the Play page.
+        if PAGES[self.page].name != "PLAY" {
+            let usable = self.l.ready().is_ok() && !self.l.playing;
+            let item = self.l.play_item();
+            let bh = 26.0;
+            let w = 12.0 + 10.0 + 7.0 + theme::measure(p, "Play", T_SM, true) + 14.0;
+            let r = Rect::from_min_size(pos2(right - w, mid - bh * 0.5), vec2(w, bh));
+            let id = Id::unique("bar-play");
+            if let Some(resp) = self.hit(ui, None, r, bar, id, Sense::click()) {
+                let resp = if usable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp.on_hover_cursor(CursorIcon::NotAllowed) };
+                let hot = self.anim.unit(&ctx, id.with("h"), resp.hovered() && usable, 22.0);
+                let down = resp.is_pointer_button_down_on() && usable;
+                let ink = theme::button_face(p, r, Tint::Secondary, hot, down, usable);
+                theme::play_mark(p, pos2(r.left() + 12.0 + 5.0, r.center().y), 9.5, if usable { col(ACCENT, 1.0) } else { ink });
+                theme::text(p, r.left() + 12.0 + 10.0 + 7.0, r.center().y, Align::Min, "Play", T_SM, true, ink);
+                if resp.hovered() {
+                    let row = self.l.row(item);
+                    let text = if usable { row.about } else { format!("{}\n\n{}", row.about, row.effect) };
+                    self.want_tip(id.with("tip"), text, r, TIP_DELAY);
+                }
+                if resp.clicked() && usable {
+                    acts.push(Act::Activate(item));
+                }
+            }
+            right = r.left() - 12.0;
+        }
+
+        // Running / status pill (when game is running, doing work, or something needs attention).
         if let Some((text, tone)) = self.status() {
             let ink = match tone {
                 Tone::Later => col(SUCCESS, 1.0),
                 _ => col(WARNING, 1.0),
             };
-            let room = (right - 8.0 - (m.left() + PAD_X + 120.0)).clamp(60.0, 280.0);
+            let room = (right - left_end - 8.0).clamp(60.0, 260.0);
             let short = theme::fit(p, &text, theme::T_XS, false, room - 36.0);
             let w = theme::measure(p, &short, theme::T_XS, false) + 36.0;
-            let r = Rect::from_min_max(pos2(right - 12.0 - w, bar.center().y - 12.0), pos2(right - 12.0, bar.center().y + 12.0));
-            if let Some(resp) = self.hit(ui, None, r, bar, Id::unique("status-pill"), Sense::click()) {
-                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                let hot = self.anim.unit(&ctx, Id::unique("status-h"), resp.hovered(), 22.0);
-                let base = match tone {
-                    Tone::Later => SUCCESS,
-                    _ => WARNING,
-                };
-                p.rect_filled(r, CornerRadius::ZERO, col(base, STATUS_SOFT + 0.06 * hot));
-                if resp.clicked() {
-                    acts.push(Act::Page(0));
+            let r = Rect::from_min_max(pos2(right - w, mid - 12.0), pos2(right, mid + 12.0));
+            if r.left() >= left_end {
+                if let Some(resp) = self.hit(ui, None, r, bar, Id::unique("status-pill"), Sense::click()) {
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let hot = self.anim.unit(&ctx, Id::unique("status-h"), resp.hovered(), 22.0);
+                    let base = match tone {
+                        Tone::Later => SUCCESS,
+                        _ => WARNING,
+                    };
+                    p.rect_filled(r, CornerRadius::ZERO, col(base, STATUS_SOFT + 0.06 * hot));
+                    if resp.clicked() {
+                        acts.push(Act::Page(0));
+                    }
+                    if resp.hovered() {
+                        self.want_tip(Id::unique("status-tip"), text.clone(), r, 0.3);
+                    }
                 }
-                if resp.hovered() {
-                    self.want_tip(Id::unique("status-tip"), text.clone(), r, 0.3);
+                if matches!(tone, Tone::Later) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                    let pulse = 0.6 + 0.4 * ((now * 3.0).sin() as f32 * 0.5 + 0.5);
+                    p.rect_filled(Rect::from_center_size(pos2(r.left() + 13.0, r.center().y), vec2(7.0, 7.0)), CornerRadius::ZERO, col(SUCCESS, pulse));
+                } else {
+                    theme::glyph(p, Glyph::Warning, pos2(r.left() + 14.0, r.center().y), 12.0, ink, self.icons);
                 }
+                theme::text(p, r.left() + 26.0, r.center().y, Align::Min, &short, theme::T_XS, false, ink);
             }
-            if matches!(tone, Tone::Later) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                let pulse = 0.6 + 0.4 * ((now * 3.0).sin() as f32 * 0.5 + 0.5);
-                // Kelvaroq's state mark: a square, never a disc.
-                p.rect_filled(Rect::from_center_size(pos2(r.left() + 13.0, r.center().y), vec2(7.0, 7.0)), CornerRadius::ZERO, col(SUCCESS, pulse));
-            } else {
-                theme::glyph(p, Glyph::Warning, pos2(r.left() + 14.0, r.center().y), 12.0, ink, self.icons);
-            }
-            theme::text(p, r.left() + 26.0, r.center().y, Align::Min, &short, theme::T_XS, false, ink);
         }
+    }
+
+    /// Top Bar Row 2 (`TAB_BAR = 38px`): horizontal tabs for all `PAGES` with a smooth sliding teal 2px underline.
+    fn tab_bar(&mut self, ui: &mut Ui, p: &Painter, bar: Rect, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        p.rect_filled(bar, CornerRadius::ZERO, col(SIDEBAR, 1.0));
+        p.rect_filled(Rect::from_min_max(pos2(bar.left(), bar.bottom() - 1.0), bar.max), CornerRadius::ZERO, white(0.08));
+
+        let order = nav_order();
+        let labels: Vec<String> = order.iter().map(|&i| tab_label(PAGES[i].name)).collect();
+        let text_ws: Vec<f32> = labels.iter().map(|l| theme::measure(p, l, T_SM, true)).collect();
+        let total_text: f32 = text_ws.iter().sum();
+        let sep_count = NAV.len().saturating_sub(1);
+        let sep_w = 11.0;
+        let margin_x = 12.0;
+        let avail = (bar.width() - 2.0 * margin_x - sep_count as f32 * sep_w).max(0.0);
+        let pad_both = ((avail - total_text) / order.len().max(1) as f32).clamp(8.0, 22.0);
+
+        // Compute each tab's rect and the subtle section divider x-positions.
+        let mut tab_rects: Vec<Rect> = Vec::with_capacity(order.len());
+        let mut sep_xs: Vec<f32> = Vec::with_capacity(sep_count);
+        let mut x = bar.left() + margin_x;
+        let mut idx = 0usize;
+        for (si, run) in NAV.iter().enumerate() {
+            if si > 0 {
+                sep_xs.push((x + sep_w * 0.5).round());
+                x += sep_w;
+            }
+            for _ in run.iter() {
+                let w = (text_ws[idx] + pad_both).round();
+                tab_rects.push(Rect::from_min_max(pos2(x, bar.top()), pos2(x + w, bar.bottom() - 1.0)));
+                x += w;
+                idx += 1;
+            }
+        }
+
+        // Subtle section hairlines between Play/Presets, Display..Performance, and Mouse & KB..This PC.
+        for sx in sep_xs {
+            p.rect_filled(Rect::from_center_size(pos2(sx, bar.center().y), vec2(1.0, 14.0)), CornerRadius::ZERO, white(0.07));
+        }
+
+        // Smooth sliding active tab wash + 2px teal underline indicator.
+        if let Some(active_k) = order.iter().position(|&pg| pg == self.page) {
+            let ar = tab_rects[active_k];
+            let lx = self.anim.follow(&ctx, Id::unique("nav-light-x"), ar.left(), 22.0, 0.3);
+            let lw = self.anim.follow(&ctx, Id::unique("nav-light-w"), ar.width(), 22.0, 0.3);
+            p.rect_filled(Rect::from_min_max(pos2(lx, bar.top() + 2.0), pos2(lx + lw, bar.bottom() - 1.0)), CornerRadius::ZERO, col(MENU, 0.65));
+            p.rect_filled(Rect::from_min_max(pos2(lx, bar.bottom() - 3.0), pos2(lx + lw, bar.bottom() - 1.0)), CornerRadius::ZERO, col(ACCENT, 1.0));
+        }
+
+        for (k, &i) in order.iter().enumerate() {
+            let r = tab_rects[k];
+            let Some(resp) = self.hit(ui, Some(Target::Rail(i)), r, bar, Id::unique(("nav", i)), Sense::click()) else { continue };
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let active = i == self.page;
+            let hot = self.anim.unit(&ctx, Id::unique(("nav-h", i)), resp.hovered() && !active, 22.0);
+            if hot > 0.0 {
+                p.rect_filled(Rect::from_min_max(pos2(r.left(), r.top() + 2.0), r.max), CornerRadius::ZERO, white(HOVER * hot));
+            }
+            let sel = self.anim.unit(&ctx, Id::unique(("nav-sel", i)), active, 22.0);
+            let ink = theme::ink(FG_SECONDARY + (FG - FG_SECONDARY) * hot.max(sel));
+            theme::text(p, r.center().x, r.center().y - 0.5, Align::Center, &labels[k], T_SM, active, ink);
+            if active && self.kb == Some(Focus::Side) {
+                theme::focus_ring(p, r.shrink(3.0), self.kb_a);
+            }
+            if resp.clicked() {
+                acts.push(Act::Page(i));
+            }
+        }
+    }
+
+    /// Compact 24px bottom status/credits footer strip.
+    fn footer(&self, p: &Painter, footer: Rect) {
+        p.rect_filled(footer, CornerRadius::ZERO, col(SIDEBAR, 0.94));
+        p.rect_filled(Rect::from_min_max(footer.min, pos2(footer.right(), footer.top() + 1.0)), CornerRadius::ZERO, white(0.06));
+        let cy = footer.center().y;
+        let r0 = theme::mono_text(p, footer.left() + 16.0, cy, Align::Min, self.l.release_name(), T_XS - 0.5, ink(FG_SECONDARY));
+        let credits = format!("  \u{00b7}  {}", CREDITS.join("  \u{00b7}  "));
+        theme::mono_text(p, r0.right(), cy, Align::Min, &credits, T_XS - 0.5, ink(FG_TERTIARY));
     }
 
     // ---- the page -----------------------------------------------------------------------------------------------
@@ -1848,8 +1870,8 @@ impl App {
         let rise = (1.0 - pt) * 10.0;
         let mut p = base.with_clip_rect(view.intersect(base.clip_rect()));
         p.multiply_opacity(0.0 + pt);
-        let col_w = (view.width() - 2.0 * PAD_X - 24.0).min(CONTENT_W);
-        let cx0 = (view.center().x - col_w * 0.5 - 6.0).round();
+        let col_w = (view.width() - 2.0 * PAD_X).min(CONTENT_W).max(300.0);
+        let cx0 = (view.left() + PAD_X).round();
         let cx1 = cx0 + col_w;
         let mut y = view.top() - scroll + rise;
 
@@ -1865,7 +1887,8 @@ impl App {
                 theme::fade_text(&p, cx0, y + 88.0, PAGES[page].blurb, T_BASE, false, ink(FG_SECONDARY), col_w);
             } else {
                 let ty = y + 40.0;
-                theme::text(&p, cx0, ty, Align::Min, &title_case(PAGES[page].name), T_HEADING, true, white(FG));
+                theme::glyph(&p, Glyph::Page(PAGES[page].icon), pos2(cx0 + 11.0, ty + 1.0), 20.0, col(ACCENT, 0.92), self.icons);
+                theme::text(&p, cx0 + 32.0, ty, Align::Min, &title_case(PAGES[page].name), T_HEADING, true, white(FG));
                 theme::fade_text(&p, cx0, ty + 32.0, PAGES[page].blurb, T_BASE, false, ink(FG_SECONDARY), col_w);
                 if self.has_reset(page) {
                     let asking = self.confirm.is_some_and(|c| c.0 == "page");
@@ -3008,6 +3031,14 @@ fn first_sentence(s: &str) -> String {
     match s.find(". ") {
         Some(i) => s[..=i].to_owned(),
         None => s.to_owned(),
+    }
+}
+
+/// Compact label for the horizontal top tab bar.
+fn tab_label(name: &str) -> String {
+    match name {
+        "MOUSE AND KEYBOARD" => "Mouse & KB".to_owned(),
+        _ => title_case(name),
     }
 }
 

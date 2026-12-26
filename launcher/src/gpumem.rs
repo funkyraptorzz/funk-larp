@@ -63,7 +63,7 @@ pub fn free(window: isize) -> Result<Freed, String> {
     let game = |name: &String| {
         matches!(
             name.to_ascii_lowercase().as_str(),
-            "hustler.exe" | "hustler_builder.exe" | "shadermaker.exe"
+            "funk.exe" | "hustler.exe" | "hustler_builder.exe" | "shadermaker.exe"
         )
     };
     if names()?.values().any(game) {

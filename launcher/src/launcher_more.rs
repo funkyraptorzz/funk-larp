@@ -1305,7 +1305,7 @@ impl Launcher {
                 action(label, "Refresh", value, "vcruntime140.dll and vcruntime140_1.dll in Windows' own folder. Refresh looks at the whole page again.", effect, tone, fixed)
             }
             Item::Heap => {
-                let about = "The room that NVIDIA's driver keeps for a program's shaders: 512 MB, if nobody has told it otherwise. It is a setting of the driver's for hustler.exe. Windows asks for administrator rights to raise it; the game itself starts without them.";
+                let about = "The room that NVIDIA's driver keeps for a program's shaders: 512 MB, if nobody has told it otherwise. It is a setting of the driver's for FUNK.exe. Windows asks for administrator rights to raise it; the game itself starts without them.";
                 let (button, value, effect, low) = match &self.heap {
                     Heap::Unknown => ("Refresh", "Reading\u{2026}".to_owned(), String::new(), false),
                     Heap::Unsaid(why) => ("Refresh", "Not known".into(), format!("The driver does not say: {why}."), false),
@@ -1743,7 +1743,7 @@ mod tests {
         // Nobody has made the program yet: that comes first. (In the test modes the next step does not wait for it.)
         let [make, play] = &l.spawned[..] else { panic!("{:?}", l.spawned) };
         let at = |path: &Path| path.display().to_string();
-        let (exe, log) = (root.join("bin").join("hustler.exe"), root.join("launcher-data").join("make.log"));
+        let (exe, log) = (root.join("bin").join("FUNK.exe"), root.join("launcher-data").join("make.log"));
         assert_eq!(*make, format!("{} pc-program {} {} d137 > {}", at(&root.join("bin").join("hustler_builder.exe")), at(&game.join(crate::launcher::PROGRAM)), at(&exe), at(&log)));
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Hustler").join("cache");
         assert_eq!(
@@ -1797,7 +1797,7 @@ mod tests {
     fn the_player_is_asked_once_for_nvidias_shader_heap() {
         let root = package("heap");
         playable(&root);
-        let exe = root.join("bin").join("hustler.exe");
+        let exe = root.join("bin").join("FUNK.exe");
         write(&exe, "the PC program");
         let asked = root.join("launcher-data").join("shader-heap.txt");
         let raise = format!("as administrator: --raise-shader-heap 2048 \"{}\"", exe.display());
@@ -1841,7 +1841,7 @@ mod tests {
         std::fs::remove_file(&asked).unwrap();
         l.launch(false);
         l.job_ended(Job::Heap, -137i32 as u32);
-        assert!(l.spawned.len() == 1 && note(&l).starts_with("Could not start bin\\hustler.exe"), "{}", note(&l));
+        assert!(l.spawned.len() == 1 && note(&l).starts_with("Could not start bin\\FUNK.exe"), "{}", note(&l));
         // Somebody else starts it while the player is asked: nothing is left over that would start it once more later.
         let mut l = crowded(&root);
         std::fs::remove_file(&asked).unwrap();
@@ -1866,7 +1866,7 @@ mod tests {
     fn nobody_is_asked_where_nothing_can_be_raised() {
         let root = package("no-heap");
         playable(&root);
-        write(&root.join("bin").join("hustler.exe"), "the PC program");
+        write(&root.join("bin").join("FUNK.exe"), "the PC program");
         let low = heap::Room { has: 512 << 20, wants: 1 << 30 };
         let theirs = Some(8 << 30);
         for (nvidia, heap) in [
@@ -1906,7 +1906,7 @@ mod tests {
         let game = playable(&root);
         write(&root.join("game-dir.txt"), &format!("\u{feff}{}\r\n", game.join(crate::launcher::PROGRAM).display()));
         let shell = std::env::var_os("ComSpec").map_or_else(|| PathBuf::from(r"C:\windows\system32\cmd.exe"), PathBuf::from);
-        for name in ["hustler_builder.exe", "hustler.exe"] {
+        for name in ["hustler_builder.exe", "FUNK.exe"] {
             std::fs::copy(&shell, root.join("bin").join(name)).unwrap();
         }
         let mut l = launcher(&root);
