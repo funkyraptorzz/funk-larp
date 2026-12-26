@@ -338,9 +338,10 @@ impl Programs {
 
 /// True for 3D depth-tested world geometry draws (G-buffer, depth prepass, shadow cascades, transparent world),
 /// which are redrawn every frame while visible. False for compute dispatches (one-shot lighting tables) and
-/// depthless draws (atlases, LUTs, UI).
+/// depthless or depth-disabled draws (atlases, LUTs, UI, UAV bakes).
 fn is_world_geometry(of: &Pipeline) -> bool {
-    of.compute.is_none() && of.graphics.as_ref().is_some_and(|g| g.depth_format.0 != 0)
+    of.compute.is_none()
+        && of.graphics.as_ref().is_some_and(|g| g.depth_format.0 != 0 && g.depth.DepthEnable.as_bool())
 }
 
 #[cfg(test)]
@@ -350,12 +351,12 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
-    fn gfx(depth_format: i32) -> Graphics {
+    fn gfx(depth_format: i32, depth_enable: bool) -> Graphics {
         Graphics {
             blend: D3D12_BLEND_DESC::default(),
             sample_mask: u32::MAX,
             rasterizer: D3D12_RASTERIZER_DESC::default(),
-            depth: D3D12_DEPTH_STENCIL_DESC1::default(),
+            depth: D3D12_DEPTH_STENCIL_DESC1 { DepthEnable: depth_enable.into(), ..Default::default() },
             inputs: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
             topology: 0,
@@ -370,10 +371,13 @@ mod tests {
         let compute = Pipeline { compute: Some(1), mesh: None, vertex: None, pixel: None, graphics: None };
         assert!(!is_world_geometry(&compute));
 
-        let depthless = Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(2), graphics: Some(gfx(0)) };
+        let depthless = Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(2), graphics: Some(gfx(0, false)) };
         assert!(!is_world_geometry(&depthless));
 
-        let world = Pipeline { compute: None, mesh: Some(1), vertex: None, pixel: Some(2), graphics: Some(gfx(20)) };
+        let depth_disabled = Pipeline { compute: None, mesh: Some(1), vertex: None, pixel: Some(2), graphics: Some(gfx(20, false)) };
+        assert!(!is_world_geometry(&depth_disabled));
+
+        let world = Pipeline { compute: None, mesh: Some(1), vertex: None, pixel: Some(2), graphics: Some(gfx(20, true)) };
         assert!(is_world_geometry(&world));
     }
 }

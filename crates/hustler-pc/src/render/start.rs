@@ -120,15 +120,15 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
-    // Compute dispatches (one-shot lighting tables) and depthless draws (atlases/UI) always wait;
-    // 3D depth-tested world geometry draws skip for a frame while building at NOW priority so
-    // entering new areas never stalls the render thread for 20-95 ms.
-    // LARP_PC_RENDER_WAIT=1 forces waiting on all draws; LARP_PC_RENDER_WAIT=0 skips all.
+    // A draw waits for its pipeline: one-shot draws (lighting tables, atlases, ped/cloth bakes)
+    // must never be dropped or NPCs/atlases stay corrupted. Tier-1 pre-warming below fills the
+    // live cache headroom in the background instead.
+    // LARP_PC_RENDER_WAIT=0 skips all draws; LARP_PC_RENDER_WAIT=skip skips depth-tested world draws only.
     let wait_env = std::env::var("LARP_PC_RENDER_WAIT").unwrap_or_default();
     let (wait, skip_world) = match wait_env.trim() {
         "0" => (Duration::ZERO, true),
-        "1" => (WAIT, false),
-        _ => (WAIT, true),
+        "skip" => (WAIT, true),
+        _ => (WAIT, false),
     };
     tracing::info!(
         "PC renderer: pipeline wait policy: {}",
@@ -137,7 +137,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         } else if skip_world {
             "skip world geometry (wait compute/atlas)"
         } else {
-            "wait all"
+            "wait all (Tier-1 pre-warm active)"
         }
     );
     let programs = Programs::new(pipelines, Box::new(device::described), wait).skip_world_draws(skip_world).noted_in(drawn);
