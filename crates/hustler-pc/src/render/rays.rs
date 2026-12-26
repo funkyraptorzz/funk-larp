@@ -420,10 +420,10 @@ unsafe impl Send for Rays {}
 unsafe impl Sync for Rays {}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
-/// Scoped to RTAS + compute/copy/pixel shading (`LARP_SCOPED_RT_BARRIERS=0` restores global `SYNC_ALL`).
+/// Uses global `SYNC_ALL | ACCESS_COMMON` by default for full Blackwell/RDNA safety (`LARP_SCOPED_RT_BARRIERS=1` opts into scoped RT sync).
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     static SCOPED: OnceLock<bool> = OnceLock::new();
-    let scoped = *SCOPED.get_or_init(|| !std::env::var("LARP_SCOPED_RT_BARRIERS").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+    let scoped = *SCOPED.get_or_init(|| std::env::var("LARP_SCOPED_RT_BARRIERS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")));
     let (structures, memory) = if scoped {
         let rt_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE

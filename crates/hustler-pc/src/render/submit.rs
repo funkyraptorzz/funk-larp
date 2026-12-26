@@ -440,10 +440,20 @@ impl Submission {
         for (free, ready) in self.free.iter().zip(&self.ready) {
             loop {
                 let Some(number) = lock(free).pop() else { break };
-                if self.anew(number).is_err() {
-                    // (Whoever wants one says what is wrong.)
+                if let Err(why) = self.anew(number) {
                     lock(free).push(number);
-                    return false;
+                    // Only exit `pc-lists` permanently if the D3D12 device is actually removed;
+                    // otherwise yield briefly and retry so recording threads don't stall on 300k unready resets.
+                    // SAFETY: plain query on a live device.
+                    if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                        return false;
+                    }
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(why, "PC renderer: pc-lists reset failed transiently; retrying");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    break;
                 }
                 lock(ready).push(number);
             }

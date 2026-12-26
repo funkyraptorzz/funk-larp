@@ -26,7 +26,7 @@ pub fn enough(card: u64) -> u32 {
 }
 
 /// The profile a program without one gets.
-const PROFILE: &str = "Hustler";
+const PROFILE: &str = "FUNK";
 
 /// Answers of the driver's that mean something here.
 const NO_SUCH_SETTING: i32 = -160;

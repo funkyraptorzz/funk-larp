@@ -224,7 +224,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let functions = data.room(4, 4 * exports.len());
     let titles = data.room(4, 4 * exports.len());
     let numbers = data.room(2, 2 * exports.len());
-    let own_name = data.text("hustler.exe");
+    let own_name = data.text("FUNK.exe");
     for (i, (name, at)) in exports.iter().enumerate() {
         let text = data.text(name);
         data.set(functions + 4 * i as u32, &at.to_le_bytes());
