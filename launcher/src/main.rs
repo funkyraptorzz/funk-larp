@@ -88,7 +88,7 @@ fn main() {
         }
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Fidelity Enhance")
+        .with_title("FUNK 3 Launcher")
         .with_inner_size([app::W * zoom, app::H * zoom])
         // Resizable from its edges and corners (app.rs's grips), down to MIN_W x MIN_H.
         .with_resizable(true)
@@ -121,7 +121,7 @@ fn main() {
     let frames = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (rc, sv, fl, fr) = (result_code.clone(), saved.clone(), failed.clone(), frames.clone());
     let run = eframe::run_native(
-        "Fidelity Enhance",
+        "FUNK 3 Launcher",
         options,
         Box::new(move |cc| {
             let mut app = app::App::new(cc, l, zoom, shots, tested);
@@ -204,6 +204,6 @@ fn message(text: &str) {
     use windows::core::{HSTRING, w};
     // SAFETY: a plain message box with no owner.
     unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("Fidelity Enhance"), MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(text), w!("FUNK 3 Launcher"), MB_ICONERROR);
     }
 }

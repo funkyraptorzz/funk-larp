@@ -22,38 +22,38 @@ use crate::launcher::Icon;
 
 pub type Rgb = [u8; 3];
 
-/// The main surface (Kelvaroq's base).
-pub const SURFACE: Rgb = [6, 11, 23];
+/// The main surface (FUNK 3 obsidian-slate).
+pub const SURFACE: Rgb = [11, 16, 21];
 /// The left panel (its rail).
-pub const SIDEBAR: Rgb = [4, 8, 15];
+pub const SIDEBAR: Rgb = [8, 12, 16];
 /// Cards (its surface, drawn at 88 %: its glass).
-pub const CARD: Rgb = [11, 18, 32];
+pub const CARD: Rgb = [16, 23, 29];
 /// Menus, tooltips, toasts and the page shown in the left panel (its raised, also its selection).
-pub const MENU: Rgb = [17, 27, 46];
+pub const MENU: Rgb = [23, 32, 41];
 /// Fields: a select's box, a switch's track, a segmented choice's tray (its field).
-pub const FIELD: Rgb = [4, 8, 15];
+pub const FIELD: Rgb = [10, 14, 19];
 /// The text on the accent's fill (its accentInk).
-pub const INK_ON_PRIMARY: Rgb = [6, 11, 23];
+pub const INK_ON_PRIMARY: Rgb = [8, 14, 18];
 /// The foreground: text at full strength, and every hairline and wash at an alpha (its ink).
-pub const INK: Rgb = [240, 245, 250];
+pub const INK: Rgb = [237, 244, 247];
 /// Text of less weight (its muted) and the least (its faint).
-pub const MUTED: Rgb = [172, 203, 212];
-pub const FAINT: Rgb = [128, 151, 171];
+pub const MUTED: Rgb = [143, 163, 179];
+pub const FAINT: Rgb = [102, 122, 138];
 
-/// The accent: Kelvaroq's mint (also its focus ring).
-pub const ACCENT: Rgb = [143, 245, 157];
-/// The lighter mint (its accentHover): where the accent's fill starts, and a select's ring while its menu is open.
-pub const ACCENT_INK: Rgb = [184, 250, 193];
+/// The accent: FUNK 3 teal (also its focus ring).
+pub const ACCENT: Rgb = [20, 194, 163];
+/// The brighter teal (its accentHover): where the accent's fill starts, and a select's ring while its menu is open.
+pub const ACCENT_INK: Rgb = [25, 214, 180];
 /// The teal: where the accent's fill ends; the game running.
-pub const TEAL: Rgb = [120, 216, 215];
+pub const TEAL: Rgb = [25, 214, 180];
 /// The sky's other glows: its violet and its deep blue.
 pub const VIOLET: Rgb = [54, 63, 110];
 pub const DEEP: Rgb = [24, 51, 71];
 
 /// Status colours: success (the teal), warning (its amber), error (its danger).
 pub const SUCCESS: Rgb = TEAL;
-pub const WARNING: Rgb = [227, 164, 64];
-pub const ERROR: Rgb = [255, 143, 133];
+pub const WARNING: Rgb = [224, 180, 92];
+pub const ERROR: Rgb = [241, 138, 152];
 
 // The foreground's levels (`ink`): the ink, the muted, the faint.
 pub const FG: f32 = 1.0;

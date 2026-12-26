@@ -11,6 +11,7 @@ use larp_game::settings::Target;
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7;
 
 use super::ffx::{self, Create, Dispatch};
+use super::fsr::{self, Fsr};
 use super::ngx::{Feature, Guides, Ngx, PRESET_M, Picture};
 use crate::render::{self, Recorder, rr, sharpen};
 use crate::streamline::{self, Scene};
@@ -27,13 +28,25 @@ const QUALITY: f64 = 2.0 / 3.0;
 /// The engine lights its picture in squares of so many pixels.
 const GRID: i32 = 16;
 
-static NGX: OnceLock<Arc<Ngx>> = OnceLock::new();
-/// Why there is no DLSS, and why no Ray Reconstruction, in a run that was to have it.
+enum Backend {
+    Ngx(Arc<Ngx>),
+    Fsr(Arc<Fsr>),
+}
+
+static BACKEND: OnceLock<Backend> = OnceLock::new();
+/// Why there is no DLSS/FSR, and why no Ray Reconstruction, in a run that was to have it.
 static MISSING: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
 
-/// Whether DLSS answers in this run. It is so from the start or never.
+/// Whether DLSS or FSR answers in this run. It is so from the start or never.
 pub(crate) fn ready() -> bool {
-    NGX.get().is_some()
+    BACKEND.get().is_some()
+}
+
+fn backend_name() -> &'static str {
+    match BACKEND.get() {
+        Some(Backend::Fsr(_)) => "FSR",
+        _ => "DLSS",
+    }
 }
 
 #[cfg(test)]
@@ -99,12 +112,12 @@ pub(crate) fn draws(part: Option<f64>) {
     PART.asked.store(part.unwrap_or(QUALITY).to_bits(), Relaxed);
 }
 
-/// The player wants DLSS, or the game's own upscaler (`None`: as usual, which is DLSS).
+/// The player wants DLSS/FSR, or the game's own upscaler (`None`: as usual, which is DLSS with FSR fallback).
 pub(crate) fn answers(upscaler: Option<f64>) {
-    PART.off.store(upscaler.is_some_and(|v| v != 1.0), Relaxed);
+    PART.off.store(upscaler.is_some_and(|v| v == 0.0), Relaxed);
 }
 
-/// DLSS makes the engine's pictures now: it is there, and the player wants it.
+/// DLSS or FSR makes the engine's pictures now: it is there, and the player wants it.
 pub(crate) fn on() -> bool {
     ready() && scale_now() > 0.0
 }
@@ -116,9 +129,11 @@ pub(crate) fn wants_other_sizes() -> bool {
 
 /// The engine makes its pictures anew, and is about to ask for their sizes.
 pub(crate) fn takes_sizes() {
+    rr::reset_refusals("upscaler sizes changed");
     let Some(was) = PART.take().filter(|_| ready()) else { return };
-    let said = |part: f64| if part > 0.0 { format!("DLSS, of {part:.3} of the output's width and height") } else { "the game's own upscaler".to_owned() };
-    tracing::info!("DLSS: from here on the picture is made by {} (until now by {})", said(scale_now()), said(was));
+    let name = backend_name();
+    let said = |part: f64| if part > 0.0 { format!("{name}, of {part:.3} of the output's width and height") } else { "the game's own upscaler".to_owned() };
+    tracing::info!("{name}: from here on the picture is made by {} (until now by {})", said(scale_now()), said(was));
 }
 
 /// Which of NVIDIA's models makes the picture: with the next one another, if the player asks for it.
@@ -136,41 +151,79 @@ fn preset_letter(preset: u32) -> char {
     char::from(b'A' + (preset.clamp(1, 15) as u8 - 1))
 }
 
-/// Starts DLSS unless `upscaler = off` in `settings.ini` (or `LARP_UPSCALER=off`) says otherwise. Whatever is wrong, the game has its own upscaler then,
+/// Starts DLSS (or FSR when `upscaler = fsr` or NGX is unavailable) unless `upscaler = off` in `settings.ini`
+/// (or `LARP_UPSCALER=off`) says otherwise. If neither NGX nor FSR is available, the game keeps its own upscaler (TAAU),
 /// and the log says why. Behind the card, and before the engine is changed.
 pub(crate) fn start(program: &Path, data: &Path) {
     let asked = crate::settings::wanted(Target::Upscaler);
-    if asked.is_some_and(|v| v != 1.0) {
+    if asked == Some(0.0) {
         return;
     }
-    let started = render::device().ok_or_else(|| "there is no device".to_owned()).and_then(|device| Ngx::start(&device, &program.join("dlss"), data));
-    match started {
+    let Some(device) = render::device() else {
+        let why = "there is no device";
+        tracing::warn!("Upscaler: not in this run, the game's own upscaler (TAA) stays: {why}");
+        let _ = MISSING[0].set(format!("There is no DLSS or FSR in this run: {why}."));
+        return;
+    };
+    let fsr_dir = program.join("fsr");
+    if asked == Some(2.0) {
+        match Fsr::start(&device, &fsr_dir) {
+            Ok(fsr) => {
+                let ver = fsr.version();
+                let _ = BACKEND.set(Backend::Fsr(Arc::new(fsr)));
+                tracing::info!(
+                    "FSR: it is there (version {ver}); {:.3} of the output's width and height is drawn (1: native)",
+                    scale_now()
+                );
+            }
+            Err(why) => {
+                tracing::warn!("FSR: not in this run, the game's own upscaler (TAA) stays: {why}");
+                let _ = MISSING[0].set(format!("There is no FSR in this run: {why}."));
+            }
+        }
+        return;
+    }
+    match Ngx::start(&device, &program.join("dlss"), data) {
         Ok(ngx) => {
             reconstruction(&ngx);
-            let _ = NGX.set(Arc::new(ngx));
+            let _ = BACKEND.set(Backend::Ngx(Arc::new(ngx)));
             tracing::info!(
                 "DLSS: it is there; {:.3} of the output's width and height is drawn (1: DLAA), preset {}",
                 scale_now(),
                 preset_letter(preset_now())
             );
         }
-        Err(why) => {
-            // (Nobody asked for it: a card may not have it.)
-            if asked.is_none() {
-                tracing::info!("DLSS: not in this run, the game's own upscaler (TAA) stays: {why}");
-            } else {
-                tracing::warn!("DLSS: not in this run, the game's own upscaler (TAA) stays: {why}");
+        Err(ngx_why) => match Fsr::start(&device, &fsr_dir) {
+            Ok(fsr) => {
+                let ver = fsr.version();
+                let _ = BACKEND.set(Backend::Fsr(Arc::new(fsr)));
+                tracing::info!(
+                    "DLSS: unavailable ({ngx_why}); falling back to FSR ({ver}); {:.3} of the output's width and height is drawn (1: native)",
+                    scale_now()
+                );
             }
-            let _ = MISSING[0].set(format!("There is no DLSS in this run: {why}."));
-        }
+            Err(fsr_why) => {
+                // (Nobody asked for it: a card may not have it.)
+                if asked.is_none() {
+                    tracing::info!("DLSS: not in this run ({ngx_why}); FSR fallback unavailable ({fsr_why}); the game's own upscaler (TAA) stays");
+                } else {
+                    tracing::warn!("DLSS: not in this run ({ngx_why}); FSR fallback unavailable ({fsr_why}); the game's own upscaler (TAA) stays");
+                }
+                let _ = MISSING[0].set(format!("There is no DLSS ({ngx_why}) or FSR ({fsr_why}) in this run."));
+            }
+        },
     }
 }
 
-/// For the settings: why an option of DLSS's does nothing in this run.
+/// For the settings: why an option of the upscaler's does nothing in this run.
 pub(crate) fn missing(of: Target) -> Option<&'static str> {
     let none = MISSING[0].get();
+    let is_fsr = matches!(BACKEND.get(), Some(Backend::Fsr(_)));
     match of {
-        Target::Upscaler | Target::UpscalerScale | Target::DlssPreset | Target::Sharpening => none.map(String::as_str),
+        Target::Upscaler | Target::UpscalerScale | Target::Sharpening => none.map(String::as_str),
+        Target::DlssPreset if is_fsr => Some("FSR is active in this run; DLSS preset only applies to NVIDIA DLSS."),
+        Target::DlssPreset => none.map(String::as_str),
+        Target::RayReconstruction if is_fsr => Some("FSR is active in this run; Ray Reconstruction requires NVIDIA DLSS."),
         Target::RayReconstruction if rr::given_up() => Some("NVIDIA's library refused it too often: DLSS Super Resolution makes the pictures in this run."),
         Target::RayReconstruction => MISSING[1].get().or(none).map(String::as_str),
         _ => None,
@@ -197,20 +250,26 @@ struct Makers {
     last: Option<Instant>,
     drawn: [u32; 2],
     preset: u32,
+    fsr: Option<String>,
 }
 
-static MAKERS: Mutex<Makers> = Mutex::new(Makers { row: 0, known: 0, last: None, drawn: [0; 2], preset: 0 });
+static MAKERS: Mutex<Makers> = Mutex::new(Makers { row: 0, known: 0, last: None, drawn: [0; 2], preset: 0, fsr: None });
 
 impl Makers {
-    fn add(&mut self, reconstructed: bool, drawn: [u32; 2], preset: u32, now: Instant) {
+    fn add(&mut self, reconstructed: bool, drawn: [u32; 2], preset: u32, fsr: Option<String>, now: Instant) {
         self.row = self.row << 1 | u64::from(reconstructed);
         self.known = (self.known + 1).min(64);
-        (self.last, self.drawn, self.preset) = (Some(now), drawn, preset);
+        (self.last, self.drawn, self.preset, self.fsr) = (Some(now), drawn, preset, fsr);
     }
 
     fn say(&self, now: Instant) -> Option<[String; 2]> {
         // (No picture for a while: the engine makes them itself, or there are none.)
         self.last.filter(|&last| now.saturating_duration_since(last) < Duration::from_secs(1))?;
+        let [width, height] = self.drawn;
+        if let Some(ver) = &self.fsr {
+            let by = if ver.is_empty() { "FSR".to_owned() } else { format!("FSR {ver}") };
+            return Some([by, format!("{width} x {height}")]);
+        }
         let row = self.row & (u64::MAX >> (64 - self.known.clamp(1, 64)));
         let by = match row.count_ones() {
             0 => format!("DLSS {}", preset_letter(self.preset)),
@@ -218,7 +277,6 @@ impl Makers {
             // Something was missing for it in the others.
             n => format!("{}% Ray Reconstruction", (100 * n / self.known).max(1)),
         };
-        let [width, height] = self.drawn;
         Some([by, format!("{width} x {height}")])
     }
 }
@@ -274,8 +332,11 @@ pub(crate) fn function(name: &str) -> Option<usize> {
 struct Context {
     of: Create,
     feature: Mutex<Option<Feature>>,
+    fsr_feature: Mutex<Option<fsr::Feature>>,
     /// The sizes and the preset NGX did not make it for, and at which call.
     refused: Mutex<Option<(Sizes, u32, u64)>>,
+    /// The sizes FSR did not make it for, and at which call.
+    fsr_refused: Mutex<Option<(Sizes, u64)>>,
     /// When the last picture was made; nothing: there was none, or it was not made.
     last: Mutex<Option<Instant>>,
     /// Ray Reconstruction beside it.
@@ -320,10 +381,16 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Features nobody wants any more, until the card is through with what was begun before that.
-static LEFT: Mutex<Vec<(Instant, Feature)>> = Mutex::new(Vec::new());
+#[expect(dead_code, reason = "held until the GPU finishes")]
+enum Retired {
+    Ngx(Feature),
+    Fsr(fsr::Feature),
+}
 
-fn leave(feature: Option<Feature>) {
+/// Features nobody wants any more, until the card is through with what was begun before that.
+static LEFT: Mutex<Vec<(Instant, Retired)>> = Mutex::new(Vec::new());
+
+fn leave(feature: Option<Retired>) {
     let gone: Vec<_> = {
         let mut left = lock(&LEFT);
         left.extend(feature.map(|f| (Instant::now(), f)));
@@ -378,9 +445,18 @@ extern "system" fn create(to: *mut *mut c_void, desc: *const u8, _memory: *const
     // SAFETY: the engine's call: a description of FidelityFX's, and the place for its context.
     match unsafe { Create::read(desc) } {
         Ok(of) => {
-            tracing::info!("DLSS: the game makes its upscaler: {of:?}");
+            tracing::info!("{}: the game makes its upscaler: {of:?}", backend_name());
             rr::anew("the engine makes its upscaler");
-            let context = Box::new(Context { of, feature: Mutex::default(), refused: Mutex::default(), last: Mutex::default(), reconstructs: Mutex::default(), calls: AtomicU64::new(0) });
+            let context = Box::new(Context {
+                of,
+                feature: Mutex::default(),
+                fsr_feature: Mutex::default(),
+                refused: Mutex::default(),
+                fsr_refused: Mutex::default(),
+                last: Mutex::default(),
+                reconstructs: Mutex::default(),
+                calls: AtomicU64::new(0),
+            });
             // SAFETY: as above.
             unsafe { to.write(Box::into_raw(context).cast()) };
             ffx::OK
@@ -402,8 +478,9 @@ extern "system" fn destroy(at: *mut *mut c_void, _memory: *const c_void) -> u32 
     // SAFETY: as above; the engine is done with it.
     let context = unsafe { Box::from_raw(context.cast::<Context>()) };
     rr::anew("the engine gives its upscaler up");
-    leave(context.feature.into_inner().unwrap_or_else(PoisonError::into_inner));
-    leave(context.reconstructs.into_inner().unwrap_or_else(PoisonError::into_inner).feature);
+    leave(context.feature.into_inner().unwrap_or_else(PoisonError::into_inner).map(Retired::Ngx));
+    leave(context.fsr_feature.into_inner().unwrap_or_else(PoisonError::into_inner).map(Retired::Fsr));
+    leave(context.reconstructs.into_inner().unwrap_or_else(PoisonError::into_inner).feature.map(Retired::Ngx));
     ffx::OK
 }
 
@@ -440,13 +517,17 @@ extern "system" fn dispatch(at: *mut *mut c_void, desc: *const u8) -> u32 {
     leave(None);
     match done {
         Ok(reconstructed) => {
-            lock(&MAKERS).add(reconstructed, of.render, preset_now(), now);
+            let fsr_ver = match BACKEND.get() {
+                Some(Backend::Fsr(fsr)) => Some(fsr.version()),
+                _ => None,
+            };
+            lock(&MAKERS).add(reconstructed, of.render, preset_now(), fsr_ver, now);
             let n = MADE.fetch_add(1, Relaxed) + 1;
             let mut places = lock(&PLACES);
             places.add(of.jitter);
             if n == 1 || n == 200 || n.is_multiple_of(3000) {
                 let well = if n == 1 { "only one yet" } else if places.wander() { "they wander as they should" } else { "THEY HARDLY WANDER" };
-                tracing::info!("DLSS: {n} pictures made, {} failed; places within a pixel {:?}: {well}", FAILED.load(Relaxed), places.0);
+                tracing::info!("{}: {n} pictures made, {} failed; places within a pixel {:?}: {well}", backend_name(), FAILED.load(Relaxed), places.0);
                 *places = Places::NONE;
             }
             ffx::OK
@@ -462,7 +543,7 @@ extern "system" fn dispatch(at: *mut *mut c_void, desc: *const u8) -> u32 {
 
 /// Records one picture into the engine's context: whether Ray Reconstruction makes it. `goes_on`: from the last one ([`follows`]).
 fn picture(r: &mut Recorder, context: &Context, of: &Dispatch, goes_on: bool) -> Result<bool, String> {
-    let ngx = NGX.get().ok_or("it was never started")?;
+    let backend = BACKEND.get().ok_or("it was never started")?;
     let output = if of.upscale.contains(&0) { context.of.most_output } else { of.upscale };
     let call = context.calls.fetch_add(1, Relaxed) + 1;
     let begins = of.reset || !goes_on;
@@ -476,112 +557,190 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch, goes_on: bool) ->
     let motion = texture(of.motion, false, "motion")?;
     let exposure = (of.exposure != 0).then(|| texture(of.exposure, false, "exposure")).transpose()?;
     let to = texture(of.output, true, "output")?;
-    let mut feature = lock(&context.feature);
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
         let formats = [&colour, &depth, &motion, &to].map(|t| t.format);
-        tracing::info!("DLSS: the first picture: {of:?}; formats of colour, depth, motion and output: {formats:?}, exposure {:?}", exposure.as_ref().map(|t| t.format));
+        tracing::info!("{}: the first picture: {of:?}; formats of colour, depth, motion and output: {formats:?}, exposure {:?}", backend_name(), exposure.as_ref().map(|t| t.format));
     }
-    let preset = preset_now();
-    if feature.as_ref().is_some_and(|f| (f.render, f.output, f.preset) != (of.render, output, preset)) {
-        leave(feature.take());
-    }
-    let mut textures: Vec<_> = [Some(&colour), Some(&depth), Some(&motion), exposure.as_ref(), Some(&to)].into_iter().flatten().cloned().collect();
-    // What Ray Reconstruction wants of the frame is found first: its textures have to be at home in the list.
-    let mut reconstructs = lock(&context.reconstructs);
     let sizes = [of.render, output];
-    if !rr::on() || reconstructs.feature.as_ref().is_some_and(|f| [f.render, f.output] != sizes) {
-        leave(reconstructs.feature.take());
-    }
-    let plan = rr::on().then(|| {
-        if !reconstructs.may_try(sizes, call) {
-            return Err("NGX did not make it for these sizes a moment ago".to_owned());
-        }
-        let asked = rr::Asked {
-            context: std::ptr::from_ref(context) as usize,
-            hdr: context.of.hdr,
-            objects: [of.depth, of.motion],
-            depth: &depth,
-            motion: &motion,
-            motion_scale: of.motion_scale,
-            motion_at_output: context.of.full_size_motion,
-            motion_jittered: context.of.jittered_motion,
-            jitter: of.jitter,
-            render: of.render,
-            output,
-            planes: of.planes,
-            angle: of.angle,
-            inverted: context.of.depth_inverted,
-            reset: begins,
-        };
-        rr::plan(&renderer, &asked)
-    });
-    if let Some(Ok(plan)) = &plan {
-        textures.extend(plan.textures());
-    }
-    // (The model writes a texture of ours, then, and the engine's is written from it.)
-    let sharp = sharpen::before(&renderer.device, &to, output, context.of.hdr);
-    let mut done = Ok(false);
-    // SAFETY: as above.
-    let recorded = unsafe {
-        r.aside(&textures, |list| {
-            done = (|| {
-                let picture = Picture {
-                    colour: &colour.resource,
-                    depth: &depth.resource,
-                    motion: &motion.resource,
-                    exposure: exposure.as_ref().map(|t| &t.resource),
-                    output: sharp.as_ref().map_or(&to.resource, |s| s.from()),
-                    jitter: of.jitter,
-                    motion_scale: of.motion_scale,
-                    render: of.render,
-                    pre_exposure: of.pre_exposure,
-                    frame_ms: of.frame_ms,
-                    reset: begins,
-                };
-                let made = plan.as_ref().and_then(|plan| {
-                    let made = plan.as_ref().map_err(String::clone).and_then(|plan| reconstruct(ngx, context, &mut reconstructs, list, plan, &picture, output, call));
-                    made.map_err(|why| rr::left(&why)).ok()
-                });
-                let reconstructed = made.is_some();
-                rr::has_it(reconstructed);
-                let anew = match made {
-                    Some(anew) => anew,
-                    None => {
-                        if feature.is_none() {
-                            let mut refused = lock(&context.refused);
-                            if refused.is_some_and(|(of, with, at)| (of, with) == (sizes, preset) && call - at < ASKED_AGAIN) {
-                                return Err("NGX did not make it a moment ago".to_owned());
-                            }
-                            let made = ngx.feature(list, &context.of, of.render, output, preset);
-                            *refused = made.is_err().then_some((sizes, preset, call));
-                            *feature = Some(made?);
-                            tracing::info!("DLSS: made for {:?} to {output:?}, preset {}", of.render, preset_letter(preset));
-                        }
-                        feature.as_ref().ok_or("it is not made")?.evaluate(list, &picture, None, call)?
-                    }
-                };
-                if let Some(sharp) = &sharp {
-                    sharp.record(list, &to);
+    match backend {
+        Backend::Ngx(ngx) => {
+            let mut feature = lock(&context.feature);
+            let preset = preset_now();
+            if feature.as_ref().is_some_and(|f| (f.render, f.output, f.preset) != (of.render, output, preset)) {
+                leave(feature.take().map(Retired::Ngx));
+            }
+            let mut textures: Vec<_> = [Some(&colour), Some(&depth), Some(&motion), exposure.as_ref(), Some(&to)].into_iter().flatten().cloned().collect();
+            // What Ray Reconstruction wants of the frame is found first: its textures have to be at home in the list.
+            let mut reconstructs = lock(&context.reconstructs);
+            if !rr::on() || reconstructs.feature.as_ref().is_some_and(|f| [f.render, f.output] != sizes) {
+                if reconstructs.feature.as_ref().is_some_and(|f| [f.render, f.output] != sizes) {
+                    rr::reset_refusals("Ray Reconstruction sizes changed");
                 }
-                let scene = Scene {
-                    drawn: of.render,
-                    jitter: of.jitter,
+                leave(reconstructs.feature.take().map(Retired::Ngx));
+            }
+            let plan = rr::on().then(|| {
+                if !reconstructs.may_try(sizes, call) {
+                    return Err("NGX did not make it for these sizes a moment ago".to_owned());
+                }
+                let asked = rr::Asked {
+                    context: std::ptr::from_ref(context) as usize,
+                    hdr: context.of.hdr,
+                    objects: [of.depth, of.motion],
+                    depth: &depth,
+                    motion: &motion,
                     motion_scale: of.motion_scale,
+                    motion_at_output: context.of.full_size_motion,
+                    motion_jittered: context.of.jittered_motion,
+                    jitter: of.jitter,
+                    render: of.render,
+                    output,
                     planes: of.planes,
                     angle: of.angle,
-                    depth_inverted: context.of.depth_inverted,
-                    motion_jittered: context.of.jittered_motion,
-                    reset: anew,
+                    inverted: context.of.depth_inverted,
+                    reset: begins,
                 };
-                streamline::describe(list, &depth.resource, &motion.resource, &scene);
-                Ok(reconstructed)
-            })();
-        })
-    };
-    // (Their views are free from here on, once the card is through.)
-    drop((plan, sharp));
-    if recorded { done } else { Err("there is no list for it".into()) }
+                rr::plan(&renderer, &asked)
+            });
+            if let Some(Ok(plan)) = &plan {
+                textures.extend(plan.textures());
+            }
+            // (The model writes a texture of ours, then, and the engine's is written from it.)
+            let sharp = sharpen::before(&renderer.device, &to, output, context.of.hdr);
+            let mut done = Ok(false);
+            // SAFETY: as above.
+            let recorded = unsafe {
+                r.aside(&textures, |list| {
+                    done = (|| {
+                        let picture = Picture {
+                            colour: &colour.resource,
+                            depth: &depth.resource,
+                            motion: &motion.resource,
+                            exposure: exposure.as_ref().map(|t| &t.resource),
+                            output: sharp.as_ref().map_or(&to.resource, |s| s.from()),
+                            jitter: of.jitter,
+                            motion_scale: of.motion_scale,
+                            render: of.render,
+                            pre_exposure: of.pre_exposure,
+                            frame_ms: of.frame_ms,
+                            reset: begins,
+                        };
+                        let made = plan.as_ref().and_then(|plan| {
+                            let made = plan.as_ref().map_err(String::clone).and_then(|plan| reconstruct(ngx, context, &mut reconstructs, list, plan, &picture, output, call));
+                            made.map_err(|why| rr::left(&why)).ok()
+                        });
+                        let reconstructed = made.is_some();
+                        rr::has_it(reconstructed);
+                        let anew = match made {
+                            Some(anew) => anew,
+                            None => {
+                                if feature.is_none() {
+                                    let mut refused = lock(&context.refused);
+                                    if refused.is_some_and(|(of, with, at)| (of, with) == (sizes, preset) && call - at < ASKED_AGAIN) {
+                                        return Err("NGX did not make it a moment ago".to_owned());
+                                    }
+                                    let made = ngx.feature(list, &context.of, of.render, output, preset);
+                                    *refused = made.is_err().then_some((sizes, preset, call));
+                                    *feature = Some(made?);
+                                    tracing::info!("DLSS: made for {:?} to {output:?}, preset {}", of.render, preset_letter(preset));
+                                }
+                                feature.as_ref().ok_or("it is not made")?.evaluate(list, &picture, None, call)?
+                            }
+                        };
+                        if let Some(sharp) = &sharp {
+                            sharp.record(list, &to);
+                        }
+                        let scene = Scene {
+                            drawn: of.render,
+                            jitter: of.jitter,
+                            motion_scale: of.motion_scale,
+                            planes: of.planes,
+                            angle: of.angle,
+                            depth_inverted: context.of.depth_inverted,
+                            motion_jittered: context.of.jittered_motion,
+                            reset: anew,
+                        };
+                        streamline::describe(list, &depth.resource, &motion.resource, &scene);
+                        Ok(reconstructed)
+                    })();
+                })
+            };
+            // (Their views are free from here on, once the card is through.)
+            drop((plan, sharp));
+            if recorded { done } else { Err("there is no list for it".into()) }
+        }
+        Backend::Fsr(fsr) => {
+            let reactive = (of.reactive != 0).then(|| renderer.texture(of.reactive, false)).flatten();
+            let transparency = (of.transparency != 0).then(|| renderer.texture(of.transparency, false)).flatten();
+            let mut fsr_feature = lock(&context.fsr_feature);
+            if fsr_feature.as_ref().is_some_and(|f| f.output != output || of.render[0] > f.max_render[0] || of.render[1] > f.max_render[1]) {
+                leave(fsr_feature.take().map(Retired::Fsr));
+            }
+            let textures: Vec<_> = [Some(&colour), Some(&depth), Some(&motion), exposure.as_ref(), reactive.as_ref(), transparency.as_ref(), Some(&to)]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let sharp = sharpen::before(&renderer.device, &to, output, context.of.hdr);
+            let mut done = Ok(false);
+            // SAFETY: as above.
+            let recorded = unsafe {
+                r.aside(&textures, |list| {
+                    done = (|| {
+                        if fsr_feature.is_none() {
+                            let mut refused = lock(&context.fsr_refused);
+                            if refused.is_some_and(|(of, at)| of == sizes && call - at < ASKED_AGAIN) {
+                                return Err("FSR did not make it a moment ago".to_owned());
+                            }
+                            let max_render = [of.render[0].max(context.of.most_render[0]), of.render[1].max(context.of.most_render[1])];
+                            let made = fsr.feature(&context.of, max_render, output);
+                            *refused = made.is_err().then_some((sizes, call));
+                            *fsr_feature = Some(made?);
+                            tracing::info!("FSR ({}): made for up to {max_render:?} to {output:?}", fsr.version());
+                        }
+                        let frame = fsr::Frame {
+                            colour: &colour.resource,
+                            depth: &depth.resource,
+                            motion: &motion.resource,
+                            exposure: exposure.as_ref().map(|t| &t.resource),
+                            reactive: reactive.as_ref().map(|t| &t.resource),
+                            transparency: transparency.as_ref().map(|t| &t.resource),
+                            output: sharp.as_ref().map_or(&to.resource, |s| s.from()),
+                            jitter: of.jitter,
+                            motion_scale: of.motion_scale,
+                            render: of.render,
+                            upscale: output,
+                            frame_ms: of.frame_ms,
+                            pre_exposure: of.pre_exposure,
+                            reset: begins,
+                            planes: of.planes,
+                            angle: of.angle,
+                            meters: of.meters,
+                            flags: of.flags,
+                        };
+                        let anew = fsr_feature.as_ref().ok_or("it is not made")?.evaluate(list, &frame, call)?;
+                        if let Some(sharp) = &sharp {
+                            sharp.record(list, &to);
+                        }
+                        let scene = Scene {
+                            drawn: of.render,
+                            jitter: of.jitter,
+                            motion_scale: of.motion_scale,
+                            planes: of.planes,
+                            angle: of.angle,
+                            depth_inverted: context.of.depth_inverted,
+                            motion_jittered: context.of.jittered_motion,
+                            reset: anew,
+                        };
+                        streamline::describe(list, &depth.resource, &motion.resource, &scene);
+                        Ok(false)
+                    })();
+                })
+            };
+            drop(sharp);
+            if recorded { done } else { Err("there is no list for it".into()) }
+        }
+    }
 }
 
 /// Ray Reconstruction makes the picture: whether it began anew, or why it does not.
@@ -634,16 +793,18 @@ mod tests {
     #[test]
     fn the_figures_say_who_made_the_last_pictures() {
         let start = Instant::now();
-        let mut m = Makers { row: 0, known: 0, last: None, drawn: [0; 2], preset: 0 };
+        let mut m = Makers { row: 0, known: 0, last: None, drawn: [0; 2], preset: 0, fsr: None };
         assert_eq!(m.say(start), None);
-        m.add(false, [2649, 1109], PRESET_M, start);
+        m.add(false, [2649, 1109], PRESET_M, None, start);
         assert_eq!(m.say(start), Some(["DLSS M".to_owned(), "2649 x 1109".to_owned()]));
-        m.add(true, [2649, 1109], PRESET_M, start);
+        m.add(true, [2649, 1109], PRESET_M, None, start);
         assert_eq!(m.say(start).unwrap()[0], "50% Ray Reconstruction");
-        (0..64).for_each(|_| m.add(true, [2649, 1109], PRESET_M, start));
+        (0..64).for_each(|_| m.add(true, [2649, 1109], PRESET_M, None, start));
         assert_eq!(m.say(start).unwrap()[0], "Ray Reconstruction");
-        m.add(false, [2649, 1109], PRESET_M, start);
+        m.add(false, [2649, 1109], PRESET_M, None, start);
         assert_eq!(m.say(start).unwrap()[0], "98% Ray Reconstruction");
+        m.add(false, [2560, 1440], PRESET_M, Some("3.1.4".to_owned()), start);
+        assert_eq!(m.say(start), Some(["FSR 3.1.4".to_owned(), "2560 x 1440".to_owned()]));
         assert_eq!(m.say(start + Duration::from_secs(2)), None, "nobody made any since");
     }
 

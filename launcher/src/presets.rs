@@ -13,7 +13,7 @@ pub struct Preset {
 }
 
 /// How many of [`PRESETS`] come before the ones for less graphics memory.
-pub const FULL: usize = 5;
+pub const FULL: usize = 6;
 
 pub const PRESETS: &[Preset] = &[
     Preset {
@@ -66,6 +66,17 @@ pub const PRESETS: &[Preset] = &[
             ("local_shadow_quality", "low"),
             ("volumetrics_raymarch_quality", "low"),
             ("volumetrics_lighting_quality", "low"),
+        ],
+    },
+    Preset {
+        name: "PS5 Pro",
+        about: "Series X picture with DLSS Ray Reconstruction, High lamp shadow maps and Low ray-traced lamp shadows.",
+        series_s: false,
+        options: &[],
+        game: &[
+            ("ray_reconstruction", "on"),
+            ("local_shadow_quality", "high"),
+            ("rt_local_shadows", "low"),
         ],
     },
     Preset {

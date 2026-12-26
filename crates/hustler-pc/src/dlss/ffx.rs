@@ -49,6 +49,27 @@ pub(crate) struct Create {
 }
 
 impl Create {
+    /// Reconstructs the `FfxApiCreateContextUpscaleFlags` bitmask.
+    pub(crate) fn ffx_flags(&self) -> u32 {
+        let mut flags = 0;
+        if self.hdr {
+            flags |= HDR;
+        }
+        if self.full_size_motion {
+            flags |= FULL_SIZE_MOTION;
+        }
+        if self.jittered_motion {
+            flags |= JITTERED_MOTION;
+        }
+        if self.depth_inverted {
+            flags |= DEPTH_INVERTED;
+        }
+        if self.auto_exposure {
+            flags |= AUTO_EXPOSURE;
+        }
+        flags
+    }
+
     /// # Safety
     /// `desc` is nothing, or a description as FidelityFX's interface has it.
     pub(crate) unsafe fn read(desc: *const u8) -> Result<Create, u32> {
@@ -77,6 +98,8 @@ pub(crate) struct Dispatch {
     pub(crate) depth: usize,
     pub(crate) motion: usize,
     pub(crate) exposure: usize,
+    pub(crate) reactive: usize,
+    pub(crate) transparency: usize,
     pub(crate) output: usize,
     pub(crate) jitter: [f32; 2],
     pub(crate) motion_scale: [f32; 2],
@@ -89,6 +112,8 @@ pub(crate) struct Dispatch {
     /// The nearest and the farthest the camera sees, and how far from top to bottom (radians).
     pub(crate) planes: [f32; 2],
     pub(crate) angle: f32,
+    pub(crate) meters: f32,
+    pub(crate) flags: u32,
 }
 
 impl Dispatch {
@@ -104,6 +129,7 @@ impl Dispatch {
             let jitter: [f32; 2] = read(desc, 0x168);
             let scale: [f32; 2] = read(desc, 0x170);
             let (frame_ms, pre_exposure): (f32, f32) = (read(desc, 0x190), read(desc, 0x194));
+            let meters: f32 = read(desc, 0x1A8);
             let [render, upscale]: [[u32; 2]; 2] = [read(desc, 0x178), read(desc, 0x180)];
             Ok(Dispatch {
                 list: read(desc, 0x10),
@@ -111,6 +137,8 @@ impl Dispatch {
                 depth: read(desc, 0x48),
                 motion: read(desc, 0x78),
                 exposure: read(desc, 0xA8),
+                reactive: read(desc, 0xD8),
+                transparency: read(desc, 0x108),
                 output: read(desc, 0x138),
                 jitter: jitter.map(|v| or(v, true, 0.0)),
                 motion_scale: scale.map(|v| or(v, v != 0.0, 1.0)),
@@ -121,6 +149,8 @@ impl Dispatch {
                 reset: read::<u8>(desc, 0x198) != 0,
                 planes: read(desc, 0x19C),
                 angle: read(desc, 0x1A4),
+                meters: or(meters, meters >= 0.0, 1.0),
+                flags: read(desc, 0x1AC),
             })
         }
     }

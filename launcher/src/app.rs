@@ -1242,7 +1242,7 @@ impl App {
         }
         let mid = top + TOOLBAR * 0.5;
         theme::app_mark(p, Rect::from_center_size(pos2(x0 + 16.0 + 11.0, mid), vec2(22.0, 22.0)));
-        theme::text(p, x0 + 16.0 + 22.0 + 10.0, mid, Align::Min, "Fidelity Enhance", T_BASE + 1.0, true, white(FG));
+        theme::text(p, x0 + 16.0 + 22.0 + 10.0, mid, Align::Min, "FUNK 3 Launcher", T_BASE + 1.0, true, white(FG));
 
         // The pages, in three runs (playing, the game's settings, the machine's) parted by a short gap and hairline.
         // Room under the name before the first page.

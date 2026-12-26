@@ -1,16 +1,16 @@
 [package]
-name = "fidelity-enhance-launcher"
+name = "funk3-launcher"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Fidelity Enhance's launcher in egui (ported from bandaid-enhance) for Hustler: the settings, presets, the making of the game's PC program and its start, mouse-first."
+description = "FUNK 3 Launcher in egui for Hustler: the settings, presets, the making of the game's PC program and its start, mouse-first."
 publish = false
 
 # Its own workspace, apart from the game's.
 [workspace]
 
 [[bin]]
-name = "Fidelity-Enhance"
+name = "funk3-launcher"
 path = "src/main.rs"
 
 [dependencies]

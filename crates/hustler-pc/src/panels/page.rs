@@ -3,18 +3,18 @@
 /// Red, green, blue.
 pub(super) type Colour = [u8; 3];
 
-pub(super) const GROUND: Colour = [0x0d, 0x08, 0x18];
-pub(super) const HEAD: Colour = [0x17, 0x0f, 0x2a];
-pub(super) const CHOSEN: Colour = [0x2d, 0x1c, 0x50];
-pub(super) const LINE: Colour = [0x2f, 0x22, 0x49];
-pub(super) const EDGE: Colour = [0x45, 0x33, 0x6b];
-pub(super) const TEXT: Colour = [0xf4, 0xf0, 0xff];
-pub(super) const QUIET: Colour = [0xb4, 0xa9, 0xd2];
-pub(super) const ACCENT: Colour = [0xff, 0x2d, 0x95];
-pub(super) const VALUE: Colour = [0xff, 0x9a, 0xcd];
-pub(super) const GOOD: Colour = [0x3d, 0xdc, 0x97];
-pub(super) const WARN: Colour = [0xff, 0xb5, 0x47];
-pub(super) const BAD: Colour = [0xff, 0x5c, 0x7a];
+pub(super) const GROUND: Colour = [0x10, 0x17, 0x1d];
+pub(super) const HEAD: Colour = [0x14, 0x1c, 0x24];
+pub(super) const CHOSEN: Colour = [0x1a, 0x2d, 0x35];
+pub(super) const LINE: Colour = [0x22, 0x30, 0x3c];
+pub(super) const EDGE: Colour = [0x26, 0x32, 0x3e];
+pub(super) const TEXT: Colour = [0xed, 0xf4, 0xf7];
+pub(super) const QUIET: Colour = [0x8f, 0xa3, 0xb3];
+pub(super) const ACCENT: Colour = [0x14, 0xc2, 0xa3];
+pub(super) const VALUE: Colour = [0x19, 0xd6, 0xb4];
+pub(super) const GOOD: Colour = [0x19, 0xd6, 0xb4];
+pub(super) const WARN: Colour = [0xe0, 0xb4, 0x5c];
+pub(super) const BAD: Colour = [0xf1, 0x8a, 0x98];
 
 /// Where words stand in the room they have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

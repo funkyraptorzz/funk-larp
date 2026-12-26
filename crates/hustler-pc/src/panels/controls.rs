@@ -175,8 +175,8 @@ pub(super) fn leaf() -> Leaf {
         }));
         let about = "Every key and all of the above as they were in the beginning.".into();
         items.push(Item { key: RESET, label: "All as it was in the beginning", about, when: None, usual: false, asks: Some("once more, and it is done"), is: Is::Does });
-        let about = "All keys as Fidelity's layout \"Classic PC\" has them, with a pilot's own. What bindings.ini says now stays beside it as bindings.ini.old.".into();
-        items.push(Item { key: CLASSIC, label: "Fidelity's keys (Classic PC)", about, when: None, usual: false, asks: Some("once more, and it is done"), is: Is::Does });
+        let about = "All keys as FUNK 3's layout \"Classic PC\" has them, with a pilot's own. What bindings.ini says now stays beside it as bindings.ini.old.".into();
+        items.push(Item { key: CLASSIC, label: "FUNK 3 keys (Classic PC)", about, when: None, usual: false, asks: Some("once more, and it is done"), is: Is::Does });
     }
     Leaf { name: super::words::say("look.tab.controls", "Controls"), items }
 }

@@ -257,6 +257,7 @@ pub(crate) fn anew(why: &str) {
     if ON.load(Relaxed) {
         // (Another upscaler may make the next pictures, and nobody tells: until the next one of ours the engine's filters do their work.)
         has_it(false);
+        reset_refusals(why);
         let n = GENERATION.fetch_add(1, Relaxed) + 1;
         gbuffer::forget();
         layers::forget();
@@ -509,10 +510,20 @@ pub(crate) fn given_up() -> bool {
     GIVEN_UP.load(Relaxed)
 }
 
+/// Resets the refusal counter and `GIVEN_UP` flag when the upscaler or resolution is recreated,
+/// so transient early refusals do not permanently disable Ray Reconstruction for the session.
+pub(crate) fn reset_refusals(why: &str) {
+    let was_given_up = GIVEN_UP.swap(false, Relaxed);
+    let was_refused = REFUSED.swap(0, Relaxed);
+    if was_given_up || was_refused > 0 {
+        tracing::info!("Ray Reconstruction: {why}: refusal counter reset (was {was_refused}, given_up={was_given_up})");
+    }
+}
+
 /// NGX does not want to: after so many times in a row it is not asked again.
 pub(crate) fn refused() {
     if REFUSED.fetch_add(1, Relaxed) + 1 >= GIVES_UP && !GIVEN_UP.swap(true, Relaxed) {
-        tracing::warn!("Ray Reconstruction: NGX refused it {GIVES_UP} times in a row: Super Resolution has the rest of the run");
+        tracing::warn!("Ray Reconstruction: NGX refused it {GIVES_UP} times in a row: Super Resolution stays until the upscaler is recreated");
     }
 }
 
@@ -553,5 +564,18 @@ pub(crate) mod tests {
         let t = read(&[("LARP_RR_HIT", "maybe"), ("LARP_RR_TOKSVIG", "7")]);
         assert!(t.hit && t.toksvig == 1.0);
         assert_eq!([Specular::Nvidia.code(true), Specular::EnvBrdf.code(true), Specular::F0.code(true), Specular::Nvidia.code(false)], [2, 1, 0, 0]);
+    }
+
+    #[test]
+    fn refusal_counter_resets_on_recreation() {
+        reset_refusals("test start");
+        assert!(!given_up());
+        for _ in 0..GIVES_UP {
+            refused();
+        }
+        assert!(given_up());
+        reset_refusals("upscaler recreated");
+        assert!(!given_up());
+        assert_eq!(REFUSED.load(Relaxed), 0);
     }
 }
