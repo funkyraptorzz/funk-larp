@@ -70,12 +70,12 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "PS5 Pro",
-        about: "Enhanced GI, Full reflections, Ultra BVH, DLSS Quality + Ray Reconstruction, High lamp/soft shadows, and unclamped volumetrics (12-16 GB+).",
+        about: "High GI, Full reflections, Ultra BVH, DLSS Quality + Ray Reconstruction, and High lamp/soft shadows (12-16 GB+).",
         series_s: false,
         options: &[],
         game: &[
             ("ray_reconstruction", "on"),
-            ("global_illumination_quality", "higher"),
+            ("global_illumination_quality", "high"),
             ("reflection_quality", "full"),
             ("bvh_quality", "ultra"),
             ("lighting_quality", "full"),
@@ -84,8 +84,6 @@ pub const PRESETS: &[Preset] = &[
             ("directional_screen_space_shadow_quality", "1"),
             ("rt_directional_shadows", "low"),
             ("rt_local_shadows", "low"),
-            ("volumetrics_raymarch_quality", "high"),
-            ("volumetrics_lighting_quality", "high"),
             ("water_lighting_quality", "full"),
             ("hair_simulation_quality", "high"),
         ],
