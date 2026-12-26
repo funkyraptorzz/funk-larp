@@ -450,6 +450,8 @@ pub struct Paths {
     pub library: PathBuf,
     /// What makes the program.
     pub builder: PathBuf,
+    /// Standalone shader pack builder (`bin\shadermaker.exe`).
+    pub shadermaker: PathBuf,
     pub log: PathBuf,
     pub compile_log: PathBuf,
     pub env: PathBuf,
@@ -474,6 +476,7 @@ impl Paths {
             exe: bin.join("hustler.exe"),
             library: bin.join("hustler_game.dll"),
             builder: bin.join("hustler_builder.exe"),
+            shadermaker: bin.join("shadermaker.exe"),
             log: root.join("logs").join("play.log"),
             compile_log: root.join("logs").join("compile.log"),
             env: root.join("env.ini"),
@@ -554,6 +557,8 @@ pub fn capital(text: &str) -> String {
 /// What the game's programs do for the launcher when nobody plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job {
+    /// Shaders (`bin\render.pack`) are built from the player's copy via `bin\shadermaker.exe`.
+    Shaders,
     /// The game's PC program is made from the player's copy.
     Make,
     /// What a first start takes over and writes down is done, and no more.
@@ -703,7 +708,7 @@ impl Launcher {
 
     /// Which build this folder holds, for the left panel's foot.
     pub fn release_name(&self) -> &str {
-        self.package().0.as_deref().unwrap_or("Fidelity on Hustler")
+        self.package().0.as_deref().unwrap_or("FUNK 3")
     }
 
     /// Where the files of this version itself come from, if one is missing.
@@ -838,6 +843,7 @@ impl Launcher {
     /// What is done for the game now, if anything is.
     pub fn doing(&self) -> Option<String> {
         Some(match self.job?.0 {
+            Job::Shaders => "Building shaders (bin\\render.pack) from your copy of the game".into(),
             Job::Make => "The game's PC program is made from your copy of the game".into(),
             Job::Settle => "Your saves, settings and keys are looked for; a window may ask about them".into(),
             Job::Heap => "NVIDIA's shader heap: waiting for your answer".into(),
@@ -874,8 +880,17 @@ impl Launcher {
         }
         let pack = self.pack();
         let core = self.paths.bin.join("D3D12").join("D3D12Core.dll");
-        let (_, what) = [(pack, "render.pack"), (core, "D3D12\\D3D12Core.dll")].into_iter().find(|(path, _)| !path.is_file())?;
-        Some(format!("bin\\{what} is missing: CoinToss's release has it (README.md)"))
+        if !pack.is_file() && !self.paths.shadermaker.is_file() {
+            return Some("bin\\render.pack is missing: run SETUP.cmd or place bin\\shadermaker.exe in bin".into());
+        }
+        if !core.is_file() {
+            return Some(if self.paths.shadermaker.is_file() {
+                "bin\\D3D12\\D3D12Core.dll is missing: run SETUP.cmd or bin\\shadermaker.exe".into()
+            } else {
+                "bin\\D3D12\\D3D12Core.dll is missing: run SETUP.cmd (README.md)".into()
+            });
+        }
+        None
     }
 
     /// ... and what only some settings need: the file, and what it is for.
@@ -1068,6 +1083,11 @@ impl Launcher {
                 self.set_note(format!("options.ini not written: {e}"), Tone::Fixed);
             }
         }
+        if !self.pack().is_file() && self.paths.shadermaker.is_file() {
+            if self.begin(Job::Shaders, &game, None) {
+                return;
+            }
+        }
         if self.program_is_old(&game) {
             if self.begin(Job::Make, &game, None) {
                 return;
@@ -1123,6 +1143,16 @@ impl Launcher {
         let mut start = sys::Start { program: self.paths.exe.clone(), args: Vec::new(), env: Vec::new(), log: own.join("settle.log") };
         let (doing, what) = match job {
             Job::Heap => return self.asks_for_room(),
+            Job::Shaders => {
+                start.program = self.paths.shadermaker.clone();
+                start.args = vec!["make".into(), game.display().to_string(), self.pack().display().to_string()];
+                if let Some(cache) = self.folder_path(0) {
+                    start.args.push("--cache".into());
+                    start.args.push(cache.display().to_string());
+                }
+                start.log = own.join("shadermaker.log");
+                ("Building shaders (bin\\render.pack) from your copy of the game\u{2026}", "shadermaker.exe")
+            }
             Job::Make => {
                 start.program = self.paths.builder.clone();
                 // (The name is that of CoinToss's own SETUP.cmd: the same program comes of it. The library says which version it is.)
@@ -1399,6 +1429,21 @@ impl Launcher {
         self.job = None;
         match job {
             Job::Heap => self.heap_ended(code),
+            Job::Shaders => {
+                let log = more::end_of(&self.data_dir().join("shadermaker.log"), 16 << 10);
+                if code == 0 && self.pack().is_file() {
+                    self.set_note("Shaders (bin\\render.pack) are ready.", Tone::Now);
+                    self.go_on();
+                    return;
+                }
+                self.then = None;
+                let why = log.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
+                let why = match why {
+                    Some(why) => format!("Shaders could not be built: {why}"),
+                    None => more::end_said(code, "").unwrap_or_else(|| "Shaders could not be built (run SETUP.cmd or bin\\shadermaker.exe).".into()),
+                };
+                self.fails(why);
+            }
             Job::Make => {
                 let log = more::end_of(&self.data_dir().join("make.log"), 16 << 10);
                 if code == 0 && self.paths.exe.is_file() {
@@ -1804,7 +1849,7 @@ impl Launcher {
             self.set_note("This bin\\hustler_game.dll does that at its first start only.", Tone::Fixed);
             return;
         }
-        let Some(folder) = self.pick(true, "Fidelity's folder", self.paths.root.parent().map(Path::to_owned).as_deref()) else { return };
+        let Some(folder) = self.pick(true, "FUNK 2 / Larp folder", self.paths.root.parent().map(Path::to_owned).as_deref()) else { return };
         self.want(Then::TakeOver(folder));
     }
 
@@ -1888,6 +1933,7 @@ impl Launcher {
             ("compile.log", self.paths.compile_log.clone()),
             ("settle.log", self.data_dir().join("settle.log")),
             ("make.log", self.data_dir().join("make.log")),
+            ("shadermaker.log", self.data_dir().join("shadermaker.log")),
             ("shader-heap.txt", self.heap_file()),
             ("options.ini", self.paths.ini.clone()),
             ("env.ini", self.paths.env.clone()),
@@ -1990,16 +2036,18 @@ impl Launcher {
             Item::Runtime => {
                 let missing = self.missing();
                 let wanting = self.wanting();
-                let effect = match (&missing, wanting) {
-                    (Some(why), _) => format!("{}.", capital(why)),
-                    (None, Some((file, what))) => format!("{file} is missing: no {what} without it."),
-                    (None, None) => "Ready: every file is in place.".into(),
+                let will_build_pack = missing.is_none() && !self.pack().is_file() && self.paths.shadermaker.is_file();
+                let effect = match (&missing, will_build_pack, wanting) {
+                    (Some(why), _, _) => format!("{}.", capital(why)),
+                    (None, true, _) => "bin\\render.pack will be built automatically by bin\\shadermaker.exe.".into(),
+                    (None, false, Some((file, what))) => format!("{file} is missing: no {what} without it."),
+                    (None, false, None) => "Ready: every file is in place.".into(),
                 };
                 let fixed = missing.is_some();
                 action(
                     "The program's files",
                     "Open bin",
-                    "What has to be in bin: hustler_game.dll and hustler_builder.exe (this version's own), render.pack, render.pipelines, D3D12, dlss and streamline (from the bin folder of CoinToss's release of Hustler), and xess for XeSS frame generation (this version's own). hustler.exe is made from your copy of the game.".into(),
+                    "What has to be in bin: hustler_game.dll, hustler_builder.exe, and shadermaker.exe (this version's own). bin\\shadermaker.exe builds render.pack and render.pipelines from your copy of the game and fetches D3D12, DLSS, and Streamline locally (run SETUP.cmd or shadermaker.exe). hustler.exe is made from your copy of the game.".into(),
                     effect,
                     if fixed || wanting.is_some() { Tone::Fixed } else { Tone::Now },
                     fixed,
@@ -2007,9 +2055,9 @@ impl Launcher {
                 )
             }
             Item::TakeOver => action(
-                "What you have in Fidelity",
-                "Take over",
-                "Goes on with a copy of the saves, the settings and the keys of a Fidelity on this PC: Take over, then choose its folder. A window asks before anything of yours here makes room for them; it is kept in the folder before-fidelity then. Nothing of Fidelity's is changed. A Fidelity near this folder, or where its installer puts it, was looked for at the first start already.".into(),
+                "Import from FUNK 2 / Larp",
+                "Import",
+                "Goes on with a copy of the saves, the settings and the keys from a FUNK 2 / Larp folder on this PC: Import, then choose its folder. A window asks before anything of yours here makes room for them; it is kept in the folder before-fidelity then. Nothing in the source folder is changed. An install near this folder, or where its installer puts it, was looked for at the first start already.".into(),
                 "Saves, settings and keys from a folder of your choice.".into(),
                 Tone::Dim,
                 false,

@@ -867,16 +867,23 @@ fn raw_mouse_still_ours(ours: *mut std::ffi::c_void) -> bool {
 /// A window message for the look: when the dedicated raw-input thread is not
 /// active, raw input is registered on the game window and `WM_INPUT` counts are
 /// gathered while captured. Every message goes on to the window.
-pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
+pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, WM_ACTIVATE, WM_INPUT, WM_SETFOCUS};
     if !installed() || hwnd.is_null() || RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    let focus_activate = message == WM_SETFOCUS || (message == WM_ACTIVATE && (wparam & 0xFFFF) != 0);
     // The window with the focus (the title's or the one shown in), on its
     // own thread; again only when the focus moves to another of ours.
+    // On focus/activation, also reclaim Raw Input if an external overlay
+    // (Discord/Steam/NVIDIA) stole or unregistered it while `RAW_WINDOW`
+    // already points to `hwnd`.
     // SAFETY: a plain query.
-    let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let foreground = unsafe { GetForegroundWindow() };
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
+        register_raw(hwnd);
+    } else if focus_activate && RAW_WINDOW.load(Ordering::Relaxed) == hwnd as usize && !raw_mouse_still_ours(hwnd) {
+        tracing::info!("mouse aiming: reclaiming raw mouse input on focus/activation after external takeover or removal");
         register_raw(hwnd);
     }
     if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {

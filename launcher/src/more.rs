@@ -914,7 +914,7 @@ mod tests {
         std::fs::write(&f, text).unwrap();
         let said: Vec<_> = read_settings(&f);
         let said: Vec<_> = said.iter().map(|(key, value)| (*key, &**value)).collect();
-        assert_eq!(said, [("hdr", "on"), ("frame_rate", "73"), ("reflex", "boost"), ("object_detail_distance", "2")]);
+        assert_eq!(said, [("hdr", "on"), ("upscaler", "fsr"), ("frame_rate", "73"), ("reflex", "boost"), ("object_detail_distance", "2")]);
         let set = [("hdr", "off".to_owned()), ("frame_rate", "141".into()), ("ds_haptics", "off".into()), ("vignette", "off".into()), ("tree_quality", "ultra".into()), ("object_detail_distance", "4".into())];
         write_settings(&f, &set, false).unwrap();
         assert_eq!(

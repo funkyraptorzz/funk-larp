@@ -3030,7 +3030,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     if REBIND_CAPTURING.load(Acquire) && rebind_button(message, wparam, &SWALLOWED, &REBIND_MOUSE_VK) {
         return Some(0);
     }
-    crate::mouselook::window_message(hwnd, message, lparam);
+    crate::mouselook::window_message(hwnd, message, wparam, lparam);
     if !crate::held_out()
         && matches!(
             message,

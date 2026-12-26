@@ -63,13 +63,22 @@ fn in_there(of: &Path) -> Vec<PathBuf> {
 
 /// Every place it may be: `install`, this program's own folder, if that was unpacked over it (its program lies there still), near that (beside it or in
 /// the folder around it, or in a folder there), and where it is without its launcher or as its own package installs it.
-fn places(install: Option<&Path>, local: Option<&Path>, id: &str) -> Vec<Place> {
+fn places(install: Option<&Path>, local: Option<&Path>, roaming: Option<&Path>, id: &str) -> Vec<Place> {
     let same = install.filter(|install| install.join("bin").join("larp.exe").is_file()).map(Path::to_owned);
     let around = install.into_iter().flat_map(|install| install.ancestors().skip(1).take(2)).flat_map(in_there);
     let around = around.filter(|folder| install.is_none_or(|install| !folder.starts_with(install)));
     let near = same.into_iter().chain(around).filter_map(|folder| own(&folder, local, id));
     let near = near.filter(|place| place.data.is_dir());
-    let usual = local.into_iter().flat_map(|local| [local.join("larp"), local.join("CNF-Larp-Community")]);
+    let usual = [
+        roaming.map(|dir| dir.join("funk-larp")),
+        local.map(|dir| dir.join("funk-larp")),
+        roaming.map(|dir| dir.join("vodka")),
+        local.map(|dir| dir.join("vodka")),
+        local.map(|dir| dir.join("larp")),
+        local.map(|dir| dir.join("CNF-Larp-Community")),
+    ]
+    .into_iter()
+    .flatten();
     let mut all: Vec<Place> = Vec::new();
     for place in near.chain(usual.filter_map(|folder| place(&folder, local, id))) {
         // (Two may have one folder for it, or one is found twice.)
@@ -291,10 +300,10 @@ fn ago(when: Option<SystemTime>) -> String {
 fn question(there: &Path, ours: &Path) -> (String, bool) {
     let [theirs, own] = [there, ours].map(|data| newest(&data.join("saves")));
     let text = format!(
-        "Fidelity has saves, settings and keys of yours on this PC. Hustler has some, too, from before.\n\n\
-         Fidelity, last saved {}:\n{}\n\nHustler, last saved {}:\n{}\n\n\
-         Go on with a copy of Fidelity's?\n\n\
-         Yes: Hustler's own are kept in its folder \"{ASIDE}\". Nothing of Fidelity's is changed.\n\
+        "An earlier install (FUNK 2 / Fidelity / Larp) has saves, settings and keys of yours on this PC. FUNK 3 has some, too, from before.\n\n\
+         FUNK 2 / Fidelity, last saved {}:\n{}\n\nFUNK 3, last saved {}:\n{}\n\n\
+         Go on with a copy of the earlier install's data?\n\n\
+         Yes: FUNK 3's own are kept in its folder \"{ASIDE}\". Nothing in the earlier install is changed.\n\
          No: everything stays as it is.\n\nThis is asked only once.",
         ago(theirs),
         there.display(),
@@ -391,11 +400,12 @@ pub(crate) fn take_over(ours: &Path, id: &str) -> Result<(), String> {
     }
     let find = || {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
         if let Some(folder) = &named {
             return place(Path::new(folder), local.as_deref(), id).ok_or_else(|| format!("{NAMED}: Fidelity has kept nothing in {folder}")).map(Some);
         }
         let install = crate::switches::folders().into_iter().next();
-        let all = places(install.as_deref(), local.as_deref(), id).into_iter().filter(|place| place.data != ours);
+        let all = places(install.as_deref(), local.as_deref(), roaming.as_deref(), id).into_iter().filter(|place| place.data != ours);
         // (There may be several, of which the player played one last.)
         Ok(all.max_by_key(|place| newest(&place.data.join("saves"))))
     };
@@ -633,9 +643,23 @@ mod tests {
         all.write("games/photos/data/x", "1");
         all.write("local/larp/data/7952987A/settings.ini", "");
         let local = all.0.join("local");
-        let find = || places(Some(&all.0.join("games/Hustler")), Some(&local), ID);
+        let roaming = all.0.join("roaming");
+        let find = || places(Some(&all.0.join("games/Hustler")), Some(&local), Some(&roaming), ID);
         let at = |data: &str, folder: Option<&str>| Place { data: all.0.join(data).join(ID), folder: folder.map(|folder| all.0.join(folder)) };
         assert_eq!(find(), [at("games/Fidelity/data", Some("games/Fidelity")), at("local/larp/data", Some("local/larp"))]);
+        // FUNK 2 / vodka AppData locations (Roaming and Local) are found ahead of larp.
+        all.write("roaming/funk-larp/data/7952987A/settings.ini", "");
+        all.write("local/vodka/data/7952987A/settings.ini", "");
+        assert_eq!(
+            places(None, Some(&local), Some(&roaming), ID),
+            [
+                at("roaming/funk-larp/data", Some("roaming/funk-larp")),
+                at("local/vodka/data", Some("local/vodka")),
+                at("local/larp/data", Some("local/larp")),
+            ]
+        );
+        std::fs::remove_dir_all(all.0.join("roaming")).unwrap();
+        std::fs::remove_dir_all(all.0.join("local/vodka")).unwrap();
         // Unpacked over it: what is in this program's own folder is Fidelity's, as its program there says.
         all.write("games/Hustler/bin/larp.exe", "");
         assert_eq!(find()[0], at("games/Hustler/data", Some("games/Hustler")));

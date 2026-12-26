@@ -49,9 +49,9 @@ pub const EXTRAS: &[Extra] = &[
     // ADVANCED
     Extra { key: "log_level", label: "Log detail", default: "full", values: &[("full", "Full (for bug reports)"), ("warnings", "Warnings only")] },
     Extra { key: "gpu_debug", label: "Card crash notes", default: "off", values: OFF_ON },
-    Extra { key: "shader_replace", label: "Fidelity's shaders", default: "on", values: ON_OFF },
-    Extra { key: "quad_branches", label: "Branches of four in Fidelity's shaders", default: "on", values: ON_OFF },
-    Extra { key: "fp16_full", label: "FP16 in Fidelity's shaders", default: "on", values: ON_OFF },
+    Extra { key: "shader_replace", label: "FUNK 3 shaders", default: "on", values: ON_OFF },
+    Extra { key: "quad_branches", label: "Branches of four in FUNK 3 shaders", default: "on", values: ON_OFF },
+    Extra { key: "fp16_full", label: "FP16 in FUNK 3 shaders", default: "on", values: ON_OFF },
 ];
 
 /// A switch that is an option by another name: what it says, and what the option says then. (`LARP_SKIP_INTRO` and
@@ -203,7 +203,7 @@ pub fn default_of(key: &str) -> &'static str {
 
 /// The file as it is made when there is none; and the source of the help for a key whose comment is missing from the file.
 pub const TEMPLATE: &str = "; Hustler's options: 1
-; What the game is started with that its F10 menu has no row for. The launcher (Fidelity-Enhance.exe) writes this file and
+; What the game is started with that its F10 menu has no row for. The launcher (funk3-launcher.exe) writes this file and
 ; the game reads it at its start. What F10 has is in settings.ini in the data folder, the keys are in bindings.ini. A line
 ; that is left out is as it is written here. A LARP_ line in env.ini counts more than all of these.
 
@@ -269,7 +269,7 @@ log_level = full
 ; to look for such an end. (Off: the start after such an end asks whether to, for five starts.) LARP_D3D12_DRED.
 gpu_debug = off
 
-; Fidelity's programs for the card (the sun's shadows, the lamps', the water, roads without dark specks, what Ray Reconstruction
+; FUNK 3 shaders for the card (the sun's shadows, the lamps', the water, roads without dark specks, what Ray Reconstruction
 ; needs), translated on this computer: on, or off (all of them are render.pack's; Ray Reconstruction does without its raw
 ; reflections then). LARP_PC_RENDER_FIDELITY.
 shader_replace = on
@@ -592,7 +592,8 @@ mod tests {
             ("LARP_UPSCALER_SCALE", "0.6667", setting("upscaler_mode", "quality")),
             ("LARP_UPSCALER_SCALE", "1", setting("upscaler_mode", "native")),
             ("LARP_TEXTURE_DETAIL", "2", setting("texture_detail", "2 levels down")),
-            ("LARP_UPSCALER", "fsr", None),
+            ("LARP_UPSCALER", "fsr", setting("upscaler", "fsr")),
+            ("LARP_UPSCALER", "bogus", None),
             ("LARP_HDR", "", None),
             ("LARP_WEATHER_FIX", "1", None),
         ] {
@@ -628,6 +629,7 @@ mod tests {
                 ("dark_edges", "off"),
                 ("aim_vignette", "off"),
                 ("upscaler_mode", "ultra quality"),
+                ("upscaler", "fsr"),
                 ("frame_generation", "6x"),
                 ("mfg_unlocker", "on"),
                 ("haptics_gain", "12 dB"),

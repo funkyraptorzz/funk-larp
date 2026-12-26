@@ -1140,7 +1140,7 @@ impl Launcher {
             }
             Item::ProfileKeys => toggle("Include the keys", self.include_keys, false, "Your presets keep and set the keys and the mouse's options, too (bindings.ini).", "Keys saved and applied with your presets."),
             Item::ProfilesFolder => {
-                action("Your presets' folder", "Open", String::new(), "The profiles folder beside the launcher: one .ini a preset. A preset of Fidelity's launcher can be put there, too.", "Opens it in Explorer.".into(), Tone::Dim, false)
+                action("Your presets' folder", "Open", String::new(), "The profiles folder beside the launcher: one .ini a preset. A preset from FUNK 3 Launcher or earlier builds can be put there, too.", "Opens it in Explorer.".into(), Tone::Dim, false)
             }
             Item::Need(i) => {
                 let pc = self.pc.clone().unwrap_or_default();
@@ -1222,7 +1222,7 @@ impl Launcher {
                     _ => (
                         "Developer Mode",
                         if pc.developer { "On".to_owned() } else { "Off".to_owned() },
-                        "On or off, Windows keeps what is compiled. (Up to Fidelity-Hustler 2 it did not while this was on, and there were more hitches.)".into(),
+                        "On or off, Windows keeps what is compiled. (In earlier builds it did not while this was on, and there were more hitches.)".into(),
                         false,
                     ),
                 };
@@ -1887,5 +1887,40 @@ mod tests {
             panic!("{job:?} does not end: {}", note(l));
         }
         let _ = Ended::Game;
+    }
+
+    #[test]
+    fn shadermaker_builds_missing_render_pack() {
+        let root = package("shadermaker");
+        let game = playable(&root);
+        let pack = root.join("bin").join("render.pack");
+        std::fs::remove_file(&pack).unwrap();
+        let mut l = launcher(&root);
+        // Without shadermaker.exe, missing() guides to SETUP.cmd / shadermaker.exe.
+        let why = l.missing().expect("render.pack should be reported missing");
+        assert!(why.contains("render.pack") && why.contains("shadermaker.exe") && !why.contains("CoinToss"), "{why}");
+        // With bin\shadermaker.exe alongside it, missing() clears and launch() runs shadermaker.exe first.
+        let shadermaker = root.join("bin").join("shadermaker.exe");
+        write(&shadermaker, "shadermaker");
+        assert!(l.missing().is_none(), "{:?}", l.missing());
+        assert!(l.row(Item::Runtime).effect.contains("shadermaker.exe"));
+        l.launch(false);
+        let [shaders, make, play] = &l.spawned[..] else { panic!("{:?}", l.spawned) };
+        let at = |path: &Path| path.display().to_string();
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Hustler").join("cache");
+        assert_eq!(
+            *shaders,
+            format!(
+                "{} make {} {} --cache {} > {}",
+                at(&shadermaker),
+                at(&game),
+                at(&pack),
+                at(&local),
+                at(&root.join("launcher-data").join("shadermaker.log"))
+            )
+        );
+        assert!(make.contains("pc-program"), "{make}");
+        assert!(play.contains("LARP_CONSOLE=series-x"), "{play}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

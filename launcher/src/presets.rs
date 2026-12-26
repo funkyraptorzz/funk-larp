@@ -17,8 +17,8 @@ pub const FULL: usize = 6;
 
 pub const PRESETS: &[Preset] = &[
     Preset {
-        name: "Fidelity",
-        about: "The Series X picture with every fix of Fidelity's. For 16 GB cards and up.",
+        name: "FUNK 3",
+        about: "The Series X picture with every FUNK 3 fix enabled. For 16 GB cards and up.",
         series_s: false,
         options: &[],
         game: &[],
@@ -139,7 +139,7 @@ pub fn for_card(vram_mb: u64) -> Option<usize> {
     // (a 16 GB card says a little under 16 GiB)
     let name = match vram_mb {
         0 => return None,
-        15_000.. => "Fidelity",
+        15_000.. => "FUNK 3",
         11_000.. => "12 GB card",
         7_500.. => "8 GB card",
         _ => "6 GB card (low-end)",
@@ -170,8 +170,8 @@ mod tests {
             assert!(crate::game::ROWS.iter().any(|r| r.key == *k), "{k} has no row");
             assert!(PRESETS.iter().any(|p| p.game.iter().any(|g| g.0 == *k)), "{k}: no preset names it");
         }
-        assert_eq!(for_card(24_564).map(|i| PRESETS[i].name), Some("Fidelity"));
-        assert_eq!(for_card(16_303).map(|i| PRESETS[i].name), Some("Fidelity"));
+        assert_eq!(for_card(24_564).map(|i| PRESETS[i].name), Some("FUNK 3"));
+        assert_eq!(for_card(16_303).map(|i| PRESETS[i].name), Some("FUNK 3"));
         assert_eq!(for_card(12_282).map(|i| PRESETS[i].name), Some("12 GB card"));
         assert_eq!(for_card(10_240).map(|i| PRESETS[i].name), Some("8 GB card"));
         assert_eq!(for_card(8_188).map(|i| PRESETS[i].name), Some("8 GB card"));
