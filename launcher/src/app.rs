@@ -23,7 +23,8 @@ use eframe::egui::{
     ViewportCommand, pos2, vec2,
 };
 
-use crate::launcher::{Ask, CREDITS, Control, FOLDER_KEYS, Item, Launcher, MADE, PAGES, Style, Tone, brief, page};
+use crate::launcher::{Ask, CREDITS, Control, FOLDER_KEYS, Heap, Item, Launcher, MADE, PAGES, Style, Tone, brief, page};
+use crate::launcher_more::PcWarnings;
 
 #[path = "check.rs"]
 mod check;
@@ -70,8 +71,23 @@ const MENU_ITEM: f32 = 28.0;
 const MENU_MAX_H: f32 = 350.0;
 const HEADER_H: f32 = 112.0;
 const HERO_H: f32 = 116.0;
+const QUICK_PRESETS_H: f32 = 34.0;
+const PLAY_TOP_H: f32 = HERO_H + 14.0 + QUICK_PRESETS_H + GROUP_GAP;
 const GROUP_TITLE: f32 = 30.0;
 const GROUP_GAP: f32 = 28.0;
+
+const QUICK_PRESETS: [(&str, usize); 4] = [
+    ("FUNK 3 (16 GB+)", 0),
+    ("PS5 Pro", 5),
+    ("8 GB VRAM", 7),
+    ("Performance", 4),
+];
+
+const COMMUNITY: [(&str, &str); 3] = [
+    ("Discord", "https://discord.gg/dvuUxj8F7"),
+    ("GitHub", "https://github.com/funkyraptorzz/funk-larp"),
+    ("Ko-fi", "https://ko-fi.com/funkyraptorz"),
+];
 /// The widest a segmented choice may be before it becomes a select.
 const SEG_MAX: f32 = 340.0;
 const TOAST_TIME: f64 = 6.0;
@@ -129,6 +145,7 @@ enum Act {
     Rate(Item, String),
     OpenList(Item, Rect),
     ClosePopup,
+    OpenUrl(&'static str),
     Minimise,
     /// Maximised and back.
     Maximise,
@@ -454,6 +471,10 @@ pub struct App {
     resize_to: Option<(Option<egui::Vec2>, f32)>,
     /// `--feature-test`: the checks' folder.
     pub check: Option<PathBuf>,
+    /// Whether the one-time interactive startup "This PC" warning check has run.
+    startup_warn_checked: bool,
+    /// Warnings shown in the `Ask::PcWarnings` startup modal.
+    startup_warnings: Option<PcWarnings>,
 }
 
 impl App {
@@ -529,6 +550,8 @@ impl App {
             zoom_user: 1.0,
             resize_to: None,
             check: None,
+            startup_warn_checked: false,
+            startup_warnings: None,
         }
     }
 
@@ -574,19 +597,40 @@ impl App {
         self.focused = focused;
         // A prompt the launcher asked for. (After a question that a start waits for; what was being typed when that came
         // waits in its turn.)
-        let waits = matches!(self.prompt, Some((Ask::ShaderHeap, _)));
+        let waits = matches!(self.prompt, Some((Ask::ShaderHeap | Ask::PcWarnings, _)));
         if let Some(a) = self.l.ask.take_if(|_| !waits) {
             let start = match a {
                 Ask::ProfileRename => self.l.profile.clone().unwrap_or_default(),
                 Ask::Switch => "LARP_".to_owned(),
                 Ask::OwnedDlc => self.l.owned_dlc().to_owned(),
-                Ask::ProfileNew | Ask::ShaderHeap => String::new(),
+                Ask::ProfileNew | Ask::ShaderHeap | Ask::PcWarnings => String::new(),
             };
             let before = self.prompt.replace((a, start));
             self.aside = before.filter(|_| a == Ask::ShaderHeap);
             self.prompted = now;
             self.popup = None;
             self.hold_keys();
+        }
+        // Interactive startup check for actionable "This PC" warnings (once per session, never in headless test modes).
+        let opened = *self.opened.get_or_insert(now);
+        if !self.startup_warn_checked && !self.l.no_spawn && self.shots.is_none() && self.check.is_none() {
+            let nvidia = self.l.pc.as_ref().is_some_and(|pc| pc.nvidia.is_some());
+            let heap_ready = !nvidia || self.l.heap != Heap::Unknown || now - opened >= 2.5;
+            if self.l.pc.is_some() && heap_ready {
+                self.startup_warn_checked = true;
+                if self.prompt.is_none() {
+                    let warnings = self.l.pc_warnings();
+                    if !warnings.is_empty() {
+                        self.startup_warnings = Some(warnings);
+                        self.prompt = Some((Ask::PcWarnings, String::new()));
+                        self.prompted = now;
+                        self.popup = None;
+                        self.hold_keys();
+                    }
+                }
+            } else if nvidia {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
         }
         // What is done for the game says how far it is.
         if self.l.job.is_some() {
@@ -614,7 +658,6 @@ impl App {
         // The left panel's ground: Kelvaroq's rail.
         ui.painter().rect_filled(full, CornerRadius::ZERO, col(SIDEBAR, 1.0));
         // The window fades in.
-        let opened = *self.opened.get_or_insert(now);
         let e = ease_out(((now - opened) / 0.25) as f32);
         if e < 1.0 {
             ctx.request_repaint();
@@ -694,6 +737,102 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Startup modal summarizing actionable "This PC" warnings with 1-click fix.
+    fn pc_warnings_ui(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(warnings) = self.startup_warnings.clone() else {
+            self.prompt = self.aside.take();
+            self.prompt_gone();
+            return;
+        };
+        #[derive(Clone, Copy)]
+        enum Choice {
+            FixHeap,
+            OpenPc,
+            Dismiss,
+        }
+        let screen = ctx.content_rect();
+        let screen = Rect::from_min_max(pos2(screen.left(), screen.top() + TOOLBAR), screen.max);
+        let mut chosen: Option<Choice> = None;
+        egui::Area::new(Id::unique("pc-warnings")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (all, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let p = ui.painter().clone();
+            p.rect_filled(all, CornerRadius::ZERO, col(SIDEBAR, 0.72));
+            let (w, pad) = (510.0, 24.0);
+            let bullet_w = w - 2.0 * pad - 16.0;
+            let galleys: Vec<_> = warnings
+                .items
+                .iter()
+                .map(|line| theme::wrapped(&p, line, T_BASE, ink(FG_SECONDARY), bullet_w, 19.0))
+                .collect();
+            let list_h: f32 = galleys.iter().map(|g| g.size().y + 8.0).sum();
+            let total_h = 2.0 * pad + 38.0 + list_h + 16.0 + 36.0;
+            let r = Rect::from_center_size(all.center(), vec2(w, total_h));
+            let r = Rect::from_min_size(pos2(r.left().round(), r.top().round()), r.size());
+            theme::shadow(&p, r, 10.0, 32.0, 0.45);
+            theme::panel(&p, r, CUT_CARD, col(MENU, 1.0), BORDER_HEAVY);
+            theme::tab(&p, r.left(), r.top());
+            theme::glyph(&p, Glyph::Warning, pos2(r.left() + pad + 8.0, r.top() + pad + 10.0), 16.0, col(WARNING, 1.0), self.icons);
+            theme::text(&p, r.left() + pad + 24.0, r.top() + pad + 10.0, Align::Min, "This PC \u{2014} Action Recommended", T_LG, true, ink(FG));
+            let mut cy = r.top() + pad + 38.0;
+            for g in galleys {
+                let h = g.size().y;
+                p.rect_filled(Rect::from_min_size(pos2(r.left() + pad + 2.0, cy + 7.0), vec2(5.0, 5.0)), CornerRadius::ZERO, col(WARNING, 1.0));
+                p.galley(pos2(r.left() + pad + 16.0, cy), g, ink(FG_SECONDARY));
+                cy += h + 8.0;
+            }
+            let buttons: Vec<(Choice, &'static str, bool, Tint)> = if warnings.heap_low {
+                vec![
+                    (Choice::FixHeap, "Raise Shader Heap", true, Tint::Secondary),
+                    (Choice::OpenPc, "Open This PC", false, Tint::Secondary),
+                    (Choice::Dismiss, "Dismiss", false, Tint::Ghost),
+                ]
+            } else {
+                vec![
+                    (Choice::OpenPc, "Open This PC", true, Tint::Secondary),
+                    (Choice::Dismiss, "Dismiss", false, Tint::Secondary),
+                ]
+            };
+            let mut right = r.right() - pad;
+            for (idx, (choice, label, primary, tint)) in buttons.into_iter().enumerate() {
+                let size = vec2(theme::measure(&p, label, T_BASE, true) + 32.0, 36.0);
+                let br = Rect::from_min_size(pos2(right - size.x, r.bottom() - pad - size.y), size);
+                right = br.left() - 10.0;
+                let id = Id::unique(("pc-warn-btn", idx));
+                let resp = ui.interact(br, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let hot = self.anim.unit(ui.ctx(), id.with("h"), resp.hovered(), 22.0);
+                let down = resp.is_pointer_button_down_on();
+                let ink = if primary { theme::play_face(&p, br, hot, down, true) } else { theme::button_face(&p, br, tint, hot, down, true) };
+                theme::text(&p, br.center().x, br.center().y, Align::Center, label, T_BASE, true, ink);
+                if resp.clicked() {
+                    chosen = Some(choice);
+                }
+            }
+        });
+        if now - self.prompted < QUESTION_KEYS {
+            self.hold_keys();
+        }
+        let key_choice = self.answer.take().map(|yes| {
+            if yes {
+                if warnings.heap_low { Choice::FixHeap } else { Choice::OpenPc }
+            } else {
+                Choice::Dismiss
+            }
+        });
+        let Some(choice) = chosen.or(key_choice) else {
+            self.prompt = Some((Ask::PcWarnings, String::new()));
+            return;
+        };
+        self.startup_warnings = None;
+        self.prompt = self.aside.take();
+        self.prompt_gone();
+        match choice {
+            Choice::FixHeap => self.l.activate(Item::Heap),
+            Choice::OpenPc => self.set_page(page("THIS PC"), now),
+            Choice::Dismiss => {}
+        }
+        ctx.request_repaint();
+    }
+
     /// (The frame rate's box has lost egui's focus to what was over it: it takes it again.)
     fn prompt_gone(&mut self) {
         if let Some((_, _, focused)) = &mut self.typing {
@@ -726,6 +865,7 @@ impl App {
         let Some((ask, mut text)) = self.prompt.take() else { return };
         let (title, line) = match ask {
             Ask::ShaderHeap => return self.question_ui(ctx, ask, now),
+            Ask::PcWarnings => return self.pc_warnings_ui(ctx, now),
             Ask::ProfileNew => ("New preset", "The new preset's name:"),
             Ask::ProfileRename => ("Rename the preset", "Its new name:"),
             Ask::OwnedDlc => (
@@ -849,6 +989,11 @@ impl App {
                     }
                 }
                 Act::ClosePopup => self.popup = None,
+                Act::OpenUrl(url) => {
+                    if !self.l.open_url(url) {
+                        self.l.set_note("Could not open link in browser.", Tone::Fixed);
+                    }
+                }
                 Act::Minimise => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
                 Act::Maximise => {
                     let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -1291,14 +1436,39 @@ impl App {
             }
         }
 
-        // The foot: which build this folder holds (version.json's name), and whose work it stands on.
-        let foot = full.bottom() - 20.0;
-        let name_y = foot - 18.0 * CREDITS.len() as f32;
-        if name_y - 18.0 > y {
-            p.rect_filled(Rect::from_min_max(pos2(rx0 + 8.0, name_y - 18.0), pos2(rx1 - 8.0, name_y - 17.0)), CornerRadius::ZERO, white(0.06));
+        // The foot: which build this folder holds (version.json's name), credits, and community links.
+        let links_y = full.bottom() - 16.0;
+        let foot = links_y - 20.0;
+        let name_y = foot - 16.0 * CREDITS.len() as f32;
+        if name_y - 16.0 > y {
+            p.rect_filled(Rect::from_min_max(pos2(rx0 + 8.0, name_y - 16.0), pos2(rx1 - 8.0, name_y - 15.0)), CornerRadius::ZERO, white(0.06));
             theme::text(p, x0 + 16.0, name_y, Align::Min, self.l.release_name(), T_SM, true, white(FG));
             for (i, line) in CREDITS.iter().rev().enumerate() {
-                theme::mono_text(p, x0 + 16.0, foot - 18.0 * i as f32, Align::Min, line, T_XS - 0.5, ink(FG_TERTIARY));
+                theme::mono_text(p, x0 + 16.0, foot - 16.0 * i as f32, Align::Min, line, T_XS - 0.5, ink(FG_TERTIARY));
+            }
+            let mut lx = x0 + 16.0;
+            for (i, &(label, url)) in COMMUNITY.iter().enumerate() {
+                if i > 0 {
+                    let sep = theme::text(p, lx, links_y, Align::Min, " \u{00b7} ", T_XS, false, ink(FG_TERTIARY));
+                    lx = sep.right();
+                }
+                let tw = theme::measure(p, label, T_XS, false);
+                let lr = Rect::from_min_max(pos2(lx, links_y - 9.0), pos2(lx + tw, links_y + 9.0));
+                let id = Id::unique(("community", i));
+                let mut hot = 0.0;
+                if let Some(resp) = self.hit(ui, None, lr.expand2(vec2(2.0, 2.0)), side, id, Sense::click()) {
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    hot = self.anim.unit(&ctx, id.with("h"), resp.hovered(), 22.0);
+                    if resp.clicked() {
+                        acts.push(Act::OpenUrl(url));
+                    }
+                    if resp.hovered() {
+                        self.want_tip(id.with("tip"), url.to_owned(), lr, 0.4);
+                    }
+                }
+                let link_ink = lerp_color(ink(FG_TERTIARY), col(ACCENT, 1.0), hot);
+                theme::text(p, lx, links_y, Align::Min, label, T_XS, false, link_ink);
+                lx += tw;
             }
         }
     }
@@ -1585,7 +1755,7 @@ impl App {
         let is_play = PAGES[page].name == "PLAY";
 
         // The page's height, and the scroll.
-        let mut content_h = HEADER_H + if is_play { HERO_H + GROUP_GAP } else { 0.0 };
+        let mut content_h = HEADER_H + if is_play { PLAY_TOP_H } else { 0.0 };
         for g in &groups {
             content_h += GROUP_TITLE + g.lines.len() as f32 * ROW_H + GROUP_GAP;
         }
@@ -1610,7 +1780,7 @@ impl App {
                     Stop::Hero => Some((HEADER_H - 12.0, HEADER_H + HERO_H)),
                     Stop::Row(_) => None,
                 };
-                let mut cy = HEADER_H + if is_play { HERO_H + GROUP_GAP } else { 0.0 };
+                let mut cy = HEADER_H + if is_play { PLAY_TOP_H } else { 0.0 };
                 for g in &groups {
                     cy += GROUP_TITLE;
                     for l in &g.lines {
@@ -1708,7 +1878,9 @@ impl App {
 
         if is_play {
             self.hero(ui, &p, Rect::from_min_size(pos2(cx0, y), vec2(col_w, HERO_H)), view, acts);
-            y += HERO_H + GROUP_GAP;
+            y += HERO_H + 14.0;
+            self.quick_presets(ui, &p, Rect::from_min_size(pos2(cx0, y), vec2(col_w, QUICK_PRESETS_H)), view, acts);
+            y += QUICK_PRESETS_H + GROUP_GAP;
         }
 
         for (g, rows) in groups.iter().zip(shown.iter()) {
@@ -1831,6 +2003,51 @@ impl App {
         let top = r.center().y - (text.size().y + 24.0) * 0.5;
         theme::text(p, tx, top + 10.0, Align::Min, &theme::fit(p, &head, T_LG, true, room), T_LG, true, white(FG));
         p.galley(pos2(tx, top + 24.0), text, sub_ink);
+    }
+
+    /// 1-click preset pills right below the hero card on the PLAY page.
+    fn quick_presets(&mut self, ui: &mut Ui, p: &Painter, r: Rect, view: Rect, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        let mut x = r.left();
+        let label_r = theme::text(p, x, r.center().y, Align::Min, "Presets", T_XS, true, ink(FG_TERTIARY));
+        x = label_r.right() + 12.0;
+        for (i, &(label, preset_idx)) in QUICK_PRESETS.iter().enumerate() {
+            let active = self.l.preset_in_use(preset_idx);
+            let w = theme::measure(p, label, T_SM, active) + 22.0;
+            if x + w > r.right() + 1.0 {
+                break;
+            }
+            let br = Rect::from_min_size(pos2(x, r.top() + 2.0), vec2(w, r.height() - 4.0));
+            let id = Id::unique(("quick-preset", i));
+            let mut hot = 0.0;
+            let mut down = false;
+            if let Some(resp) = self.hit(ui, None, br, view, id, Sense::click()) {
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                hot = self.anim.unit(&ctx, id.with("h"), resp.hovered(), 22.0);
+                down = resp.is_pointer_button_down_on();
+                if resp.clicked() && !active {
+                    acts.push(Act::Activate(Item::Preset(preset_idx)));
+                }
+                if resp.hovered() {
+                    self.want_tip(id.with("tip"), crate::presets::PRESETS[preset_idx].about.to_owned(), br, TIP_DELAY);
+                }
+            }
+            let (fill, edge, text_ink) = if active {
+                (col(ACCENT, ACCENT_SOFT), col(ACCENT, ACCENT_EDGE), col(ACCENT, 1.0))
+            } else {
+                let f = if down { col(CARD, 0.95) } else { col(FIELD, 1.0) };
+                let e = white(BORDER + (BORDER_HOT - BORDER) * hot);
+                let ti = ink(FG_SECONDARY + (FG - FG_SECONDARY) * hot);
+                (f, e, ti)
+            };
+            p.rect_filled(br, CornerRadius::ZERO, fill);
+            if !active && hot > 0.0 {
+                p.rect_filled(br, CornerRadius::ZERO, white(HOVER * hot));
+            }
+            p.rect_stroke(br, CornerRadius::ZERO, Stroke::new(1.0, edge), StrokeKind::Inside);
+            theme::text(p, br.center().x, br.center().y, Align::Center, label, T_SM, active, text_ink);
+            x += w + 8.0;
+        }
     }
 
     /// A row: its name and line at the left, its control at the right, a hairline under it (`first` and `last` in
@@ -2625,7 +2842,7 @@ impl eframe::App for App {
         // The keys are the launcher's own (`keys`): egui gets none, so none moves egui's focus, clicks by Enter or
         // zooms by its own Ctrl+Plus. While something is typed into a field it gets them all but those that end that.
         let asked = self.prompt.as_ref().map(|(ask, _)| *ask);
-        let field = asked.map_or(self.typing.is_some(), |ask| ask != Ask::ShaderHeap);
+        let field = asked.map_or(self.typing.is_some(), |ask| !matches!(ask, Ask::ShaderHeap | Ask::PcWarnings));
         // (The text a key gives comes right after the key.)
         let mut counts = true;
         let time = raw.time;
@@ -2649,7 +2866,7 @@ impl eframe::App for App {
                         _ if asked.is_none() && !field => self.keys.push((*key, modifiers.shift, modifiers.ctrl || modifiers.command)),
                         Some(_) if asked.is_some() => self.answer = end,
                         Some(_) => self.typing_done = end,
-                        None if asked == Some(Ask::ShaderHeap) => self.prompted = time.unwrap_or(self.prompted),
+                        None if matches!(asked, Some(Ask::ShaderHeap | Ask::PcWarnings)) => self.prompted = time.unwrap_or(self.prompted),
                         None => {}
                     }
                 }

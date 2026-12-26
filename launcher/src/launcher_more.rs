@@ -71,6 +71,19 @@ const OFFERED: &[(&str, &[(&str, &str)])] = &[
 /// Switches that are not the matter of a preset: where the player's things are, and what they own.
 const NOT_OF_PRESETS: [&str; 5] = ["LARP_DATA_DIR", "LARP_CACHE_DIR", crate::launcher::FIDELITY, "LARP_GAME_DIR", "LARP_OWNED"];
 
+/// Actionable "This PC" warnings checked on interactive startup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PcWarnings {
+    pub heap_low: bool,
+    pub items: Vec<String>,
+}
+
+impl PcWarnings {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// Names in a sentence, each once.
 fn listed(names: &[&str]) -> String {
     let mut all: Vec<&str> = Vec::new();
@@ -132,6 +145,49 @@ impl Launcher {
 
     fn look_at_pc(&mut self) {
         self.pc = Some(more::pc(&self.cache_dir().unwrap_or_else(|| self.paths.root.clone())));
+    }
+
+    /// Actionable "This PC" warnings (low NVIDIA shader heap, missing VC++ runtime, HAGS off, low RAM/pagefile, etc.).
+    pub fn pc_warnings(&self) -> PcWarnings {
+        let mut out = PcWarnings::default();
+        let Some(pc) = &self.pc else { return out };
+        if pc.nvidia.is_some() {
+            if let Heap::Room(room) = self.heap {
+                if !room.is_enough() {
+                    out.heap_low = true;
+                    out.items.push(format!(
+                        "NVIDIA shader heap is only {} (should be {}) \u{2014} the game can crash with so little.",
+                        heap::size(room.has).replace(' ', "\u{a0}"),
+                        heap::size(room.wants).replace(' ', "\u{a0}"),
+                    ));
+                }
+            }
+        }
+        if !pc.runtime && !self.paths.bin.join("vcruntime140.dll").is_file() {
+            out.items.push("Microsoft Visual C++ 2015\u{2013}2022 Redistributable (x64) is missing.".into());
+        }
+        if let Some(why) = self.processor() {
+            out.items.push(format!("{}.", capital(why)));
+        }
+        if (1..26_100).contains(&pc.build) {
+            out.items.push(format!("{} is below Windows 11 24H2 (build 26100).", pc.windows));
+        }
+        if pc.hags == Some(false) {
+            out.items.push("Hardware-accelerated GPU scheduling is Off (required for Frame Generation).".into());
+        }
+        if (1..15_000).contains(&pc.ram_mb) {
+            out.items.push(format!("System RAM is {:.0} GB (under 16 GB \u{2014} game may not start).", pc.ram_mb as f64 / 1024.0));
+        }
+        if (1..47_000).contains(&pc.commit_mb) {
+            out.items.push(format!(
+                "Memory + page file is {:.0} GB (48 GB+ recommended \u{2014} let Windows manage the page file).",
+                pc.commit_mb as f64 / 1024.0
+            ));
+        }
+        if pc.disk_free_gb > 0.0 && pc.disk_free_gb < 20.0 {
+            out.items.push(format!("Only {:.0} GB free on the cache drive (20 GB+ recommended).", pc.disk_free_gb));
+        }
+        out
     }
 
     /// The files' rows read again (settings.ini, env.ini, profiles, runs).
@@ -721,6 +777,7 @@ impl Launcher {
             }
             Ask::OwnedDlc => self.save_owned_dlc(text),
             Ask::ShaderHeap => self.raise_heap(),
+            Ask::PcWarnings => {}
             Ask::Switch => {
                 let (name, value) = text.trim().split_once('=').map_or((text.trim(), ""), |(n, v)| (n.trim(), v.trim()));
                 let name = name.to_ascii_uppercase();
@@ -1921,6 +1978,73 @@ mod tests {
         );
         assert!(make.contains("pc-program"), "{make}");
         assert!(play.contains("LARP_CONSOLE=series-x"), "{play}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_pc_warnings_detect_heap_and_system_issues() {
+        let root = package("pc-warnings");
+        let mut l = launcher(&root);
+        // No PC info -> no warnings.
+        assert!(l.pc_warnings().is_empty());
+        // Healthy PC with enough shader heap -> no warnings.
+        l.pc = Some(more::Pc {
+            nvidia: Some(16 << 30),
+            vram_mb: 16 << 10,
+            ram_mb: 32 << 10,
+            commit_mb: 64 << 10,
+            disk_free_gb: 120.0,
+            avx2: true,
+            build: 26_100,
+            hags: Some(true),
+            runtime: true,
+            ..Default::default()
+        });
+        l.heap = Heap::Room(heap::Room { has: 2 << 30, wants: 2 << 30 });
+        assert!(l.pc_warnings().is_empty());
+        // Low shader heap, HAGS off, missing VC++ runtime, low commit -> all reported with heap_low = true.
+        l.heap = Heap::Room(heap::Room { has: 512 << 20, wants: 2 << 30 });
+        let pc = l.pc.as_mut().unwrap();
+        pc.hags = Some(false);
+        pc.runtime = false;
+        pc.commit_mb = 32 << 10;
+        let w = l.pc_warnings();
+        assert!(w.heap_low);
+        assert_eq!(w.items.len(), 4, "{:?}", w.items);
+        assert!(w.items[0].contains("shader heap"));
+        assert!(w.items.iter().any(|s| s.contains("Visual C++")));
+        assert!(w.items.iter().any(|s| s.contains("GPU scheduling")));
+        assert!(w.items.iter().any(|s| s.contains("page file")));
+        // Once heap is raised, heap_low clears.
+        l.heap = Heap::Room(heap::Room { has: 2 << 30, wants: 2 << 30 });
+        assert!(!l.pc_warnings().heap_low);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_shaders_row_and_activation() {
+        let root = package("build-shaders-row");
+        let game = playable(&root);
+        let shadermaker = root.join("bin").join("shadermaker.exe");
+        write(&shadermaker, "shadermaker");
+        let pack = root.join("bin").join("render.pack");
+        let mut l = launcher(&root);
+        // When render.pack exists, row shows Ready + size and button is Rebuild.
+        let row = l.row(Item::BuildShaders);
+        assert_eq!(row.label, "Native shaders");
+        assert!(row.value.starts_with("Ready ("), "{}", row.value);
+        assert!(matches!(row.control, Control::Action("Rebuild")));
+        assert!(!row.fixed);
+        // Clicking Rebuild spawns shadermaker.exe even when render.pack already exists.
+        l.activate(Item::BuildShaders);
+        assert_eq!(l.spawned.len(), 1, "{:?}", l.spawned);
+        assert!(l.spawned[0].contains("shadermaker.exe make") && l.spawned[0].contains(&game.display().to_string()), "{:?}", l.spawned);
+        // When render.pack is missing, row flags it as Missing with Build Native Shaders button.
+        std::fs::remove_file(&pack).unwrap();
+        let row = l.row(Item::BuildShaders);
+        assert_eq!(row.value, "Missing");
+        assert!(matches!(row.control, Control::Action("Build Native Shaders")));
+        assert!(row.fixed);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

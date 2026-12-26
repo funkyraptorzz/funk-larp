@@ -73,6 +73,14 @@ pub fn open(path: &Path) -> bool {
     r.0 as isize > 32
 }
 
+/// Opens a web URL in the default browser.
+pub fn open_url(url: &str) -> bool {
+    let r = unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    r.0 as isize > 32
+}
+
 /// A program to start, without a console: what it writes goes into `log`, from the file's beginning.
 #[derive(Clone, Debug)]
 pub struct Start {

@@ -112,6 +112,8 @@ pub enum Item {
     Pc(u8),
     /// The room that NVIDIA's driver keeps for the game's shaders: raised, if it is too little.
     Heap,
+    /// Builds or rebuilds native PC shaders (`bin\render.pack`) via `bin\shadermaker.exe`.
+    BuildShaders,
     /// Everything the engine is known to draw with is compiled now, or no more of it.
     CompileAll,
     CacheOpen,
@@ -206,6 +208,7 @@ pub const PAGES: [Page; 13] = [
         blurb: "Start the game with the settings of these pages.",
         groups: &[
             ("Start", &[Item::PlayX, Item::PlayS]),
+            ("Shaders", &[Item::BuildShaders, Item::CompileAll]),
             ("What the game needs", &[Item::Need(0), Item::Need(1), Item::Need(2)]),
             ("At the start", &[Item::SkipIntro]),
             ("Logs", &[Item::Log, Item::Logs, Item::ZipLogs]),
@@ -269,7 +272,7 @@ pub const PAGES: [Page; 13] = [
             ("Memory", &[x("stream_budget"), g("texture_detail")]),
             ("World", &[g("draw_scale"), g("crowd_density"), g("traffic_density")]),
             ("Processor", &[x("priority"), x("recording_threads"), x("storage_workers"), g("async_compute")]),
-            ("Compiled programs", &[Item::CompileAll, Item::CacheOpen, Item::CacheClear]),
+            ("Compiled programs", &[Item::CacheOpen, Item::CacheClear]),
         ],
     },
     Page {
@@ -362,6 +365,8 @@ pub enum Ask {
     OwnedDlc,
     /// Yes or no, with nothing to type: whether the driver's room for shaders is to be raised.
     ShaderHeap,
+    /// Startup modal summarizing actionable "This PC" warnings with 1-click fix.
+    PcWarnings,
 }
 
 /// The keys shown as a stepped slider: ordered values a drag along a track suits.
@@ -686,6 +691,42 @@ fn how_far(log: &str) -> Option<String> {
     Some(format!("{made}, {} %", part.trim()))
 }
 
+/// How far `shadermaker.exe` is, by its last progress line (e.g. "1234 of 25905 programs (5%)").
+pub(crate) fn shader_how_far(log: &str) -> Option<String> {
+    for raw in log.split(['\r', '\n']).rev() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(of_pos) = line.find(" of ") {
+            if line[of_pos..].contains("programs") && line[of_pos..].contains('%') {
+                let start = line[..of_pos]
+                    .rfind(|c: char| !c.is_ascii_digit())
+                    .map_or(0, |i| i + 1);
+                let end = line[of_pos..]
+                    .find(')')
+                    .map_or(line.len(), |i| of_pos + i + 1);
+                let slice = line[start..end].trim();
+                if !slice.is_empty() {
+                    return Some(slice.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Human-readable file size ("1.42 GB", "842.5 MB", "64 KB").
+pub(crate) fn format_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
 /// What a first start says it copied from Fidelity: from where, and what.
 fn taken_over(log: &str) -> Option<(String, String)> {
     let said = log.lines().find_map(|line| Some(line.split_once("Fidelity kept the player's things in ")?.1))?;
@@ -823,6 +864,15 @@ impl Launcher {
         sys::open(p)
     }
 
+    /// Opens a web URL in the default browser, unless in a test mode.
+    pub fn open_url(&mut self, url: &str) -> bool {
+        if !self.may_spawn() {
+            self.spawned.push(format!("url {url}"));
+            return true;
+        }
+        sys::open_url(url)
+    }
+
     // ---- what there is to start -----------------------------------------------------------------------------------
 
     /// The game's own folder of the player's: saves, settings.ini, storage.
@@ -843,7 +893,10 @@ impl Launcher {
     /// What is done for the game now, if anything is.
     pub fn doing(&self) -> Option<String> {
         Some(match self.job?.0 {
-            Job::Shaders => "Building shaders (bin\\render.pack) from your copy of the game".into(),
+            Job::Shaders => format!(
+                "Building native shaders{}",
+                self.progress.as_ref().map_or(String::new(), |(_, far)| format!(": {far}"))
+            ),
             Job::Make => "The game's PC program is made from your copy of the game".into(),
             Job::Settle => "Your saves, settings and keys are looked for; a window may ask about them".into(),
             Job::Heap => "NVIDIA's shader heap: waiting for your answer".into(),
@@ -1409,6 +1462,13 @@ impl Launcher {
                 self.progress = Some((Instant::now(), far));
             }
         }
+        if let Some((Job::Shaders, _)) = self.job {
+            if self.progress.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1)) {
+                let far = shader_how_far(&more::end_of(&self.data_dir().join("shadermaker.log"), 32 << 10))
+                    .unwrap_or_else(|| "starting\u{2026}".into());
+                self.progress = Some((Instant::now(), far));
+            }
+        }
     }
 
     fn game_ended(&mut self, code: u32) {
@@ -1430,9 +1490,15 @@ impl Launcher {
         match job {
             Job::Heap => self.heap_ended(code),
             Job::Shaders => {
+                self.progress = None;
+                if code == sys::STOPPED {
+                    self.then = None;
+                    self.set_note("Stopped building native shaders.", Tone::Dim);
+                    return;
+                }
                 let log = more::end_of(&self.data_dir().join("shadermaker.log"), 16 << 10);
                 if code == 0 && self.pack().is_file() {
-                    self.set_note("Shaders (bin\\render.pack) are ready.", Tone::Now);
+                    self.set_note("Native shaders (bin\\render.pack) are ready.", Tone::Now);
                     self.go_on();
                     return;
                 }
@@ -1501,6 +1567,39 @@ impl Launcher {
                 }
             }
         }
+    }
+
+    /// Builds or rebuilds `bin\render.pack` via `bin\shadermaker.exe`; or stops it while running.
+    fn build_shaders(&mut self) {
+        if let Some((Job::Shaders, process)) = self.job {
+            if !sys::stop(process) {
+                self.set_note("It could not be stopped.", Tone::Fixed);
+            }
+            return;
+        }
+        if self.somebody_plays() {
+            self.set_note("The game is running: close it before building native shaders.", Tone::Fixed);
+            return;
+        }
+        if self.job.is_some() {
+            self.set_note("Another task is already running: wait for it to finish.", Tone::Fixed);
+            return;
+        }
+        if !self.paths.shadermaker.is_file() {
+            self.set_note("bin\\shadermaker.exe is missing: unpack the download or run SETUP.cmd.", Tone::Fixed);
+            return;
+        }
+        let game = match self.game() {
+            Ok(g) => g,
+            Err(why) => {
+                self.set_note(capital(&why), Tone::Fixed);
+                return;
+            }
+        };
+        if !self.writable() {
+            return;
+        }
+        self.begin(Job::Shaders, &game, None);
     }
 
     /// Everything the engine is known to draw with is compiled now; or, while that goes on, it is stopped.
@@ -1981,6 +2080,7 @@ impl Launcher {
             Item::ZipLogs => self.zip_logs(),
             Item::EnvIni => self.open_env(),
             Item::Preset(i) => self.apply_preset(i),
+            Item::BuildShaders => self.build_shaders(),
             Item::CompileAll => self.compile_all(),
             Item::Log => {
                 if !self.paths.log.is_file() {
@@ -2151,10 +2251,57 @@ impl Launcher {
                 false,
                 "logs\\play.log".into(),
             ),
+            Item::BuildShaders => {
+                let running = matches!(self.job, Some((Job::Shaders, _)));
+                let pack = self.pack();
+                let size = std::fs::metadata(&pack).ok().filter(|m| m.is_file()).map(|m| m.len());
+                let (button, value, effect, tone, fixed) = if running {
+                    (
+                        "Stop",
+                        self.progress.as_ref().map_or_else(|| "Building\u{2026}".into(), |(_, far)| far.clone()),
+                        "Building bin\\render.pack via bin\\shadermaker.exe\u{2026}".into(),
+                        Tone::Now,
+                        false,
+                    )
+                } else if let Some(bytes) = size {
+                    (
+                        "Rebuild",
+                        format!("Ready ({})", format_size(bytes)),
+                        "bin\\render.pack is ready. Click Rebuild after a game or shader update.".into(),
+                        Tone::Now,
+                        false,
+                    )
+                } else if self.paths.shadermaker.is_file() {
+                    (
+                        "Build Native Shaders",
+                        "Missing".into(),
+                        "bin\\render.pack is missing. Click to build native shaders from your copy of the game.".into(),
+                        Tone::Fixed,
+                        true,
+                    )
+                } else {
+                    (
+                        "Build Native Shaders",
+                        "Missing".into(),
+                        "bin\\render.pack and bin\\shadermaker.exe are missing: run SETUP.cmd.".into(),
+                        Tone::Fixed,
+                        true,
+                    )
+                };
+                action(
+                    "Native shaders",
+                    button,
+                    "Builds native PC shaders (bin\\render.pack) from your copy of the game using bin\\shadermaker.exe. Required before playing; can be rebuilt at any time. Log: launcher-data\\shadermaker.log.".into(),
+                    effect,
+                    tone,
+                    fixed,
+                    value,
+                )
+            }
             Item::CompileAll => {
                 let running = matches!(self.job, Some((Job::Compile, _)));
                 action(
-                    "Compile everything now",
+                    "Pre-compile pipelines",
                     if running { "Stop" } else { "Compile" },
                     "Compiles every pipeline the engine is known to draw with, on all threads, before you play. The game's first start does that too, for what it needs most; this is for all of it, and takes long. It can be stopped at any time and goes on where it was. A new driver or a new version starts it anew. The log is logs\\compile.log.".into(),
                     if running { "The game cannot be played meanwhile.".into() } else { "Long, once: fewer hitches while playing.".into() },
@@ -2281,6 +2428,14 @@ mod tests {
         assert_eq!(taken_over("INFO Fidelity kept the player's things in E:\\x; copied from there: nothing\n"), Some(("E:\\x".into(), String::new())));
         assert_eq!(json_field("{\"name\": \"Hustler 3\", \"cpu\":\"avx2\"}", "cpu").as_deref(), Some("avx2"));
         assert_eq!((capital("no game chosen"), capital("bin\\render.pack is missing")), ("No game chosen".into(), "bin\\render.pack is missing".into()));
+        assert_eq!(
+            shader_how_far("starting\r1200 of 25905 programs (4%)\r14500 of 25905 programs (56%)").as_deref(),
+            Some("14500 of 25905 programs (56%)")
+        );
+        assert_eq!(shader_how_far("no progress yet"), None);
+        assert_eq!(format_size(512), "1 KB");
+        assert_eq!(format_size(500 << 20), "500.0 MB");
+        assert_eq!(format_size(2 << 30), "2.00 GB");
     }
 
     /// A look at the driver that began before the heap was raised says nothing any more, whether it has ended by then or not.
