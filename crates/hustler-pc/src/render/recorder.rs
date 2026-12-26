@@ -611,8 +611,11 @@ pub(crate) struct Recorder {
     skin: Option<rr::skin::Run>,
     /// Runs of views put together in this list, with their raw views' shifts: by run and the tables' stamps.
     runs: Map<(usize, [u64; 4]), (u32, u32)>,
+    /// `Views::persistent_gen()` when `runs` was populated; clears `runs` if any persistent slot changes mid-list.
+    runs_gen: u64,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
-    copies: Map<Box<[u32]>, u32>,
+    /// Descriptor-ring runs already copied this frame: `(slot | (slot_gen << 32))` -> ring start.
+    copies: Map<Box<[u64]>, u32>,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
     /// The frame in which the piece and the block of the ring were taken.
@@ -691,6 +694,7 @@ impl Recorder {
             radar: false,
             skin: None,
             runs: Map::default(),
+            runs_gen: 0,
             copies: Map::default(),
             went: 0,
             frame: 0,
@@ -2372,6 +2376,11 @@ impl Recorder {
             }
             let stamps = [0, 1, 2, 3].map(|i| self.tables[n][i].stamp);
             let key = (std::ptr::from_ref(run) as usize, stamps);
+            let pgen = r.views.persistent_gen();
+            if self.runs_gen != pgen {
+                self.runs.clear();
+                self.runs_gen = pgen;
+            }
             if let Some(&known) = self.runs.get(&key) {
                 self.tally.runs_kept += 1;
                 return known;
@@ -2379,12 +2388,15 @@ impl Recorder {
             /// Nearly all runs are shorter: those take no memory of the heap's.
             const SHORT: usize = 64;
             let (mut few, mut many);
-            let from: &mut [u32] = if run.count as usize <= SHORT {
+            let (mut few_k, mut many_k);
+            let (from, copy_key): (&mut [u32], &mut [u64]) = if run.count as usize <= SHORT {
                 few = [NULL; SHORT];
-                &mut few[..run.count as usize]
+                few_k = [u64::from(NULL); SHORT];
+                (&mut few[..run.count as usize], &mut few_k[..run.count as usize])
             } else {
                 many = vec![NULL; run.count as usize];
-                &mut many
+                many_k = vec![u64::from(NULL); run.count as usize];
+                (&mut many, &mut many_k)
             };
             let mut shifts = 0;
             for (place, v) in &run.views {
@@ -2401,6 +2413,7 @@ impl Recorder {
                 }
                 if let Some(f) = from.get_mut(*place as usize) {
                     *f = slot;
+                    copy_key[*place as usize] = u64::from(slot) | (u64::from(r.views.slot_gen(slot)) << 32);
                 }
                 shifts |= shift(v, slot);
             }
@@ -2409,7 +2422,7 @@ impl Recorder {
                 self.runs.insert(key, (from[0], shifts));
                 return (from[0], shifts);
             }
-            if let Some(&first) = self.copies.get(&*from) {
+            if let Some(&first) = self.copies.get(&*copy_key) {
                 self.tally.runs_again += 1;
                 self.runs.insert(key, (first, shifts));
                 return (first, shifts);
@@ -2423,7 +2436,7 @@ impl Recorder {
                 at += same;
             }
             self.tally.runs += 1;
-            self.copies.insert((&*from).into(), first);
+            self.copies.insert((&*copy_key).into(), first);
             self.runs.insert(key, (first, shifts));
             (first, shifts)
         }

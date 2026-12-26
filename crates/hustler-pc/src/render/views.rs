@@ -427,6 +427,10 @@ pub(crate) struct Views {
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
+    /// Generation of each persistent slot's live descriptor, bumped on every write (`says`).
+    gen_of: Box<[AtomicU32]>,
+    /// Global counter bumped whenever any persistent slot (`< TITLE`) is rewritten.
+    persistent_gen: AtomicU64,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
@@ -487,6 +491,8 @@ impl Views {
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
+            gen_of: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
+            persistent_gen: AtomicU64::new(0),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             old: Mutex::new(VecDeque::new()),
@@ -641,8 +647,22 @@ impl Views {
         // (No program takes a structure's mark from a word.)
         self.shift_of[at].store((shift % 16 / 4) as u8, Release);
         if slot < TITLE {
+            self.gen_of[at].fetch_add(1, Release);
+            self.persistent_gen.fetch_add(1, Release);
             self.tell(slot);
         }
+    }
+
+    /// Generation of persistent slot `slot` (0 for non-persistent slots).
+    #[inline]
+    pub(crate) fn slot_gen(&self, slot: u32) -> u32 {
+        self.gen_of.get(slot as usize).map_or(0, |g| g.load(Acquire))
+    }
+
+    /// Monotonic counter bumped whenever any persistent slot (`< TITLE`) is rewritten.
+    #[inline]
+    pub(crate) fn persistent_gen(&self) -> u64 {
+        self.persistent_gen.load(Acquire)
     }
 
     /// Writes the words with which tables name the view of persistent place `place`. (Whoever does so has [`Places::making`] of it.)
