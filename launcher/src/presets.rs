@@ -17,8 +17,8 @@ pub const FULL: usize = 6;
 
 pub const PRESETS: &[Preset] = &[
     Preset {
-        name: "FUNK 3",
-        about: "The Series X picture with every FUNK 3 fix enabled. For 16 GB cards and up.",
+        name: "Series X",
+        about: "Stock Xbox Series X picture with all engine fixes enabled. For 16 GB cards and up.",
         series_s: false,
         options: &[],
         game: &[],
@@ -70,13 +70,24 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "PS5 Pro",
-        about: "Series X picture with DLSS Ray Reconstruction, High lamp shadow maps and Low ray-traced lamp shadows.",
+        about: "Enhanced GI, Full reflections, Ultra BVH, DLSS Quality + Ray Reconstruction, High lamp/soft shadows, and unclamped volumetrics (12-16 GB+).",
         series_s: false,
         options: &[],
         game: &[
             ("ray_reconstruction", "on"),
+            ("global_illumination_quality", "higher"),
+            ("reflection_quality", "full"),
+            ("bvh_quality", "ultra"),
+            ("lighting_quality", "full"),
             ("local_shadow_quality", "high"),
+            ("shadow_soft_shadows", "high"),
+            ("directional_screen_space_shadow_quality", "1"),
+            ("rt_directional_shadows", "low"),
             ("rt_local_shadows", "low"),
+            ("volumetrics_raymarch_quality", "high"),
+            ("volumetrics_lighting_quality", "high"),
+            ("water_lighting_quality", "full"),
+            ("hair_simulation_quality", "high"),
         ],
     },
     Preset {
@@ -129,9 +140,10 @@ pub const OPTIONS: &[&str] = &["stream_budget"];
 /// settings.ini's keys a preset sets.
 pub const GAME: &[&str] = &[
     "ray_reconstruction", "global_illumination_quality", "reflection_quality", "bvh_quality", "ambient_lighting_quality",
-    "rt_directional_shadows", "rt_local_shadows", "directional_shadow_quality", "local_shadow_quality",
-    "directional_screen_space_shadow_quality", "volumetrics_raymarch_quality", "volumetrics_lighting_quality",
-    "texture_detail", "upscaler_mode",
+    "lighting_quality", "rt_directional_shadows", "rt_local_shadows", "directional_shadow_quality", "local_shadow_quality",
+    "shadow_soft_shadows", "directional_screen_space_shadow_quality", "volumetrics_raymarch_quality",
+    "volumetrics_lighting_quality", "water_lighting_quality",
+    "hair_simulation_quality", "texture_detail", "upscaler_mode",
 ];
 
 /// The preset for a card with `vram_mb` of its own memory; none when it is not known.
@@ -139,7 +151,7 @@ pub fn for_card(vram_mb: u64) -> Option<usize> {
     // (a 16 GB card says a little under 16 GiB)
     let name = match vram_mb {
         0 => return None,
-        15_000.. => "FUNK 3",
+        15_000.. => "Series X",
         11_000.. => "12 GB card",
         7_500.. => "8 GB card",
         _ => "6 GB card (low-end)",
@@ -170,8 +182,8 @@ mod tests {
             assert!(crate::game::ROWS.iter().any(|r| r.key == *k), "{k} has no row");
             assert!(PRESETS.iter().any(|p| p.game.iter().any(|g| g.0 == *k)), "{k}: no preset names it");
         }
-        assert_eq!(for_card(24_564).map(|i| PRESETS[i].name), Some("FUNK 3"));
-        assert_eq!(for_card(16_303).map(|i| PRESETS[i].name), Some("FUNK 3"));
+        assert_eq!(for_card(24_564).map(|i| PRESETS[i].name), Some("Series X"));
+        assert_eq!(for_card(16_303).map(|i| PRESETS[i].name), Some("Series X"));
         assert_eq!(for_card(12_282).map(|i| PRESETS[i].name), Some("12 GB card"));
         assert_eq!(for_card(10_240).map(|i| PRESETS[i].name), Some("8 GB card"));
         assert_eq!(for_card(8_188).map(|i| PRESETS[i].name), Some("8 GB card"));

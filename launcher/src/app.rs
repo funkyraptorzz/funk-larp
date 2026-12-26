@@ -77,8 +77,8 @@ const GROUP_TITLE: f32 = 30.0;
 const GROUP_GAP: f32 = 28.0;
 
 const QUICK_PRESETS: [(&str, usize); 4] = [
-    ("FUNK 3 (16 GB+)", 0),
     ("PS5 Pro", 5),
+    ("Series X", 0),
     ("8 GB VRAM", 7),
     ("Performance", 4),
 ];
