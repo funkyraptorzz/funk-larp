@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 use super::ahead::{Drawn, Wanted};
 use super::card;
@@ -119,10 +120,27 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
-    // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
-    // starts, and draws into atlases when something appears.
-    let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    // Compute dispatches (one-shot lighting tables) and depthless draws (atlases/UI) always wait;
+    // 3D depth-tested world geometry draws skip for a frame while building at NOW priority so
+    // entering new areas never stalls the render thread for 20-95 ms.
+    // LARP_PC_RENDER_WAIT=1 forces waiting on all draws; LARP_PC_RENDER_WAIT=0 skips all.
+    let wait_env = std::env::var("LARP_PC_RENDER_WAIT").unwrap_or_default();
+    let (wait, skip_world) = match wait_env.trim() {
+        "0" => (Duration::ZERO, true),
+        "1" => (WAIT, false),
+        _ => (WAIT, true),
+    };
+    tracing::info!(
+        "PC renderer: pipeline wait policy: {}",
+        if wait.is_zero() {
+            "skip all"
+        } else if skip_world {
+            "skip world geometry (wait compute/atlas)"
+        } else {
+            "wait all"
+        }
+    );
+    let programs = Programs::new(pipelines, Box::new(device::described), wait).skip_world_draws(skip_world).noted_in(drawn);
     super::clock::start(&device);
     {
         let space = space.clone();
@@ -196,8 +214,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-building".into(), Box::new(move || building::turns(&mut || r.programs.waits())))?;
     }
     {
-        let (r, own) = (r.clone(), prepare::own_list(places));
+        let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));
         let ahead = move || {
+            // SAFETY: this thread's own priority; background pre-warming never preempts game threads.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             let wait = r.programs.ahead(&before);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
@@ -206,6 +226,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+            }
+            let extra = r.programs.ahead_extra(before.len(), &lists, &before);
+            if extra > 0 {
+                tracing::info!("PC renderer: {extra} Tier-1 pipelines queued ahead into unused cache headroom");
             }
             r.programs.later(wait, FOR_FIDELITY);
         };

@@ -53,6 +53,9 @@ pub(crate) struct Programs {
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
+    /// Skip 3D depth-tested world geometry draws for a frame while their PSO builds at NOW priority
+    /// (compute dispatches and depthless atlas/UI draws still wait synchronously).
+    skip_world_draws: bool,
     /// The list of what is drawn with, for the next start.
     drawn: Option<Drawn>,
     pub(crate) counts: Counts,
@@ -114,7 +117,21 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs {
+            pipelines,
+            describe,
+            by_object: RwLock::default(),
+            wait,
+            skip_world_draws: false,
+            drawn: None,
+            counts: Counts::default(),
+            failed: Mutex::default(),
+        }
+    }
+
+    /// Whether 3D depth-tested world geometry draws skip for a frame instead of blocking on PSO creation.
+    pub(crate) fn skip_world_draws(self, skip: bool) -> Programs {
+        Programs { skip_world_draws: skip, ..self }
     }
 
     /// Writes down from now on what is drawn with.
@@ -128,6 +145,34 @@ impl Programs {
         let (wait, now): (Vec<_>, Vec<_>) = before.iter().take(self.pipelines.most() * 3 / 4).partition(|(of, _)| self.pipelines.awaits(of));
         now.into_iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
         wait
+    }
+
+    /// Pre-warms Tier-1 pipelines (combinations whose shaders were all seen in `before`) into any remaining
+    /// headroom of the live PSO cache (`most * 3 / 4`), so entering new areas hits already-warm states.
+    pub(crate) fn ahead_extra(&self, already: usize, lists: &[std::path::PathBuf], before: &[Wanted]) -> usize {
+        let budget = (self.pipelines.most() * 3 / 4).saturating_sub(already);
+        if budget == 0 || before.is_empty() {
+            return 0;
+        }
+        let all: Vec<Pipeline> = lists.iter().filter_map(|p| created::pipelines(p).ok()).flatten().collect();
+        if all.is_empty() {
+            return 0;
+        }
+        let mut queued = 0;
+        for (tier, (of, quad)) in super::ahead::in_order(all, before.to_vec()) {
+            if tier != 1 {
+                continue;
+            }
+            if self.pipelines.awaits(&of) {
+                continue;
+            }
+            drop(self.pipelines.prepare(&of, quad));
+            queued += 1;
+            if queued >= budget {
+                break;
+            }
+        }
+        queued
     }
 
     /// Makes those too, as their programs come, for as long as `most`: some the engine may not make in this run at all.
@@ -217,6 +262,11 @@ impl Programs {
             return None;
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
+        if self.skip_world_draws && is_world_geometry(&p.of) {
+            let _ = self.pipelines.get(&p.of, quad);
+            self.counts.late.fetch_add(1, Relaxed);
+            return None;
+        }
         let began = Instant::now();
         let there = self.counts.while_it_stands(|| {
             let _ = self.pipelines.get(&p.of, quad);
@@ -283,5 +333,47 @@ impl Programs {
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)
         )
+    }
+}
+
+/// True for 3D depth-tested world geometry draws (G-buffer, depth prepass, shadow cascades, transparent world),
+/// which are redrawn every frame while visible. False for compute dispatches (one-shot lighting tables) and
+/// depthless draws (atlases, LUTs, UI).
+fn is_world_geometry(of: &Pipeline) -> bool {
+    of.compute.is_none() && of.graphics.as_ref().is_some_and(|g| g.depth_format.0 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::desc::Graphics;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    fn gfx(depth_format: i32) -> Graphics {
+        Graphics {
+            blend: D3D12_BLEND_DESC::default(),
+            sample_mask: u32::MAX,
+            rasterizer: D3D12_RASTERIZER_DESC::default(),
+            depth: D3D12_DEPTH_STENCIL_DESC1::default(),
+            inputs: Vec::new(),
+            strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            topology: 0,
+            targets: D3D12_RT_FORMAT_ARRAY::default(),
+            depth_format: DXGI_FORMAT(depth_format),
+            samples: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        }
+    }
+
+    #[test]
+    fn world_geometry_skips_only_depth_tested_graphics() {
+        let compute = Pipeline { compute: Some(1), mesh: None, vertex: None, pixel: None, graphics: None };
+        assert!(!is_world_geometry(&compute));
+
+        let depthless = Pipeline { compute: None, mesh: None, vertex: Some(1), pixel: Some(2), graphics: Some(gfx(0)) };
+        assert!(!is_world_geometry(&depthless));
+
+        let world = Pipeline { compute: None, mesh: Some(1), vertex: None, pixel: Some(2), graphics: Some(gfx(20)) };
+        assert!(is_world_geometry(&world));
     }
 }

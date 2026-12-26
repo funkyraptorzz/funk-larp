@@ -398,7 +398,7 @@ impl Pipelines {
             pack,
             compiled,
             finished: OnceLock::new(),
-            most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            most_ahead: if threads > 2 { (threads - 2).min(4) } else { usize::MAX },
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
