@@ -224,7 +224,9 @@ impl Buffers {
                     true
                 }
                 Ok(false) => {
-                    self.counts.beside.fetch_add(1, Relaxed);
+                    if self.counts.beside.fetch_add(1, Relaxed) < 16 {
+                        tracing::info!("PC renderer: coherent buffer lies beside card memory, falling back to copies: {s:x?}");
+                    }
                     false
                 }
                 Err(why) => {

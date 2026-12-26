@@ -207,16 +207,28 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
         let find: unsafe extern "C" fn(Handle, *mut u16, *mut Handle, *mut Program) -> i32 = driver.get(0xeee5_66b2)?;
         good(load(all), "NvAPI_DRS_LoadSettings")?;
         let mut profile: Handle = std::ptr::null_mut();
-        let found = find(all, whole.as_mut_ptr(), &mut profile, &mut *empty::<Program>());
-        let new = found == NO_SUCH_PROGRAM;
+        let mut found_program = empty::<Program>();
+        let found = find(all, whole.as_mut_ptr(), &mut profile, &mut *found_program);
+        let mut new = found == NO_SUCH_PROGRAM;
+        let mut legacy_hustler = false;
         let before = if new {
             // (If nobody can say it, it is as if nobody had changed it, which is so for nearly everybody.)
             said_of_all(driver, all).unwrap_or(0)
         } else {
             good(found, "NvAPI_DRS_FindApplicationByName")?;
+            // Check if this exe is still attached to an old "Hustler" profile (causes ShadowPlay to save under Videos\NVIDIA\Hustler\).
+            if let Ok(get_info) = driver.get::<unsafe extern "C" fn(Handle, Handle, *mut Profile) -> i32>(0x61cd_6fd6) {
+                let mut info = empty::<Profile>();
+                if get_info(all, profile, &mut *info) == 0 {
+                    let end = info.name.iter().position(|&c| c == 0).unwrap_or(info.name.len());
+                    if String::from_utf16_lossy(&info.name[..end]).eq_ignore_ascii_case("Hustler") {
+                        legacy_hustler = true;
+                    }
+                }
+            }
             said(driver, all, profile)?
         };
-        if before >= bytes {
+        if before >= bytes && (!legacy_hustler || bytes == 0) {
             return Ok((before, before));
         }
         let save: unsafe extern "C" fn(Handle) -> i32 = driver.get(0xfcbc_7e14)?;
@@ -224,6 +236,12 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
         let new_profile: unsafe extern "C" fn(Handle, *mut Profile, *mut Handle) -> i32 = driver.get(0xcc17_6068)?;
         let new_program: unsafe extern "C" fn(Handle, Handle, *mut Program) -> i32 = driver.get(0x4347_a9de)?;
         let write: unsafe extern "C" fn(Handle, Handle, *mut Setting) -> i32 = driver.get(0x577d_d202)?;
+        if legacy_hustler {
+            let del_program: unsafe extern "C" fn(Handle, Handle, *mut u16) -> i32 = driver.get(0x2c69_4bc6)?;
+            good(del_program(all, profile, found_program.name.as_mut_ptr()), "NvAPI_DRS_DeleteApplication")?;
+            profile = std::ptr::null_mut();
+            new = true;
+        }
         if new {
             let mut ours = text(PROFILE).ok_or("a name")?;
             let there = by_name(all, ours.as_mut_ptr(), &mut profile);
@@ -238,11 +256,12 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text,
             program.name = name;
             good(new_program(all, profile, &mut *program), "NvAPI_DRS_CreateApplication")?;
         }
+        let target = before.max(bytes);
         let mut setting = empty::<Setting>();
-        (setting.id, setting.value[0]) = (SETTING, bytes);
+        (setting.id, setting.value[0]) = (SETTING, target);
         good(write(all, profile, &mut *setting), "NvAPI_DRS_SetSetting")?;
         good(save(all), "NvAPI_DRS_SaveSettings")?;
-        Ok((before, bytes))
+        Ok((before, target))
     }
 }
 

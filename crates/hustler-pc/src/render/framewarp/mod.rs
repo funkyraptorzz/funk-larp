@@ -326,7 +326,7 @@ pub fn set_mode(mode: Mode) {
             LAST_AGE_MS_X10.store(0, Ordering::Relaxed);
             LAST_WARP_DEG_X100.store(0, Ordering::Relaxed);
             CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            *GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 }
@@ -1808,18 +1808,60 @@ impl FrameWarpEngine {
 }
 
 static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
-static GENERATION_FIELD: Mutex<Option<field::Field>> = Mutex::new(None);
+
+/// Ring of DLSS-G bidirectional distortion fields so frame N+1 never overwrites
+/// a texture that Streamline's async/OF queues are still reading for frame N.
+struct FieldRing {
+    slots: [Option<field::Field>; 6],
+    next: usize,
+    any: bool,
+}
+
+impl FieldRing {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; 6],
+            next: 0,
+            any: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [const { None }; 6];
+        self.next = 0;
+        self.any = false;
+    }
+}
+
+static GENERATION_FIELD: Mutex<FieldRing> = Mutex::new(FieldRing::new());
 
 /// Releases resolution-dependent Frame Warp textures before swapchain resize.
 pub(crate) fn before_resize() {
     clear_field_refused();
     CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *DEPTH_RING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if let Some(engine) = ENGINE.get()
         && let Ok(mut eng) = engine.lock()
     {
         eng.before_resize();
+    }
+}
+
+/// Restores a warped picture returned by [`present_warp`] from
+/// `PIXEL_SHADER_RESOURCE` back to `COMMON` after `Screen::show` finishes
+/// sampling it.
+pub(crate) fn finish_present_warp(list: &ID3D12GraphicsCommandList7, warped_picture: Option<&ID3D12Resource>) {
+    let Some(res) = warped_picture else { return };
+    if let Ok(base_list) = list.cast::<ID3D12GraphicsCommandList>() {
+        // SAFETY: `warped_picture` was transitioned to PIXEL_SHADER_RESOURCE by `record_warp`.
+        unsafe {
+            base_list.ResourceBarrier(&[transition(
+                res,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
     }
 }
 
@@ -1891,30 +1933,48 @@ pub(crate) fn present_warp(
         record_warp(device, queue, &base_list, picture, out_size, color_fmt, inp, p, &mut work)
     });
 
-    let mut field_slot = GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut field_ring = GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner());
     let (mut recorded, mut field_failed) = (false, false);
+    let mut field = None;
     if path == Some(WarpPath::RotationField)
-        && (target.is_some() || field_slot.is_some())
+        && (target.is_some() || field_ring.any)
         && let Some(inp) = &inputs
     {
-        match field::Field::ensure(&mut field_slot, device, out_size) {
+        let idx = field_ring.next % field_ring.slots.len();
+        field_ring.next = field_ring.next.wrapping_add(1);
+        match field::Field::ensure(&mut field_ring.slots[idx], device, out_size) {
             Ok(()) => {
-                recorded = field_slot
+                recorded = field_ring.slots[idx]
                     .as_ref()
                     .is_some_and(|f| f.record(&base_list, &inp.view, &target.unwrap_or(inp.view), inp.mvec_scale));
+                if recorded {
+                    field_ring.any = true;
+                    field = field_ring.slots[idx].clone();
+                }
             }
             Err(error) => tracing::warn!(%error, "frame warp: could not create the DLSS-G distortion field"),
         }
         field_failed = !recorded;
     }
-    let field = field_slot.clone().filter(|_| recorded);
     if field_failed {
-        *field_slot = None;
+        field_ring.clear();
     }
-    drop(field_slot);
+    drop(field_ring);
 
     let warped = use_warped_picture(path, target.is_some(), recorded);
     let warped_pic = work._output.clone().filter(|_| warped);
+    if !warped && let Some(out) = work._output.as_ref() {
+        // `record_warp` left `out` in PIXEL_SHADER_RESOURCE on success; restore to COMMON when discarded.
+        if target.is_some() {
+            unsafe {
+                base_list.ResourceBarrier(&[transition(
+                    out,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+        }
+    }
     work._depth = inputs.map(|i| i.depth);
     work._field = field.clone();
     PresentWarp {
@@ -2065,16 +2125,18 @@ fn record_warp(
         false
     };
 
-    // SAFETY: restore both textures to COMMON on either result.
+    // SAFETY: restore `hudless_tex` to COMMON; transition `output` to PIXEL_SHADER_RESOURCE
+    // on success so `Screen::show`'s `Pass::draw` has a legal UAV->PS barrier on the same list.
     unsafe {
         if time_this
             && let Some(ref mut timer) = eng.timer
         {
             timer.end(list);
         }
+        let out_after = if ok { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COMMON };
         list.ResourceBarrier(&[
             transition(hudless_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
-            transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+            transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out_after),
         ]);
     }
 

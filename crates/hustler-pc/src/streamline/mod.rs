@@ -293,9 +293,9 @@ pub(crate) fn is_foreign_fg() -> bool {
     generates() && maker() != Maker::Streamline
 }
 
-/// Whether Streamline's own DLSS-G is currently generating frames.
+/// Whether Streamline's own DLSS-G is currently generating frames (past warmup).
 pub(crate) fn is_streamline_generating() -> bool {
-    generates() && maker() == Maker::Streamline
+    ON.load(Relaxed) && generates() && maker() == Maker::Streamline
 }
 
 /// Whether Streamline refused the Frame Warp distortion field since the last resize.

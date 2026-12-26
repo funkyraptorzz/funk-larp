@@ -293,6 +293,7 @@ impl State {
             }
             barrier(&list, buffer, Use::Shown, Use::Target);
             self.pass.draw(&self.device, &list, n as u32, *view, size, shows, &laid, Draw::Both)?;
+            super::framewarp::finish_present_warp(&list, warped.picture.as_ref());
             for (pane, at) in &panes {
                 if let Err(why) = self.pass.lay(&self.device, &list, shows, pane, *at, white, Draw::Pane) {
                     note(&mut self.whys, format!("a panel: {why}"));
