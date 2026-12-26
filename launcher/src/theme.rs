@@ -775,6 +775,7 @@ pub fn play_mark(p: &Painter, c: Pos2, s: f32, color: Color32) {
 
 /// The app's mark: a square of the raised blue, its bottom-right corner cut, with the mint play mark (also the
 /// window's icon).
+#[allow(dead_code)]
 pub fn app_mark(p: &Painter, r: Rect) {
     chamfer(p, r, r.height() * 0.3, Corner::BottomRight, col(MENU, 1.0), white(BORDER_HEAVY));
     play_mark(p, r.center() + vec2(r.width() * 0.04, 0.0), r.height() * 0.46, col(ACCENT, 1.0));

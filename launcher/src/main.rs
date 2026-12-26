@@ -27,6 +27,7 @@ mod launcher_more;
 mod more;
 mod png;
 mod presets;
+mod sauce;
 mod sys;
 mod theme;
 

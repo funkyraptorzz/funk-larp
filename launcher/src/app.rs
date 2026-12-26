@@ -1241,8 +1241,8 @@ impl App {
             acts.push(Act::Maximise);
         }
         let mid = top + TOOLBAR * 0.5;
-        theme::app_mark(p, Rect::from_center_size(pos2(x0 + 16.0 + 11.0, mid), vec2(22.0, 22.0)));
-        theme::text(p, x0 + 16.0 + 22.0 + 10.0, mid, Align::Min, "FUNK 3 Launcher", T_BASE + 1.0, true, white(FG));
+        crate::sauce::paint_brand_mark(p, Rect::from_center_size(pos2(x0 + 16.0 + 13.0, mid), vec2(26.0, 22.0)));
+        theme::text(p, x0 + 16.0 + 26.0 + 10.0, mid, Align::Min, "FUNK 3", T_BASE + 1.5, true, white(FG));
 
         // The pages, in three runs (playing, the game's settings, the machine's) parted by a short gap and hairline.
         // Room under the name before the first page.
@@ -1327,9 +1327,16 @@ impl App {
         let ctx = ui.ctx().clone();
         let m = Rect::from_min_max(pos2(full.left() + SIDE_W, full.top()), full.max);
         self.main_rect = m;
-        // The surface: Kelvaroq's base with its sky's glows, the rail's edge a hairline at its left.
+        // The surface: Kelvaroq's base with its sky's glows and FUNK's calligraphic teal ribbon, the rail's edge a hairline at its left.
+        let live_anim = !self.l.no_spawn && self.shots.is_none() && self.check.is_none();
+        let anim_t = if live_anim { now as f32 } else { 0.0 };
+        if live_anim {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         p.rect_filled(m, CornerRadius::ZERO, col(SURFACE, 1.0));
-        theme::sky(&p.with_clip_rect(m.intersect(p.clip_rect())), m);
+        let surface_p = p.with_clip_rect(m.intersect(p.clip_rect()));
+        theme::sky(&surface_p, m);
+        crate::sauce::paint_ribbon_bg(&surface_p, m, anim_t);
         p.rect_filled(Rect::from_min_max(m.min, pos2(m.left() + 1.0, m.bottom())), CornerRadius::ZERO, white(BORDER));
 
         // The toolbar: drag it to move the window; the page's name shows once its title has scrolled away.
@@ -1660,31 +1667,41 @@ impl App {
         let cx1 = cx0 + col_w;
         let mut y = view.top() - scroll + rise;
 
-        // The head: the page's name, its line, and Reset page.
+        // The head: on PLAY, the signature FUNK 3 vector wordmark; on other pages, the page's name, its line, and Reset page.
         {
-            let ty = y + 40.0;
-            theme::text(&p, cx0, ty, Align::Min, &title_case(PAGES[page].name), T_HEADING, true, white(FG));
-            theme::fade_text(&p, cx0, ty + 32.0, PAGES[page].blurb, T_BASE, false, ink(FG_SECONDARY), col_w);
-            if self.has_reset(page) {
-                let asking = self.confirm.is_some_and(|c| c.0 == "page");
-                let label = if asking { "Click again to reset" } else { "Reset page" };
-                let w = theme::measure(&p, label, T_SM, false) + 16.0 + 24.0;
-                let r = Rect::from_min_max(pos2(cx1 - w, ty - 14.0), pos2(cx1, ty + 14.0));
-                if let Some(resp) = self.hit(ui, Some(Target::ResetPage), r, view, Id::unique(("reset-page", page)), Sense::click()) {
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let hot = self.anim.unit(&ctx, Id::unique("reset-page-h"), resp.hovered(), 22.0);
-                    let tint = if asking { Tint::Danger } else { Tint::Ghost };
-                    let ink = theme::button_face(&p, r, tint, hot, resp.is_pointer_button_down_on(), true);
-                    theme::glyph(&p, Glyph::Undo, pos2(r.left() + 17.0, r.center().y), 13.0, ink, self.icons);
-                    theme::text(&p, r.left() + 30.0, r.center().y, Align::Min, label, T_SM, false, ink);
-                    if resp.clicked() {
-                        acts.push(Act::ResetPage(page));
+            if is_play {
+                let live_anim = !self.l.no_spawn && self.shots.is_none() && self.check.is_none();
+                let anim_t = if live_anim { now as f32 } else { 0.0 };
+                let wm_h = 54.0;
+                let wm_w = (wm_h * crate::sauce::WORDMARK_ASPECT).min(col_w);
+                let wm_rect = Rect::from_min_size(pos2(cx0 - 2.0, y + 16.0), vec2(wm_w, wm_h));
+                crate::sauce::paint_wordmark(&p, wm_rect, anim_t);
+                theme::fade_text(&p, cx0, y + 88.0, PAGES[page].blurb, T_BASE, false, ink(FG_SECONDARY), col_w);
+            } else {
+                let ty = y + 40.0;
+                theme::text(&p, cx0, ty, Align::Min, &title_case(PAGES[page].name), T_HEADING, true, white(FG));
+                theme::fade_text(&p, cx0, ty + 32.0, PAGES[page].blurb, T_BASE, false, ink(FG_SECONDARY), col_w);
+                if self.has_reset(page) {
+                    let asking = self.confirm.is_some_and(|c| c.0 == "page");
+                    let label = if asking { "Click again to reset" } else { "Reset page" };
+                    let w = theme::measure(&p, label, T_SM, false) + 16.0 + 24.0;
+                    let r = Rect::from_min_max(pos2(cx1 - w, ty - 14.0), pos2(cx1, ty + 14.0));
+                    if let Some(resp) = self.hit(ui, Some(Target::ResetPage), r, view, Id::unique(("reset-page", page)), Sense::click()) {
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let hot = self.anim.unit(&ctx, Id::unique("reset-page-h"), resp.hovered(), 22.0);
+                        let tint = if asking { Tint::Danger } else { Tint::Ghost };
+                        let ink = theme::button_face(&p, r, tint, hot, resp.is_pointer_button_down_on(), true);
+                        theme::glyph(&p, Glyph::Undo, pos2(r.left() + 17.0, r.center().y), 13.0, ink, self.icons);
+                        theme::text(&p, r.left() + 30.0, r.center().y, Align::Min, label, T_SM, false, ink);
+                        if resp.clicked() {
+                            acts.push(Act::ResetPage(page));
+                        }
+                        if resp.hovered() && !asking {
+                            self.want_tip(Id::unique("reset-page-tip"), "Puts this page's options back to their defaults (folders stay). Asks for a second click.".into(), r, 0.5);
+                        }
                     }
-                    if resp.hovered() && !asking {
-                        self.want_tip(Id::unique("reset-page-tip"), "Puts this page's options back to their defaults (folders stay). Asks for a second click.".into(), r, 0.5);
-                    }
+                    self.mark(&p, Stop::ResetPage, vec![r], false);
                 }
-                self.mark(&p, Stop::ResetPage, vec![r], false);
             }
             y += HEADER_H;
         }
