@@ -36,6 +36,10 @@ pub const ROWS: &[Named] = &[
     n("aim_vignette", "Vignette while aiming", "Darker corners while aiming or moving fast."),
     n("dark_edges", "Dark edges", "The dark gradient at the screen's edges."),
     n("heat_haze", "Heat haze", "The shimmer over hot ground."),
+    n("nofilter_vignette", "No filter: vignette", "Removes the game's timecycle vignette and dark edges."),
+    n("nofilter_color", "No filter: colour filter", "Removes the warm yellow/green colour tint."),
+    n("nofilter_grain", "No filter: film grain", "Removes timecycle film grain."),
+    n("nofilter_lens", "No filter: lens effects", "Removes chromatic aberration and lens distortion."),
     n("depth_of_field", "Depth of field", "Blur of what the camera is not focused on."),
     n("no_letterbox", "No letterbox in cutscenes", "On: no black bars above and below cutscenes. Off by default."),
     n("motion_blur", "Motion blur", "The game's motion blur."),
@@ -55,6 +59,8 @@ pub const ROWS: &[Named] = &[
     n("frame_generator", "Frame generator", "What generates them: NVIDIA DLSS, Skodar's way of it, or Intel XeSS."),
     n("mfg_unlocker", "MFG Unlocker", "3x to 6x on RTX 40 cards. Changes NVIDIA's library in memory."),
     n("reflex", "NVIDIA Reflex", "Lowers the delay from input to picture."),
+    n("frame_warp", "Reflex 2 Frame Warp", "Warps each HUDless 3D frame to your latest aim right before display. Needs nvngx_latewarp.dll."),
+    n("frame_warp_reach", "Frame Warp reach", "Degrees Frame Warp may turn a frame (1.9 keeps NGX's cleanest kernel)."),
     // RAY TRACING
     n("ray_reconstruction", "Ray Reconstruction", "NVIDIA's AI denoiser for ray tracing. RTX cards; experimental."),
     n("global_illumination_quality", "Global illumination", "Bounced light, and the reflections with it. Higher is Ultra with a quarter of its probes: most of the look for much less work."),
@@ -103,14 +109,16 @@ pub const ROWS: &[Named] = &[
     n("ds_speaker", "DualSense speaker", "The phone and the police radio, on the controller."),
     n("ds_lightbar", "Light bar", "The light bar's colour."),
     n("ds_touchpad", "Touchpad", "The map, swipes and clicks."),
+    n("pad_view_first_person", "Hold touchpad / View for first person", "Hold touchpad click (or View) for 0.5 s to toggle first person."),
     // GAME
     n("first_person", "First person", "The view from the character's eyes. F7 switches it."),
-    n("first_person_fov", "First-person field of view", "Degrees from side to side at 16:9."),
+    n("fov_first_on_foot", "First-person FOV (on foot)", "Degrees from side to side at 16:9 on foot."),
+    n("fov_first_vehicle", "First-person FOV (vehicle)", "Degrees from side to side at 16:9 in a vehicle."),
     n("language", "Language of the F10 menu", "The language of the F10 menu and the performance panel."),
 ];
 
 /// Settings that are never shown: what they do here is nothing, or not what they are called.
-const HIDDEN: &[&str] = &["frame_warp", "upscaler_sharpener", "neural_rendering", "neural_rendering_scale", "sync_interval", "scaling_mode"];
+const HIDDEN: &[&str] = &["upscaler_sharpener", "neural_rendering", "neural_rendering_scale", "sync_interval", "scaling_mode"];
 
 /// The highest frame-rate cap the program takes: no cap.
 pub const FPS_MAX: u32 = 1000;
@@ -144,7 +152,7 @@ pub fn values(key: &str) -> Vec<&'static str> {
     // (More of them than a list has room for.)
     match key {
         "gamma" => all.retain(|v| ["5", "8", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "22", "25"].contains(v)),
-        "first_person_fov" => all.retain(|v| v.ends_with(['0', '5'])),
+        "fov_first_on_foot" | "fov_first_vehicle" => all.retain(|v| v.ends_with(['0', '5'])),
         "resolution" => all.reverse(),
         _ => {}
     }
@@ -250,8 +258,8 @@ pub fn shown(key: &str, value: &str) -> String {
         "upscaler" | "frame_generator" if is("dlss") => "NVIDIA DLSS".into(),
         "frame_generator" if is("xess") => "Intel XeSS".into(),
         "upscaler_mode" if is("native") => "DLAA (native)".into(),
-        "first_person_fov" if is("default") => "The game's".into(),
-        "first_person_fov" => format!("{value} degrees"),
+        "fov_first_on_foot" | "fov_first_vehicle" if is("default") => "The game's".into(),
+        "fov_first_on_foot" | "fov_first_vehicle" => format!("{value} degrees"),
         "ds_lightbar" if is("dynamic") => "The game's".into(),
         "ds_lightbar" if value.len() == 6 && value.bytes().all(|b| b.is_ascii_hexdigit()) => format!("#{value}"),
         "ds_touchpad" if is("on") => "Map and gestures".into(),
@@ -316,7 +324,7 @@ mod tests {
     #[test]
     fn what_a_setting_is_by_itself_is_known_where_the_program_says_so() {
         assert_eq!((usual("hdr"), usual("upscaler"), usual("frame_rate"), usual("gamma")), (Some("off"), Some("dlss"), Some("120"), None));
-        assert_eq!((usual("language"), usual("first_person_fov"), usual("ds_haptics")), (None, None, Some("auto")));
+        assert_eq!((usual("language"), usual("fov_first_on_foot"), usual("fov_first_vehicle"), usual("ds_haptics")), (None, None, None, Some("auto")));
         assert_eq!(values("hdr"), ["off", "on"]);
         assert_eq!(values("gamma")[..2], ["default", "5"]);
         assert_eq!(values("resolution")[..2], ["default", "1280x720"]);

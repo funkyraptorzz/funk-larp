@@ -17,11 +17,16 @@ pub(super) const TABS: [(&str, &str, &[&str]); 9] = [
             "gamma",
             "exposure",
             "first_person",
-            "first_person_fov",
+            "fov_first_on_foot",
+            "fov_first_vehicle",
             "vignette",
             "dark_edges",
             "aim_vignette",
             "heat_haze",
+            "nofilter_vignette",
+            "nofilter_color",
+            "nofilter_grain",
+            "nofilter_lens",
             "depth_of_field",
             "no_letterbox",
             "language",
@@ -73,7 +78,7 @@ pub(super) const TABS: [(&str, &str, &[&str]); 9] = [
     (
         "look.tab.controller",
         "Controller",
-        &["ds_haptics", "haptics_gain", "ds_speaker", "ds_triggers", "ds_trigger_strength", "ds_lightbar", "ds_touchpad"],
+        &["ds_haptics", "haptics_gain", "ds_speaker", "ds_triggers", "ds_trigger_strength", "ds_lightbar", "ds_touchpad", "pad_view_first_person"],
     ),
 ];
 const QUALITY: usize = 4;

@@ -69,6 +69,74 @@ pub struct Host {
     pub areas: fn([u32; 2]) -> [[f32; 4]; 2],
     /// Opens the settings or closes them, as F10 does: the pads have a chord for it.
     pub toggle_panel: fn(),
+    /// Toggles first-person view, as F7 does: holding View / DualSense touchpad click alone for 0.5 s triggers it.
+    pub toggle_first_person: fn(),
+}
+
+/// Callbacks for Reflex 2 Frame Warp input tracking, registered by `hustler-pc`.
+pub struct WarpSink {
+    pub mouse_counts: fn(i32, i32),
+    pub input_consumed: fn([f32; 2]),
+    pub discard_mouse: fn(),
+    pub look_locked: fn(bool),
+    pub menu_locked: fn(bool),
+    pub stick: fn(f32, f32),
+    pub vehicle: fn(bool),
+}
+
+static WARP: OnceLock<WarpSink> = OnceLock::new();
+
+pub fn set_warp_sink(sink: WarpSink) {
+    let _ = WARP.set(sink);
+}
+
+#[inline]
+pub(crate) fn warp_mouse_counts(dx: i32, dy: i32) {
+    if let Some(w) = WARP.get() {
+        (w.mouse_counts)(dx, dy);
+    }
+}
+
+#[inline]
+pub(crate) fn warp_input_consumed(scale: [f32; 2]) {
+    if let Some(w) = WARP.get() {
+        (w.input_consumed)(scale);
+    }
+}
+
+#[inline]
+pub(crate) fn warp_discard_mouse() {
+    if let Some(w) = WARP.get() {
+        (w.discard_mouse)();
+    }
+}
+
+#[inline]
+pub(crate) fn warp_look_locked(locked: bool) {
+    if let Some(w) = WARP.get() {
+        (w.look_locked)(locked);
+    }
+}
+
+#[inline]
+pub(crate) fn warp_menu_locked(locked: bool) {
+    if let Some(w) = WARP.get() {
+        (w.menu_locked)(locked);
+    }
+}
+
+#[inline]
+pub(crate) fn warp_stick(rx: f32, ry: f32) {
+    if let Some(w) = WARP.get() {
+        (w.stick)(rx, ry);
+    }
+}
+
+#[inline]
+pub(crate) fn warp_vehicle(on: bool) {
+    if let Some(w) = WARP.get() {
+        (w.vehicle)(on);
+    }
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -86,6 +154,17 @@ fn toggle_panel() {
     if let Some(host) = HOST.get() {
         (host.toggle_panel)();
     }
+}
+
+fn toggle_first_person() {
+    if let Some(host) = HOST.get() {
+        (host.toggle_first_person)();
+    }
+}
+
+/// Whether the local player is currently seated in a vehicle.
+pub fn in_vehicle() -> bool {
+    vehicle::seat() != vehicle::Seat::None
 }
 
 /// The number of the frame being made, and whether the world has been drawn.

@@ -185,7 +185,15 @@ fn set_up() -> Result<Option<usize>, String> {
     let game = game(&at)?;
     session::begins(&game, &at.data);
     system::ram::look();
-    let host = hustler_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, toggle_panel: panels::toggle, areas: wide::areas };
+    let host = hustler_input::Host {
+        image: image.clone(),
+        frame: render::frames::now,
+        world_drawn: render::frames::world_drawn,
+        held_out: panels::open,
+        toggle_panel: panels::toggle,
+        toggle_first_person: settings::change_first_person,
+        areas: wide::areas,
+    };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
         engine::threads::recording_threads(base);
@@ -205,6 +213,15 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         system::install(title::BUILD, base, game)?;
+        hustler_input::set_warp_sink(hustler_input::WarpSink {
+            mouse_counts: render::framewarp::record_mouse_counts,
+            input_consumed: render::framewarp::mark_input_consumed,
+            discard_mouse: render::framewarp::discard_mouse,
+            look_locked: render::framewarp::set_look_locked,
+            menu_locked: render::framewarp::set_menu_locked,
+            stick: render::framewarp::record_stick,
+            vehicle: render::framewarp::set_vehicle,
+        });
         hustler_input::install(base, host)?;
     }
     let libraries = system::libraries();

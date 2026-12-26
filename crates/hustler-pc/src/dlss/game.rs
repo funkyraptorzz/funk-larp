@@ -34,8 +34,34 @@ enum Backend {
 }
 
 static BACKEND: OnceLock<Backend> = OnceLock::new();
+/// NGX core lazily initialized for Reflex 2 Frame Warp when DLSS is not the upscaler.
+static LATEWARP_NGX: OnceLock<Option<Arc<Ngx>>> = OnceLock::new();
+/// Temp directory for NGX data when lazily starting for Latewarp.
+static NGX_DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// Why there is no DLSS/FSR, and why no Ray Reconstruction, in a run that was to have it.
 static MISSING: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
+
+/// Returns the active NGX core (reusing DLSS's if running, or lazily initializing
+/// it for `nvngx_latewarp.dll` when DLSS is off or FSR is active).
+pub(crate) fn ngx_for_latewarp() -> Option<Arc<Ngx>> {
+    if let Some(Backend::Ngx(ngx)) = BACKEND.get() {
+        return Some(ngx.clone());
+    }
+    LATEWARP_NGX
+        .get_or_init(|| {
+            let device = render::device()?;
+            let dir = crate::render::framewarp::latewarp_search_dir()?;
+            let data = NGX_DATA_DIR.get().cloned().unwrap_or_else(std::env::temp_dir);
+            match Ngx::start_for_latewarp(&device, Path::new(&dir), &data) {
+                Ok(ngx) => Some(Arc::new(ngx)),
+                Err(why) => {
+                    tracing::warn!("frame warp (Reflex 2): NGX core unavailable: {why}");
+                    None
+                }
+            }
+        })
+        .clone()
+}
 
 /// Whether DLSS or FSR answers in this run. It is so from the start or never.
 pub(crate) fn ready() -> bool {
@@ -155,6 +181,7 @@ fn preset_letter(preset: u32) -> char {
 /// (or `LARP_UPSCALER=off`) says otherwise. If neither NGX nor FSR is available, the game keeps its own upscaler (TAAU),
 /// and the log says why. Behind the card, and before the engine is changed.
 pub(crate) fn start(program: &Path, data: &Path) {
+    let _ = NGX_DATA_DIR.set(data.to_path_buf());
     let asked = crate::settings::wanted(Target::Upscaler);
     if asked == Some(0.0) {
         return;
@@ -661,6 +688,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch, goes_on: bool) ->
                             reset: anew,
                         };
                         streamline::describe(list, &depth.resource, &motion.resource, &scene);
+                        render::framewarp::capture(list, &renderer.device, &depth.resource, &scene);
                         Ok(reconstructed)
                     })();
                 })
@@ -733,6 +761,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch, goes_on: bool) ->
                             reset: anew,
                         };
                         streamline::describe(list, &depth.resource, &motion.resource, &scene);
+                        render::framewarp::capture(list, &renderer.device, &depth.resource, &scene);
                         Ok(false)
                     })();
                 })

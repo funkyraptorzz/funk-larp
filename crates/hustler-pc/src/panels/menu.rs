@@ -260,102 +260,153 @@ impl Menu {
     }
 
     pub(super) fn page(&self) -> Page {
-        const WIDTH: f32 = 64.0;
-        const MARGIN: f32 = 1.2;
+        const WIDTH: f32 = 66.0;
+        const MARGIN: f32 = 1.4;
         const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
-        const HIGH: f32 = 1.75;
-        /// Where the values are: from here to the right side.
-        const VALUES: f32 = 34.0;
-        /// Room for what there is to say of an option: three lines.
-        const ABOUT: f32 = 4.2;
-        let mut p = Page::wide(WIDTH);
-        let y = p.more(3.0);
-        p.fill([0.0, y], [WIDTH, 3.0], HEAD);
-        let title = say("menu.title", "Settings");
-        let titled = 0.9 * wide(title) + 0.6;
-        p.words([MARGIN, y], [titled, 3.0], title, How::of(TEXT).em(1.45).bold());
-        // (Some languages have long words: then the names of the pages are smaller, so that all of them are seen.)
-        let widths: Vec<f32> = self.leaves.iter().map(|leaf| 0.62 * wide(leaf.name) + 1.4).collect();
-        let em = ((INSIDE - titled) / widths.iter().sum::<f32>()).min(1.0);
-        let mut x = WIDTH - MARGIN;
-        for (i, (leaf, width)) in self.leaves.iter().zip(&widths).enumerate().rev() {
-            let width = width * em;
-            x -= width;
-            let this = i == self.leaf;
-            let how = How::of(if this { TEXT } else { QUIET }).em(em).at(Side::Middle);
-            p.words([x, y], [width, 3.0], leaf.name, if this { how.bold() } else { how });
-            if this {
-                p.fill([x + 0.4, y + 2.86], [width - 0.8, 0.14], ACCENT);
-            }
-        }
-        p.more(0.5);
+        const HIGH: f32 = 1.9;
+        /// Room for the description below the rows.
+        const ABOUT: f32 = 3.6;
+
         let (items, (at, top)) = match (self.leaves.get(self.leaf), self.places.get(self.leaf)) {
             (Some(leaf), Some(&place)) => (&leaf.items[..], place),
             _ => (&[][..], (0, 0)),
         };
+
+        let mut p = Page::wide(WIDTH);
+        p.shape = Shape::Chamfer { cut: 1.4 };
+
+        // ---- Row 1: Brand header (slanted 3-bar FUNK mark + FUNK 3 + Settings badge + counter) ----
+        let y_head = p.more(2.9);
+        p.fill([0.0, y_head], [WIDTH, 2.9], HEAD);
+        p.funk(MARGIN, y_head + 0.78, 1.32);
+        p.words([MARGIN + 1.85, y_head], [8.5, 2.9], "FUNK 3", How::of(TEXT).em(1.38).bold());
+        let title = say("menu.title", "Settings");
+        let badge_w = (0.62 * wide(title) + 1.4).max(5.5);
+        p.round_box([MARGIN + 10.6, y_head + 0.7], [badge_w, 1.5], 0.25, ACTIVE, Some(ACCENT));
+        p.words([MARGIN + 10.6, y_head + 0.7], [badge_w, 1.5], title, How::of(VALUE).em(0.82).bold().at(Side::Middle));
+        if !items.is_empty() {
+            let count = format!("{} / {}", at + 1, items.len());
+            let cw = 5.4;
+            let cx = WIDTH - MARGIN - 1.4 - cw;
+            p.round_box([cx, y_head + 0.72], [cw, 1.46], 0.25, RAISED, Some(EDGE));
+            p.words([cx, y_head + 0.72], [cw, 1.46], count, How::of(SECONDARY).em(0.84).at(Side::Middle));
+        }
+        p.hairline(0.0, 2.9, WIDTH);
+
+        // ---- Row 2: Full-width horizontal top tab bar with 2px Funk teal active underline ----
+        let y_tabs = p.more(2.45);
+        p.fill([0.0, y_tabs], [WIDTH, 2.45], DEEP);
+        let widths: Vec<f32> = self.leaves.iter().map(|leaf| 0.64 * wide(leaf.name) + 1.8).collect();
+        let total_w: f32 = widths.iter().sum();
+        let tab_em = if total_w > 0.0 { (INSIDE / total_w).min(0.95) } else { 0.95 };
+        let mut tx = MARGIN;
+        for (i, (leaf, w)) in self.leaves.iter().zip(&widths).enumerate() {
+            let w = w * tab_em;
+            let this = i == self.leaf;
+            if this {
+                p.fill([tx, y_tabs + 0.15], [w, 2.25], CHOSEN);
+                p.stroke([tx + 0.2, y_tabs + 2.40], [tx + w - 0.2, y_tabs + 2.40], 2, ACCENT);
+            }
+            let how = How::of(if this { TEXT } else { QUIET }).em(tab_em).at(Side::Middle);
+            p.words([tx, y_tabs], [w, 2.40], leaf.name, if this { how.bold() } else { how });
+            tx += w;
+        }
+        p.hairline(0.0, y_tabs + 2.45, WIDTH);
+
+        // ---- Body: Airy left-aligned setting rows with right-aligned value pills ----
+        p.more(0.45);
+        let list_top = p.size[1];
         for line in 0..LINES {
             let y = p.more(HIGH);
             let Some(item) = items.get(top + line) else { continue };
             let this = top + line == at;
             if this {
-                p.fill([0.5, y], [WIDTH - 1.0, HIGH], CHOSEN);
-                p.fill([0.5, y], [0.22, HIGH], ACCENT);
+                p.round_box([0.9, y + 0.08], [WIDTH - 2.0, HIGH - 0.16], 0.25, CHOSEN, Some(EDGE));
+                p.fill([0.9, y + 0.24], [0.22, HIGH - 0.48], ACCENT);
             }
-            let label = How::of(if this { TEXT } else { QUIET });
-            p.words([MARGIN, y], [VALUES - 1.4 - MARGIN, HIGH], item.label, if this { label.bold() } else { label });
-            let (value, colour) = match &item.is {
-                _ if this && self.listening => ("press a key or a mouse button".into(), WARN),
-                // (What nobody chose stands back.)
-                Is::One { of, at } => (of.get(*at).cloned().unwrap_or_default(), if *at == 0 { QUIET } else { VALUE }),
-                Is::Key(key) => (key.clone(), VALUE),
-                Is::Does => ("Enter".into(), QUIET),
-                Is::Fixed { value, .. } => (value.clone(), QUIET),
+            let label_how = How::of(if this { TEXT } else { SECONDARY });
+            let pill_max_w = 24.0;
+            let label_w = WIDTH - MARGIN - pill_max_w - 4.2;
+            p.words([MARGIN + 0.25, y], [label_w, HIGH], item.label, if this { label_how.bold() } else { label_how });
+
+            let (value, text_col, pill_bg, pill_edge) = match &item.is {
+                _ if this && self.listening => ("press a key or a mouse button".into(), WARN, WARN_BG, Some(WARN)),
+                Is::One { of, at: idx } => {
+                    let v = of.get(*idx).cloned().unwrap_or_default();
+                    if *idx == 0 {
+                        (v, if this { TEXT } else { QUIET }, RAISED, Some(if this { GRID } else { EDGE }))
+                    } else {
+                        (v, VALUE, ACTIVE, Some(ACCENT))
+                    }
+                }
+                Is::Key(key) => (key.clone(), VALUE, RAISED, Some(if this { ACCENT } else { EDGE })),
+                Is::Does => ("Enter".into(), if this { VALUE } else { QUIET }, RAISED, Some(if this { ACCENT } else { EDGE })),
+                Is::Fixed { value, .. } => (value.clone(), QUIET, DEEP, Some(EDGE)),
             };
-            let room = ([VALUES, y], [WIDTH - MARGIN - 1.5 - VALUES, HIGH]);
-            p.words(room.0, room.1, value, How::of(if this && colour == QUIET { TEXT } else { colour }).at(Side::Right));
+
+            let pill_w = (0.58 * wide(&value) + 2.0).clamp(5.6, pill_max_w);
+            let right_anchor = WIDTH - MARGIN - if this && matches!(item.is, Is::One { .. }) { 1.45 } else { 0.35 };
+            let pill_x = right_anchor - pill_w;
+            let pill_h = HIGH - 0.46;
+            let pill_y = y + 0.23;
+            p.round_box([pill_x, pill_y], [pill_w, pill_h], 0.25, pill_bg, pill_edge);
+            p.words([pill_x + 0.4, pill_y], [pill_w - 0.8, pill_h], value, How::of(text_col).em(0.92).at(Side::Middle));
+
             if this && matches!(item.is, Is::One { .. }) {
-                p.words([VALUES - 1.4, y], [1.2, HIGH], "\u{2039}", How::of(ACCENT).em(1.3).bold());
-                p.words([WIDTH - MARGIN - 1.2, y], [1.2, HIGH], "\u{203a}", How::of(ACCENT).em(1.3).bold().at(Side::Right));
+                p.words([pill_x - 1.35, y], [1.2, HIGH], "\u{2039}", How::of(ACCENT).em(1.25).bold().at(Side::Middle));
+                p.words([right_anchor + 0.1, y], [1.2, HIGH], "\u{203a}", How::of(ACCENT).em(1.25).bold().at(Side::Middle));
             }
         }
-        // How far along the page is, at its right side.
+
+        // Scroll thumb on the far right when the tab has more than LINES items.
         if items.len() > LINES {
-            let (all, high) = (LINES as f32 * HIGH, items.len() as f32);
-            let from = p.size[1] - all;
-            p.fill([WIDTH - 0.32, from], [0.12, all], LINE);
-            p.fill([WIDTH - 0.32, from + all * top as f32 / high], [0.12, all * LINES as f32 / high], EDGE);
+            let (all_h, count_f) = (LINES as f32 * HIGH, items.len() as f32);
+            p.round_box([WIDTH - 0.55, list_top + 0.1], [0.22, all_h - 0.2], 0.1, TRACK, None);
+            let thumb_y = list_top + 0.1 + (all_h - 0.2) * top as f32 / count_f;
+            let thumb_h = ((all_h - 0.2) * LINES as f32 / count_f).max(1.2);
+            p.round_box([WIDTH - 0.55, thumb_y], [0.22, thumb_h], 0.1, ACCENT, None);
         }
-        p.more(0.4);
-        p.rule(MARGIN);
-        p.more(0.35);
-        let y = p.more(ABOUT);
+
+        // ---- Inspector description + status line ----
+        p.more(0.45);
+        let y_info = p.more(ABOUT + 2.1);
+        p.fill([0.0, y_info], [WIDTH, ABOUT + 2.1], HEAD);
+        p.hairline(0.0, y_info, WIDTH);
         let item = items.get(at);
-        p.words([MARGIN, y], [INSIDE, ABOUT], item.map_or("", |i| &i.about), How::of(TEXT).wrap());
-        let y = p.more(1.5);
+        p.words([MARGIN, y_info + 0.45], [INSIDE, ABOUT - 0.3], item.map_or("", |i| &i.about), How::of(SECONDARY).em(0.94).wrap());
         let when = || item.and_then(|i| i.when).map(|when| (when.to_owned(), QUIET));
-        let said = self.said.clone();
-        if let Some((text, colour)) = said.or_else(when) {
-            p.words([MARGIN, y], [INSIDE, 1.5], text, How::of(colour));
+        if let Some((text, colour)) = self.said.clone().or_else(when) {
+            p.words([MARGIN, y_info + ABOUT + 0.3], [INSIDE, 1.45], text, How::of(colour).em(0.92).bold());
         }
-        p.more(0.3);
-        let y = p.more(2.0);
-        p.fill([0.0, y], [WIDTH, 2.0], HEAD);
-        let all = |keys: &[(&str, &str)]| keys.iter().map(|(key, does)| format!("{key}  {does}")).collect::<Vec<_>>().join("      ");
-        let [change, page, close] =
+
+        // ---- Keycap hint footer bar ----
+        let y_foot = p.more(2.25);
+        p.fill([0.0, y_foot], [WIDTH, 2.25], DEEP);
+        p.hairline(0.0, y_foot, WIDTH);
+        let [change, page_label, close] =
             [("look.foot.select", "Select"), ("look.foot.switch_tab", "Switch tab"), ("look.foot.back", "Back")].map(|(key, ours)| say(key, ours));
-        let keys = match item.map(|i| &i.is) {
-            _ if self.listening => all(&[("Esc", "as it was"), ("Delete", "no key")]),
-            Some(Is::Key(_)) => all(&[("Enter", "another key"), ("Tab", page), ("Esc", close)]),
-            Some(Is::Does) => all(&[("Enter", change), ("Tab", page), ("Esc", close)]),
-            _ if item.is_some_and(|i| i.usual) => {
-                let (one, whole) = (say("look.foot.reset_default", "Reset to default"), say("look.foot.reset_all", "Reset all"));
-                all(&[("Left/Right", change), ("X", one), ("F", whole), ("Tab", page), ("Esc", close)])
-            }
-            _ => all(&[("Left/Right", change), ("Tab", page), ("Esc", close)]),
+        let (one_reset, all_reset) = (say("look.foot.reset_default", "Reset"), say("look.foot.reset_all", "Reset tab"));
+        let hints: Vec<(&str, &str)> = match item.map(|i| &i.is) {
+            _ if self.listening => vec![("Esc", "Cancel"), ("Del", "Clear")],
+            Some(Is::Key(_)) => vec![("Enter", "Rebind"), ("Tab", page_label), ("Esc", close)],
+            Some(Is::Does) => vec![("Enter", change), ("Tab", page_label), ("Esc", close)],
+            _ if item.is_some_and(|i| i.usual) => vec![("\u{2190} \u{2192}", change), ("X", one_reset), ("F", all_reset), ("Tab", page_label), ("Esc", close)],
+            _ => vec![("\u{2190} \u{2192}", change), ("Tab", page_label), ("Esc", close)],
         };
-        p.words([MARGIN, y], [INSIDE, 2.0], keys, How::of(QUIET).em(0.9));
-        if !items.is_empty() {
-            p.words([MARGIN, y], [INSIDE, 2.0], format!("{} / {}", at + 1, items.len()), How::of(QUIET).em(0.9).at(Side::Right));
+        let mut hx = MARGIN;
+        let cap_h = 1.35;
+        let cap_y = y_foot + (2.25 - cap_h) * 0.5;
+        for (key, label) in hints {
+            let kw = (0.56 * wide(key) + 0.9).max(1.8);
+            let lw = 0.56 * wide(label) + 0.3;
+            if hx + kw + lw > WIDTH - MARGIN {
+                break;
+            }
+            p.round_box([hx, cap_y], [kw, cap_h], 0.22, RAISED, Some(GRID));
+            p.words([hx, cap_y], [kw, cap_h], key, How::of(TEXT).em(0.80).bold().at(Side::Middle));
+            hx += kw + 0.35;
+            p.words([hx, y_foot], [lw, 2.25], label, How::of(QUIET).em(0.84));
+            hx += lw + 1.05;
         }
         p
     }
@@ -402,7 +453,7 @@ mod tests {
     #[test]
     fn the_page_moves_along_with_the_player() {
         let (mut m, t) = (menu(), Instant::now());
-        let seen = |m: &Menu| m.page().text().iter().filter(|t| t.len() == 1 && t.is_ascii()).map(ToString::to_string).collect::<String>();
+        let seen = |m: &Menu| m.page().text().iter().filter(|t| t.len() == 1 && t.chars().all(|c| c.is_ascii_lowercase())).map(ToString::to_string).collect::<String>();
         assert_eq!(seen(&m), "abcdefghijklmn");
         for _ in 0..14 {
             m.act(Do::Down, t);

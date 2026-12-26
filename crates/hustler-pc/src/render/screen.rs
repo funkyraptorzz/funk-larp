@@ -252,8 +252,12 @@ impl State {
         let whole = wide::shown(window::inside(), size);
         let interface = over.as_ref().map_or(whole, |(t, ..)| wide::laid(whole, size, [t.title.width as u32, t.title.height]));
         let film = film::rows(picture.id, size).map(|rows| rows.map(|row| whole[1] + whole[3] * row as f32 / size[1] as f32));
+        // Experimental NVIDIA Reflex 2 Frame Warp: warps the HUDless 3D scene
+        // right before compositing while keeping HUD and F9/F10 panels unwarped.
+        let warped = super::framewarp::present_warp(&self.device, &self.queue, &list, &picture.resource, size, format);
+        let under_tex = warped.picture.as_ref().unwrap_or(&picture.resource);
         let laid = Laid {
-            under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT, at: whole },
+            under: Part { texture: under_tex, format, bright: planes[under].colours == BRIGHT, at: whole },
             over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright, at: interface }),
             film,
             white,
@@ -308,6 +312,7 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
+        flight.warp = warped.work;
         self.air.fly(n, &self.queue)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
         if let Some((bytes, footprint)) = read {
@@ -315,7 +320,14 @@ impl State {
             let shot = Shot { size, format: shows, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white };
             self.shots.take(frame, shot);
         }
-        let number = crate::streamline::before_present(chain.size, chain.format, BUFFERS, layer.as_ref().map(|l| &l.both));
+        let number = crate::streamline::before_present(
+            chain.size,
+            chain.format,
+            BUFFERS,
+            layer.as_ref().map(|l| &l.both),
+            warped.field,
+            warped.field_failed,
+        );
         chain.present()?;
         crate::streamline::after_present(number);
         if self.shown.is_multiple_of(256) && crate::streamline::generates() {
@@ -592,6 +604,7 @@ struct Flight {
     list: ID3D12GraphicsCommandList7,
     until: u64,
     pictures: Vec<Arc<Tex>>,
+    warp: super::framewarp::WarpWork,
 }
 
 /// The present's lists.
@@ -644,13 +657,14 @@ impl Air {
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
-                self.all.push(Flight { allocator, list, until: 0, pictures: Vec::new() });
+                self.all.push(Flight { allocator, list, until: 0, pictures: Vec::new(), warp: Default::default() });
                 self.all.len() - 1
             }
         };
         self.wait(self.all[i].until)?;
         let f = &mut self.all[i];
         f.pictures.clear();
+        f.warp = Default::default();
         // SAFETY: the card is through with both.
         unsafe {
             f.allocator.Reset().map_err(err("the present's list again"))?;
@@ -783,6 +797,7 @@ impl Chain {
     /// The engine's picture has another size or format. (The card is through with every present.)
     fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(), String> {
         self.targets.clear();
+        super::framewarp::before_resize();
         crate::streamline::resizing();
         // SAFETY: nobody has a buffer any more.
         unsafe { self.swap.ResizeBuffers(BUFFERS, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;

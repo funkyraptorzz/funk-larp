@@ -3,8 +3,8 @@
 //! Pads, keys and mouse are read at one moment, on the thread that makes the frame, when the engine asks for the first of them
 //! ([`crate::engine`]). Everything it asks afterwards is answered from that, so a press reaches the game in the very frame that reads it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host_pads};
@@ -82,6 +82,28 @@ impl Shown {
 /// View with both shoulders. (As in Fidelity.)
 const CHORDS: [u32; 2] = [VIEW | MENU, VIEW | LEFT_SHOULDER | RIGHT_SHOULDER];
 
+/// Hold View (on DualSense: touchpad click) alone for 500 ms while playing to toggle first-person view.
+const VIEW_HOLD_DURATION: Duration = Duration::from_millis(500);
+/// 0 off, 1 on, `u8::MAX` follows `LARP_PAD_VIEW_FIRST_PERSON` (default on).
+static VIEW_FIRST_PERSON: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub(crate) fn choose_view_first_person(on: Option<bool>) {
+    VIEW_FIRST_PERSON.store(on.map_or(u8::MAX, u8::from), Release);
+}
+
+fn view_first_person_enabled() -> bool {
+    static FROM_ENV: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("LARP_PAD_VIEW_FIRST_PERSON")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    match VIEW_FIRST_PERSON.load(Acquire) {
+        0 => false,
+        1 => true,
+        _ => *FROM_ENV,
+    }
+}
+
 /// What is kept from one frame to the next.
 struct Reader {
     /// The PlayStation pads' waits are counted from here.
@@ -104,6 +126,10 @@ struct Reader {
     out: bool,
     /// One of [`CHORDS`] was held in the frame before.
     chord: bool,
+    /// When View (DualSense touchpad click) began being held alone while playing.
+    view_hold_since: Option<Instant>,
+    /// Whether the current View hold already toggled first-person view.
+    view_hold_fired: bool,
     /// A trainer's menu in the game, if there is one.
     trainer: trainer::Heart,
     /// The next frame shows every press since this one, not only the last.
@@ -131,6 +157,8 @@ impl Reader {
             keys: Kept::default(),
             out: false,
             chord: false,
+            view_hold_since: None,
+            view_hold_fired: false,
             trainer: trainer::Heart::default(),
             every_press: false,
         }
@@ -162,6 +190,24 @@ impl Reader {
     fn chord(&mut self, held: u32) -> bool {
         let now = CHORDS.iter().any(|all| held & all == *all);
         !std::mem::replace(&mut self.chord, now) && now
+    }
+
+    /// View (DualSense touchpad click) held alone for [`VIEW_HOLD_DURATION`]: fires once until released.
+    fn view_hold(&mut self, sole_view_held: bool, now: Instant) -> bool {
+        if !sole_view_held {
+            self.view_hold_since = None;
+            self.view_hold_fired = false;
+            return false;
+        }
+        if self.view_hold_fired {
+            return false;
+        }
+        let started = *self.view_hold_since.get_or_insert(now);
+        if now.saturating_duration_since(started) >= VIEW_HOLD_DURATION {
+            self.view_hold_fired = true;
+            return true;
+        }
+        false
     }
 
     /// The game's part of what the pads read, nothing while something of ours has the input (`out`).
@@ -203,6 +249,15 @@ pub(crate) fn next() -> Keys {
         out = crate::held_out();
         THE_GAMES.store(focused && !out, Relaxed);
     }
+    let sole_view = !out && used.is_some() && all.buttons == VIEW;
+    if view_first_person_enabled() {
+        if reader.view_hold(sole_view, Instant::now()) {
+            crate::toggle_first_person();
+        }
+    } else {
+        reader.view_hold_since = None;
+        reader.view_hold_fired = false;
+    }
     if let Some(input) = used
         && !out
     {
@@ -217,6 +272,11 @@ pub(crate) fn next() -> Keys {
     }
     let not_the_games = reader.trainer.beats(all.buttons);
     let pad = reader.game_pad(out, PadState { buttons: all.buttons & !not_the_games, ..all });
+    crate::warp_menu_locked(out);
+    if !out {
+        crate::warp_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
+        crate::warp_stick(pad.right_x, pad.right_y);
+    }
 
     let down = if focused { keys::down() } else { Keys::default() };
     // (Fingers only: the script's presses are not in `used`, and those a scene makes come as messages of the window's.)
@@ -362,6 +422,21 @@ mod tests {
         assert!(held(VIEW | LEFT_SHOULDER | RIGHT_SHOULDER));
         assert!(!held(0));
         assert!(held(VIEW | MENU | A));
+    }
+
+    #[test]
+    fn holding_view_alone_toggles_first_person_once_until_released() {
+        let mut reader = Reader::new(None);
+        let t0 = Instant::now();
+        assert!(!reader.view_hold(true, t0));
+        assert!(!reader.view_hold(true, t0 + Duration::from_millis(499)));
+        assert!(reader.view_hold(true, t0 + Duration::from_millis(500)));
+        // Still held: does not fire a second time.
+        assert!(!reader.view_hold(true, t0 + Duration::from_millis(1200)));
+        // Released and held again: fires again after another 500 ms.
+        assert!(!reader.view_hold(false, t0 + Duration::from_millis(1250)));
+        assert!(!reader.view_hold(true, t0 + Duration::from_millis(1300)));
+        assert!(reader.view_hold(true, t0 + Duration::from_millis(1800)));
     }
 
     #[test]

@@ -25,12 +25,24 @@ const CAMERA: usize = 0x098c_1580;
 const CAMERA_CLASS: usize = 0x098c_1590;
 const CAMERAS: usize = 0x098c_15b4;
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// The angle the player asks for, in degrees from side to side (a float; 0: the engine's own).
-static ASKED: AtomicU32 = AtomicU32::new(0);
+/// The angle the player asks for on foot, in degrees from side to side (a float; 0: the engine's own).
+static ASKED_ON_FOOT: AtomicU32 = AtomicU32::new(0);
+/// The angle the player asks for in a vehicle, in degrees from side to side (a float; 0: the engine's own).
+static ASKED_VEHICLE: AtomicU32 = AtomicU32::new(0);
 
-/// The angle through the player's eyes, in degrees from side to side of a 16:9 picture.
-pub fn set(angle: Option<f32>) {
-    ASKED.store(angle.unwrap_or(0.0).to_bits(), Ordering::Release);
+/// The angle through the player's eyes on foot, in degrees from side to side of a 16:9 picture.
+pub fn set_on_foot(angle: Option<f32>) {
+    ASKED_ON_FOOT.store(angle.unwrap_or(0.0).to_bits(), Ordering::Release);
+}
+
+/// The angle through the player's eyes in a vehicle, in degrees from side to side of a 16:9 picture.
+pub fn set_vehicle(angle: Option<f32>) {
+    ASKED_VEHICLE.store(angle.unwrap_or(0.0).to_bits(), Ordering::Release);
+}
+
+fn asked(in_vehicle: bool) -> f32 {
+    let slot = if in_vehicle { &ASKED_VEHICLE } else { &ASKED_ON_FOOT };
+    f32::from_bits(slot.load(Ordering::Acquire))
 }
 
 fn trace_lens() -> bool {
@@ -160,8 +172,11 @@ fn apply(lens: &mut f32, native: f32, horizontal: f32) {
 }
 
 unsafe extern "C" fn before_publish(regs: *mut Regs) {
-    let horizontal = f32::from_bits(ASKED.load(Ordering::Acquire));
-    if horizontal == 0.0 || !super::first_person::on() {
+    if !super::first_person::on() {
+        return;
+    }
+    let horizontal = asked(hustler_input::in_vehicle());
+    if horizontal == 0.0 {
         return;
     }
     let base = BASE.load(Ordering::Acquire);
@@ -338,5 +353,21 @@ mod tests {
             assert_eq!(adjusted(54.0, target), None);
         }
         assert_eq!(adjusted(130.0, 120.0), None);
+    }
+
+    #[test]
+    fn selects_separate_on_foot_and_vehicle_fov() {
+        let prev_foot = ASKED_ON_FOOT.swap(0, Ordering::Relaxed);
+        let prev_veh = ASKED_VEHICLE.swap(0, Ordering::Relaxed);
+        assert_eq!((asked(false), asked(true)), (0.0, 0.0));
+        set_on_foot(Some(95.0));
+        set_vehicle(Some(120.0));
+        assert_eq!(asked(false), 95.0);
+        assert_eq!(asked(true), 120.0);
+        set_on_foot(None);
+        assert_eq!(asked(false), 0.0);
+        assert_eq!(asked(true), 120.0);
+        ASKED_ON_FOOT.store(prev_foot, Ordering::Relaxed);
+        ASKED_VEHICLE.store(prev_veh, Ordering::Relaxed);
     }
 }

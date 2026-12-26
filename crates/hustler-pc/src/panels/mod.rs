@@ -87,10 +87,11 @@ pub(crate) fn figures(which: u8) {
     tell(Event::Changed);
 }
 
-/// The menu opens, or closes: F10, and a chord of the pad's.
+/// The menu opens, or closes: F10, Insert, and a chord of the pad's.
 pub fn toggle() {
     if THREAD.get().is_some() {
-        OPEN.fetch_xor(true, Relaxed);
+        let open = !OPEN.fetch_xor(true, Relaxed);
+        tracing::info!("panels: menu toggled open={open}");
         tell(Event::Changed);
     }
 }
@@ -114,6 +115,7 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F9: usize = 0x78;
     const F10: usize = 0x79;
+    const INSERT: usize = 0x2D;
     const STILL_DOWN: isize = 1 << 30;
     if THREAD.get().is_none() {
         return false;
@@ -121,7 +123,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
     let again = lparam & STILL_DOWN != 0;
     match (wparam, message) {
-        (F9 | F10, WM_KEYUP | WM_SYSKEYUP) => true,
+        (F9 | F10 | INSERT, WM_KEYUP | WM_SYSKEYUP) => true,
         (F9, _) if down => {
             if !again {
                 FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
@@ -129,7 +131,7 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        (F10, _) if down => {
+        (F10 | INSERT, _) if down => {
             if !again {
                 toggle();
             }

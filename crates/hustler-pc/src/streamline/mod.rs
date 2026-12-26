@@ -288,6 +288,28 @@ pub(crate) fn generates() -> bool {
     can_generate() && BETWEEN.load(Relaxed) > 0
 }
 
+/// Whether a non-Streamline frame generator (Skodar or XeSS) is currently generating frames.
+pub(crate) fn is_foreign_fg() -> bool {
+    generates() && maker() != Maker::Streamline
+}
+
+/// Whether Streamline's own DLSS-G is currently generating frames.
+pub(crate) fn is_streamline_generating() -> bool {
+    generates() && maker() == Maker::Streamline
+}
+
+/// Whether Streamline refused the Frame Warp distortion field since the last resize.
+static FIELD_REFUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn field_refused() -> bool {
+    FIELD_REFUSED.load(Relaxed)
+}
+
+/// Frames shown per rendered frame (1 when frame generation is inactive).
+pub(crate) fn shown_per_frame() -> u32 {
+    shown_for_each().map_or(1, |each| each.round().max(1.0) as u32)
+}
+
 /// Loads the library if the player wants something of it. Before there is a device.
 pub(crate) fn start(program: &Path) {
     let wish = Wish::now();
@@ -350,8 +372,14 @@ fn load(program: &Path) -> Result<(), String> {
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     // (NGX is there once for all of us, and looks for DLSS too only where it is told to when it starts, which is here: [`crate::dlss`] finds none otherwise.)
     let dlss = std::path::absolute(program.join("dlss")).map_err(|e| e.to_string())?;
-    let folders = [wide(&folder), wide(&dlss)];
-    let folders = folders.each_ref().map(|f| f.as_ptr());
+    let mut dirs = vec![wide(&folder), wide(&dlss)];
+    if let Some(lw) = crate::render::framewarp::latewarp_search_dir() {
+        let lw_path = std::path::absolute(Path::new(&lw)).unwrap_or_else(|_| Path::new(&lw).to_path_buf());
+        if lw_path != folder && lw_path != dlss {
+            dirs.push(wide(&lw_path));
+        }
+    }
+    let folders: Vec<*const u16> = dirs.iter().map(|f| f.as_ptr()).collect();
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
@@ -484,6 +512,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// The window's buffers are about to be made again: there are no pictures between until the first frames after that.
 pub(crate) fn resizing() {
     apart::again();
+    FIELD_REFUSED.store(false, Relaxed);
     if skodar_mode() {
         skodar::resizing();
     } else if maker() == Maker::Intel {
@@ -700,6 +729,44 @@ fn tell(
 /// So often the library may refuse to put pictures between two before it is not asked any more.
 const TRIES: u32 = 3;
 
+/// The distortion field's tag. Streamline holds a `VALID_UNTIL_PRESENT` tag
+/// until it is given another, so a frame no field describes has to clear it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FieldState {
+    field_tagged: bool,
+    field_refused: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldTag {
+    Set,
+    Clear,
+    Leave,
+}
+
+impl FieldState {
+    fn tag(&self, recorded: bool) -> FieldTag {
+        if recorded {
+            FieldTag::Set
+        } else if self.field_tagged {
+            FieldTag::Clear
+        } else {
+            FieldTag::Leave
+        }
+    }
+
+    fn sent(&mut self, tag: FieldTag, ok: bool) {
+        match tag {
+            FieldTag::Set => {
+                self.field_tagged = true;
+                self.field_refused |= !ok;
+            }
+            FieldTag::Clear if ok => self.field_tagged = false,
+            FieldTag::Clear | FieldTag::Leave => {}
+        }
+    }
+}
+
 /// What frame generation does now, and what came of it since the log heard of it last.
 #[derive(Default)]
 struct Now {
@@ -717,6 +784,10 @@ struct Now {
     apart: apart::Row,
     /// The last frame came with both.
     had: bool,
+    /// Frame Warp's distortion field tag state.
+    field: FieldState,
+    /// Recently tagged distortion fields kept alive until DLSS-G finishes reading them.
+    kept_fields: std::collections::VecDeque<crate::render::framewarp::field::Field>,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -750,7 +821,14 @@ pub(crate) fn shown_for_each() -> Option<f32> {
 }
 
 /// A present of the window's comes next: its frame's number (0: there is none). `apart`: if [`wants_apart`] asked for it, and there is an interface.
-pub(crate) fn before_present(size: [u32; 2], format: DXGI_FORMAT, buffers: u32, apart: Option<&Apart>) -> u64 {
+pub(crate) fn before_present(
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    buffers: u32,
+    apart: Option<&Apart>,
+    warp_field: Option<crate::render::framewarp::field::Field>,
+    warp_field_failed: bool,
+) -> u64 {
     settles_reflex();
     if skodar_mode() {
         let (n, described) = numbers::presents();
@@ -779,6 +857,7 @@ pub(crate) fn before_present(size: [u32; 2], format: DXGI_FORMAT, buffers: u32, 
         let now = now.get_or_insert_default();
         if generates() {
             let apart = now.gives(n, apart.filter(|_| described), size);
+            now.tag_field(n, warp_field.filter(|_| described), warp_field_failed, size);
             now.turn(its, described, size, format, buffers, apart);
         } else {
             now.rests(its);
@@ -829,9 +908,57 @@ impl Now {
         self.apart.next(format)
     }
 
+    /// Tags or clears Frame Warp's bidirectional distortion field for DLSS-G.
+    fn tag_field(
+        &mut self,
+        n: u64,
+        field: Option<crate::render::framewarp::field::Field>,
+        failed: bool,
+        size: [u32; 2],
+    ) {
+        let was_refused = self.field.field_refused;
+        self.field.field_refused |= failed;
+        let field_tag = self.field.tag(field.is_some());
+        if field_tag != FieldTag::Leave
+            && let (Some(library), Some(tok)) = (LIBRARY.get(), token(n))
+        {
+            let mut field_res = field.as_ref().map(|f| {
+                abi::Resource::from_d3d12_texture(&f.texture, crate::render::framewarp::field::REST.0 as u32)
+            });
+            let extent = abi::Extent::sized(field.as_ref().map_or(size, |f| f.size));
+            let tag = abi::ResourceTag::new(
+                field_res.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+                abi::BUFFER_BIDIRECTIONAL_DISTORTION_FIELD,
+                abi::VALID_UNTIL_PRESENT,
+                extent,
+            );
+            // SAFETY: live distortion field texture (or null to clear), open frame token.
+            let code = unsafe { (library.tag)(tok, &VIEW, &tag, 1, std::ptr::null_mut()) };
+            self.field.sent(field_tag, code == abi::RESULT_OK);
+            if code != abi::RESULT_OK && !was_refused {
+                tracing::warn!(
+                    "Streamline: refused Frame Warp distortion field ({}, {code}); pausing Frame Warp with FG until resize",
+                    abi::result_name(code)
+                );
+            }
+            if let Some(f) = field {
+                while self.kept_fields.len() >= 6 {
+                    self.kept_fields.pop_front();
+                }
+                self.kept_fields.push_back(f);
+            }
+        }
+        if self.field.field_refused {
+            FIELD_REFUSED.store(true, Relaxed);
+        }
+    }
+
     /// No pictures between until so many frames in a row were described again.
     fn rests(&mut self, its: &Between) {
         (self.row, self.had, self.apart) = (0, false, apart::Row::default());
+        self.field = FieldState::default();
+        self.kept_fields.clear();
+        FIELD_REFUSED.store(false, Relaxed);
         ON.store(false, Relaxed);
         if std::mem::take(&mut self.on) {
             // SAFETY: the library's function, with a description that lives for the call.

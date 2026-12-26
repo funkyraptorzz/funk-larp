@@ -77,11 +77,11 @@ pub(crate) struct View {
     pub(crate) to_world: Exact,
     pub(crate) from_world: Exact,
     pub(crate) to_clip: Exact,
-    from_clip: Exact,
+    pub(crate) from_clip: Exact,
     pub(crate) near: f32,
     pub(crate) far: f32,
-    angle: f32,
-    aspect: f32,
+    pub(crate) angle: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -130,6 +130,11 @@ impl View {
             angle: tall as f32,
             aspect: aspect as f32,
         })
+    }
+
+    /// From a place in this one's picture to the place in the other's.
+    pub(crate) fn clip_to_clip_of(&self, other: &View) -> Exact {
+        self.to(other)
     }
 
     /// From a place in this one's picture to the place in the other's.

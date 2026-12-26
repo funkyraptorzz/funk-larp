@@ -163,6 +163,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::TextureSharpness if word == "soft" => Some(1.0),
         // (Any part, not only those of the menus.)
         Target::UpscalerScale if choice(of, text).flatten().is_none() => part(text, 0.33, 1.0),
+        Target::FrameWarpReach => number(text, 0.25, 15.0),
         // (Any strength, not only those of the menus.)
         Target::Controller(Controller::HapticsGain) => {
             let db: f64 = word.trim_end_matches("db").trim().parse().ok()?;
@@ -187,7 +188,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
 /// The menu has a few choices for it, but any number between them does as well (and any colour).
 fn any_number(of: &Setting) -> bool {
     use Target::*;
-    let any = matches!(of.target, UpscalerScale | DrawScale | CrowdDensity | TrafficDensity | HdrWhite | HdrBrightest | Exposure | PanelScale);
+    let any = matches!(of.target, UpscalerScale | FrameWarpReach | DrawScale | CrowdDensity | TrafficDensity | HdrWhite | HdrBrightest | Exposure | PanelScale);
     any || of.key == "frame_rate" || matches!(of.target, Controller(self::Controller::HapticsGain | self::Controller::LightBar))
 }
 
@@ -402,7 +403,9 @@ fn tell(o: &Opt) {
         Target::TextureSharpness => crate::render::soften(value.unwrap_or(0.0)),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
         Target::NoLetterbox => engine::letterbox::leave_out(value == Some(1.0)),
-        Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::FirstPersonFovOnFoot => engine::view_angle::set_on_foot(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::FirstPersonFovVehicle => engine::view_angle::set_vehicle(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::NoFilter(bit) => engine::timecycle::set(bit, value == Some(1.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
@@ -411,6 +414,12 @@ fn tell(o: &Opt) {
         Target::UpscalerScale => crate::dlss::draws(value),
         Target::DlssPreset => crate::dlss::takes_model(value),
         Target::Reflex => crate::streamline::wants_reflex(value),
+        Target::FrameWarp => crate::render::framewarp::set_mode(if value.is_some_and(|v| v != 0.0) {
+            crate::render::framewarp::Mode::On
+        } else {
+            crate::render::framewarp::Mode::Off
+        }),
+        Target::FrameWarpReach => crate::render::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FrameGeneration => crate::streamline::wants_between(value),
         Target::HdrWhite => crate::render::bright::white_is(value),
         Target::Exposure => crate::render::screen_light(value.unwrap_or(0.0)),
@@ -436,6 +445,7 @@ fn tell_pad(what: Controller, value: Option<f64>) {
             (v >= 0.0).then_some(colour)
         })),
         Controller::Touchpad => controller::touchpad(value.map(|v| v as u8)),
+        Controller::ViewFirstPerson => controller::view_first_person(value.map(|v| v != 0.0)),
     }
 }
 
@@ -550,7 +560,7 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
     use Target::*;
-    let later = [FrameWarp, Sharpener, NeuralRendering, NeuralRenderingScale];
+    let later = [Sharpener, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
     later.contains(&of.target) || ["sync_interval", "scaling_mode"].contains(&of.key)
 }
@@ -567,7 +577,12 @@ fn drawn_for((w, h): (u32, u32), of: &Setting, text: &str) -> Option<[i32; 2]> {
 
 /// Why an option does nothing in this run, though it was to when the game started.
 pub(crate) fn missing(of: &Setting) -> Option<&'static str> {
-    crate::dlss::missing(of.target).or_else(|| crate::streamline::missing(of.target))
+    if matches!(of.target, Target::NoFilter(_)) && engine::timecycle::other_code() {
+        return Some("Another mod (such as VISE) already hooked timecycle; nofilter is left to it.");
+    }
+    crate::dlss::missing(of.target)
+        .or_else(|| crate::streamline::missing(of.target))
+        .or_else(|| crate::render::framewarp::missing(of.target))
 }
 
 /// What it changes was not there when the game started: it counts from the next start on.

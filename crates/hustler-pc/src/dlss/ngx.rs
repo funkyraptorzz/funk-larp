@@ -26,6 +26,8 @@ pub(crate) const PRESET_M: u32 = 13;
 const VERSION: u32 = 0x15;
 const SUPER_SAMPLING: i32 = 1;
 const RAY_RECONSTRUCTION: i32 = 13;
+/// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
+const LATEWARP: i32 = 15;
 /// Ray Reconstruction's model "F".
 const PRESET_F: u32 = 6;
 
@@ -274,10 +276,16 @@ impl Ngx {
             )
         };
         // (For good: the core may look there at any time.)
-        let folders: &'static [*const u16; 1] = Box::leak(Box::new([Box::leak(wide(models.as_os_str()).into_boxed_slice()).as_ptr()]));
+        let mut dir_ptrs: Vec<*const u16> = vec![Box::leak(wide(models.as_os_str()).into_boxed_slice()).as_ptr()];
+        if let Some(lw) = crate::render::framewarp::latewarp_search_dir()
+            && Path::new(&lw) != models
+        {
+            dir_ptrs.push(Box::leak(wide(std::ffi::OsStr::new(&lw)).into_boxed_slice()).as_ptr());
+        }
+        let folders: &'static [*const u16] = Box::leak(dir_ptrs.into_boxed_slice());
         let info: &'static Info = Box::leak(Box::new(Info {
             folders: folders.as_ptr(),
-            count: 1,
+            count: folders.len() as u32,
             internal: std::ptr::null_mut(),
             log: std::ptr::null(),
             level: 0,
@@ -313,6 +321,67 @@ impl Ngx {
         };
         drop(map);
         Ok(Ngx { allocate, destroy, make, evaluate, release, layout, reconstruction, calls: Mutex::new(()) })
+    }
+
+    /// Initializes the NGX core without requiring `nvngx_dlss.dll` (for Reflex 2
+    /// Frame Warp when DLSS upscaling is disabled or FSR is selected).
+    pub(crate) fn start_for_latewarp(device: &ID3D12Device, search_dir: &Path, data: &Path) -> Result<Ngx, String> {
+        let core = core()?;
+        // SAFETY: the core's functions, with the signatures of `nvsdk_ngx.h`.
+        let (init, allocate, destroy, make, evaluate, release) = unsafe {
+            (
+                std::mem::transmute::<usize, Init>(export(core, c"NVSDK_NGX_D3D12_Init_ProjectID")?),
+                std::mem::transmute::<usize, Get>(export(core, c"NVSDK_NGX_D3D12_AllocateParameters")?),
+                std::mem::transmute::<usize, Destroy>(export(core, c"NVSDK_NGX_D3D12_DestroyParameters")?),
+                std::mem::transmute::<usize, Make>(export(core, c"NVSDK_NGX_D3D12_CreateFeature")?),
+                std::mem::transmute::<usize, Evaluate>(export(core, c"NVSDK_NGX_D3D12_EvaluateFeature")?),
+                std::mem::transmute::<usize, Release>(export(core, c"NVSDK_NGX_D3D12_ReleaseFeature")?),
+            )
+        };
+        let folders: &'static [*const u16; 1] = Box::leak(Box::new([Box::leak(wide(search_dir.as_os_str()).into_boxed_slice()).as_ptr()]));
+        let info: &'static Info = Box::leak(Box::new(Info {
+            folders: folders.as_ptr(),
+            count: 1,
+            internal: std::ptr::null_mut(),
+            log: std::ptr::null(),
+            level: 0,
+            others_off: false,
+        }));
+        const PROJECT: &CStr = c"0b6c8f0e-6f0f-4c39-8f5e-6a4b7f1d2c93";
+        // SAFETY: the core's function, whole texts, and a device that lives as long as the program.
+        let result = unsafe { init(PROJECT.as_ptr().cast(), 0, c"1.0".as_ptr().cast(), wide(data.as_os_str()).as_ptr(), device.as_raw(), VERSION, info) };
+        if !succeeded(result) {
+            return Err(format!("NGX does not start ({})", said(result)));
+        }
+        // SAFETY: the core's functions.
+        let layout = unsafe { probe(allocate, destroy)? };
+        Ok(Ngx {
+            allocate,
+            destroy,
+            make,
+            evaluate,
+            release,
+            layout,
+            reconstruction: Err("not initialized for Ray Reconstruction".into()),
+            calls: Mutex::new(()),
+        })
+    }
+
+    /// Allocates a Reflex 2 Latewarp (NGX Feature 15) handle wrapper.
+    pub(crate) fn latewarp(self: &Arc<Ngx>) -> Result<Latewarp, String> {
+        let _one = self.one_at_a_time();
+        // SAFETY: the core's functions.
+        let map = unsafe { Map::new(self.allocate, self.destroy, self.layout)? };
+        Ok(Latewarp {
+            ngx: self.clone(),
+            map: ManuallyDrop::new(map),
+            handle: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            frame_id: 0,
+            mats: [[0.0; 16]; 4],
+            failed: false,
+        })
     }
 
     /// Whether there is Ray Reconstruction, or why not.
@@ -568,6 +637,161 @@ impl Drop for Feature {
             (self.ngx.release)(self.handle);
             ManuallyDrop::drop(&mut self.map);
         }
+    }
+}
+
+/// NVIDIA Reflex 2 Latewarp (NGX Feature ID 15, `nvngx_latewarp.dll`).
+pub(crate) struct Latewarp {
+    ngx: Arc<Ngx>,
+    map: ManuallyDrop<Map>,
+    handle: *mut c_void,
+    width: u32,
+    height: u32,
+    frame_id: u32,
+    /// Stable storage for the 4 camera matrices passed by pointer to NGX Evaluate.
+    mats: [[f32; 16]; 4],
+    failed: bool,
+}
+
+// SAFETY: accessed under the caller's mutex and `ngx.one_at_a_time()`.
+unsafe impl Send for Latewarp {}
+
+impl Latewarp {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub(crate) fn release_feature(&mut self) {
+        if !self.handle.is_null() {
+            let _one = self.ngx.one_at_a_time();
+            // SAFETY: handle created by `self.ngx.make`.
+            unsafe { (self.ngx.release)(self.handle) };
+        }
+        self.handle = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "NGX Latewarp evaluate inputs")]
+    pub(crate) fn evaluate(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        hudless: &ID3D12Resource,
+        depth: &ID3D12Resource,
+        output: &ID3D12Resource,
+        out_size: [u32; 2],
+        depth_size: [u32; 2],
+        depth_inverted: bool,
+        mats: [[f32; 16]; 4],
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        let _one = self.ngx.one_at_a_time();
+        let map = &*self.map;
+
+        if self.handle.is_null() || self.width != out_size[0] || self.height != out_size[1] {
+            if !self.handle.is_null() {
+                // SAFETY: caller ensures GPU idle on resize.
+                unsafe { (self.ngx.release)(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+            map.set_u32(c"Latewarp.Output.Width", out_size[0]);
+            map.set_u32(c"Latewarp.Output.Height", out_size[1]);
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: valid command list, feature ID 15, live params.
+            let r = unsafe { (self.ngx.make)(list.as_raw(), LATEWARP, map.params, &mut handle) };
+            if !succeeded(r) || handle.is_null() {
+                tracing::warn!(
+                    result = said(r),
+                    width = out_size[0],
+                    height = out_size[1],
+                    "frame warp (Reflex 2): CreateFeature(15) failed"
+                );
+                self.failed = true;
+                return false;
+            }
+            self.handle = handle;
+            self.width = out_size[0];
+            self.height = out_size[1];
+            tracing::info!(width = out_size[0], height = out_size[1], "frame warp (Reflex 2): NGX feature 15 created");
+        }
+
+        // Populate the 4 row-major camera matrices and leave `Latewarp.MatrixBuffer`
+        // null so `nvngx_latewarp.dll` selects Kernel D (clean single-pass gather,
+        // no scatter holes or blue-noise dither) whenever rotation < 2.0 deg.
+        self.mats = mats;
+
+        map.set_resource(c"Latewarp.HudlessColor", Some(hudless));
+        map.set_resource(c"Depth", Some(depth));
+        map.set_resource(c"Output", Some(output));
+        map.set_resource(c"Latewarp.Backbuffer", None);
+        map.set_resource(c"Latewarp.UIColorAlpha", None);
+        map.set_resource(c"MotionVectors", None);
+        map.set_resource(c"Latewarp.NoWarpMask", None);
+        map.set_resource(c"Latewarp.MatrixBuffer", None);
+
+        map.set_pointer(c"Latewarp.WorldToViewMatrix", self.mats[0].as_ptr().cast());
+        map.set_pointer(c"Latewarp.ViewToClipMatrix", self.mats[1].as_ptr().cast());
+        map.set_pointer(c"Latewarp.PrevRenderedWorldToViewMatrix", self.mats[2].as_ptr().cast());
+        map.set_pointer(c"Latewarp.PrevRenderedViewToClipMatrix", self.mats[3].as_ptr().cast());
+
+        let set_rect = |bx: &CStr, by: &CStr, bw: &CStr, bh: &CStr, w: u32, h: u32| {
+            map.set_u32(bx, 0);
+            map.set_u32(by, 0);
+            map.set_u32(bw, w);
+            map.set_u32(bh, h);
+        };
+        set_rect(
+            c"Latewarp.HudlessColor.Subrect.Base.X",
+            c"Latewarp.HudlessColor.Subrect.Base.Y",
+            c"Latewarp.HudlessColor.Subrect.Width",
+            c"Latewarp.HudlessColor.Subrect.Height",
+            out_size[0],
+            out_size[1],
+        );
+        set_rect(
+            c"Latewarp.Output.Subrect.Base.X",
+            c"Latewarp.Output.Subrect.Base.Y",
+            c"Latewarp.Output.Subrect.Width",
+            c"Latewarp.Output.Subrect.Height",
+            out_size[0],
+            out_size[1],
+        );
+        set_rect(
+            c"Latewarp.Depth.Subrect.Base.X",
+            c"Latewarp.Depth.Subrect.Base.Y",
+            c"Latewarp.Depth.Subrect.Width",
+            c"Latewarp.Depth.Subrect.Height",
+            depth_size[0],
+            depth_size[1],
+        );
+
+        map.set_i32(c"Latewarp.DepthInverted", i32::from(depth_inverted));
+        map.set_i32(c"Latewarp.IsRenderedFrame", 0);
+        map.set_u32(c"Latewarp.EvalFlags", 0);
+        map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        map.set_u32(c"Latewarp.FrameID", self.frame_id);
+
+        // SAFETY: inputs in NON_PIXEL_SHADER_RESOURCE, output in UNORDERED_ACCESS,
+        // `self.mats` lives throughout the evaluate call.
+        let r = unsafe { (self.ngx.evaluate)(list.as_raw(), self.handle, map.params, std::ptr::null()) };
+        if !succeeded(r) {
+            tracing::warn!(result = said(r), "frame warp (Reflex 2): EvaluateFeature failed");
+            self.failed = true;
+            return false;
+        }
+        true
+    }
+}
+
+impl Drop for Latewarp {
+    fn drop(&mut self) {
+        self.release_feature();
+        let _one = self.ngx.one_at_a_time();
+        // SAFETY: map allocated by `self.ngx.allocate`.
+        unsafe { ManuallyDrop::drop(&mut self.map) };
     }
 }
 

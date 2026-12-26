@@ -381,6 +381,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let changed = LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked;
     drop(tick);
     if changed {
+        crate::warp_look_locked(locked);
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
     if block_locked {
@@ -399,6 +400,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let Look { dx, dy, looked } = take_look(block as usize, now_ms);
+    crate::warp_input_consumed([sens * sx, if inv_y { sens * sy } else { -sens * sy }]);
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
@@ -539,6 +541,7 @@ fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     *latch = Latch::NEW;
     RAW_DELTA.clear();
+    crate::warp_discard_mouse();
 }
 
 /// Discards accumulated raw mouse counts so camera transitions do not jump.
@@ -938,6 +941,7 @@ fn raw_input(lparam: isize) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
         } else {
             RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
+            crate::warp_mouse_counts(mouse.lLastX, mouse.lLastY);
         }
     }
 }

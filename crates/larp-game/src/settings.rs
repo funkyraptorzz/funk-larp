@@ -35,9 +35,12 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
-    /// Native experimental Frame Warp & Async Reprojection (`larp_gpu::framewarp`):
-    /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
+    /// Native experimental Frame Warp (`render::framewarp`): 0 off
+    /// (default), 1 on (NVIDIA Reflex 2, `nvngx_latewarp.dll`).
     FrameWarp,
+    /// The most Frame Warp turns a frame, in degrees
+    /// (`render::framewarp::set_reach`): 1.0 to 4.0, default 1.9.
+    FrameWarpReach,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -75,8 +78,14 @@ pub enum Target {
     FirstPerson,
     /// The black bars of cutscenes and the idle camera left out (`hustler-pc` `engine::letterbox`): 0 off, 1 on.
     NoLetterbox,
-    /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
-    FirstPersonFov,
+    /// Horizontal field of view in whole degrees at 16:9 while on foot in first person. Default leaves the camera alone.
+    FirstPersonFovOnFoot,
+    /// Horizontal field of view in whole degrees at 16:9 while in a vehicle in first person. Default leaves the camera alone.
+    FirstPersonFovVehicle,
+    /// One group of the title's screen filters held at its neutral
+    /// timecycle values (`hustler-pc` `engine::timecycle`, native nofilter): the
+    /// group's bit ([`NOFILTER_VIGNETTE`] ...); 0 the title's, 1 off.
+    NoFilter(u8),
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -154,7 +163,20 @@ pub enum Controller {
     /// Swipes on the touchpad: 0 off, 1 on, 2 on and with a click of its
     /// right half as Menu.
     Touchpad,
+    /// Hold View (or DualSense touchpad click) alone for 0.5 s to toggle
+    /// first-person view: 0 off, 1 on.
+    ViewFirstPerson,
 }
+
+/// Native nofilter's groups, the bits of [`Target::NoFilter`] (after
+/// nofilter.luau's four settings): the vignette and screen gradient, the
+/// colour filter, film grain, lens effects.
+pub const NOFILTER_VIGNETTE: u8 = 1 << 0;
+pub const NOFILTER_COLOR: u8 = 1 << 1;
+pub const NOFILTER_GRAIN: u8 = 1 << 2;
+pub const NOFILTER_LENS: u8 = 1 << 3;
+/// Every group.
+pub const NOFILTER_ALL: u8 = NOFILTER_VIGNETTE | NOFILTER_COLOR | NOFILTER_GRAIN | NOFILTER_LENS;
 
 /// The choice "auto" of a [`Controller`]'s: on with a PlayStation pad. (No
 /// small number: `LARP_DS_TRIGGERS` has tests at 2 and 3.)
@@ -177,6 +199,7 @@ impl Target {
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::AsyncCompute => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("dlss"),
@@ -186,7 +209,8 @@ impl Target {
             Target::MfgUnlocker => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::NoLetterbox => Some("off"),
-            Target::FirstPersonFov => Some("game"),
+            Target::FirstPersonFovOnFoot | Target::FirstPersonFovVehicle => Some("game"),
+            Target::NoFilter(_) => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
             Target::HudPlacement => Some("centered"),
             Target::DisplayMode => Some("borderless"),
@@ -204,7 +228,7 @@ impl Target {
             Target::MenuSee => Some("0%"),
             Target::Controller(Controller::Haptics | Controller::Triggers) => Some("auto"),
             Target::Controller(Controller::HapticsGain) => Some("20 dB"),
-            Target::Controller(Controller::Speaker | Controller::Touchpad) => Some("on"),
+            Target::Controller(Controller::Speaker | Controller::Touchpad | Controller::ViewFirstPerson) => Some("on"),
             Target::Controller(Controller::TriggerStrength) => Some("strong"),
             Target::Controller(Controller::LightBar) => Some("dynamic"),
             Target::Language => Some("auto"),
@@ -220,6 +244,7 @@ impl Target {
             | Target::DlssPreset
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -234,7 +259,9 @@ impl Target {
             | Target::MfgUnlocker
             | Target::FirstPerson
             | Target::NoLetterbox
-            | Target::FirstPersonFov
+            | Target::FirstPersonFovOnFoot
+            | Target::FirstPersonFovVehicle
+            | Target::NoFilter(_)
             | Target::ScreenEffect(_)
             | Target::HudPlacement
             | Target::HudScale
@@ -423,7 +450,7 @@ pub struct Setting {
 impl Setting {
     /// Parsed and preserved in settings.ini, never listed by either settings UI.
     pub const fn ini_only(&self) -> bool {
-        matches!(self.target, Target::FrameWarp)
+        false
     }
 
     /// The offered choice of the number `n`, or the one the title does the
@@ -735,6 +762,7 @@ const fn unread(
 /// and saved again, under the current key.
 pub const RENAMED_KEYS: &[(&str, &str)] = &[
     ("panel_side", "panel_corner"),
+    ("first_person_fov", "fov_first_on_foot"),
     ("lod_scale", "object_detail_distance"),
     ("tex_lod_scale_global", "texture_distance_all"),
     ("tex_lod_scale_mat_high", "texture_distance_high_mat"),
@@ -1057,12 +1085,22 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        label: "Reflex 2 Frame Warp",
+        about: "Experimental NVIDIA Reflex 2 Frame Warp (needs nvngx_latewarp.dll in bin\\dlss\\ or bin\\streamline\\). Warps each HUDless 3D frame to your latest aim right before display while keeping the HUD unwarped. Works with Streamline DLSS-G (not other FG). Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp reach",
+        about: "Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP_MAX_DEG"),
     },
     Setting {
         key: "texture_sharpness",
@@ -1115,11 +1153,27 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
-        key: "first_person_fov",
+        key: "fov_first_on_foot",
         page: Page::Picture,
-        label: "First-person FOV",
-        about: "Base horizontal field of view at 16:9. Zoom still works.",
-        target: Target::FirstPersonFov,
+        label: "FOV: first person, on foot",
+        about: "Base horizontal field of view at 16:9 on foot in first person. Zoom still works.",
+        target: Target::FirstPersonFovOnFoot,
+        choices: degrees![
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "fov_first_vehicle",
+        page: Page::Picture,
+        label: "FOV: first person, vehicle",
+        about: "Base horizontal field of view at 16:9 in a vehicle in first person. Zoom still works.",
+        target: Target::FirstPersonFovVehicle,
         choices: degrees![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
@@ -1169,6 +1223,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "nofilter_vignette",
+        page: Page::Picture,
+        label: "No filter: vignette",
+        about: "On: holds the title's vignette and dark screen edges at neutral (timecycle). Live. Build 1.0.2.1 only. Off by default.",
+        target: Target::NoFilter(NOFILTER_VIGNETTE),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_VIGNETTE"),
+    },
+    Setting {
+        key: "nofilter_color",
+        page: Page::Picture,
+        label: "No filter: colour filter",
+        about: "On: removes the warm yellow/green tint of the title's colour temperature (timecycle). Live. Build 1.0.2.1 only. Off by default.",
+        target: Target::NoFilter(NOFILTER_COLOR),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_COLOR"),
+    },
+    Setting {
+        key: "nofilter_grain",
+        page: Page::Picture,
+        label: "No filter: film grain",
+        about: "On: removes the film grain some of the title's screen effects add (timecycle). Live. Build 1.0.2.1 only. Off by default.",
+        target: Target::NoFilter(NOFILTER_GRAIN),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_GRAIN"),
+    },
+    Setting {
+        key: "nofilter_lens",
+        page: Page::Picture,
+        label: "No filter: lens effects",
+        about: "On: removes chromatic aberration and lens distortion from the title's screen effects (timecycle). Live. Build 1.0.2.1 only.",
+        target: Target::NoFilter(NOFILTER_LENS),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NOFILTER_LENS"),
     },
     Setting {
         key: "no_letterbox",
@@ -1405,6 +1499,7 @@ pub const SETTINGS: &[Setting] = &[
     controller("ds_trigger_strength", "Trigger strength", "How strong the resistance in the triggers is.", Controller::TriggerStrength, &[c("strong", 0.0), c("medium", 1.0), c("weak", 2.0), c("off", 3.0)], "LARP_DS_TRIGGER_STRENGTH"),
     controller("ds_lightbar", "Light bar", "Dynamic: the colours the game gives it (police lights and the like). Or always one colour, or none.", Controller::LightBar, LIGHT_BARS, "LARP_DS_LIGHTBAR"),
     controller("ds_touchpad", "Touchpad", "One finger moves the map and two zoom it; elsewhere swipes are the D-pad. Split: a click on its right half is Options as well.", Controller::Touchpad, &[c("off", 0.0), c("map", 3.0), c("on", 1.0), c("split", 2.0)], "LARP_DS_TOUCHPAD"),
+    controller("pad_view_first_person", "Touchpad / View first person", "On: hold the DualSense touchpad click (or Xbox View) alone for 0.5 s while playing to toggle first-person view.", Controller::ViewFirstPerson, SWITCH, "LARP_PAD_VIEW_FIRST_PERSON"),
     Setting {
         key: "language",
         page: Page::Picture,
@@ -1638,7 +1733,7 @@ mod tests {
     #[test]
     fn a_pads_options_are_ours_count_at_once_and_have_a_usual_choice() {
         let all: Vec<_> = SETTINGS.iter().filter(|s| s.page == Page::Controller).collect();
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 8);
         for s in all {
             assert!(matches!(s.target, Target::Controller(_)) && !s.target.in_block() && !s.at_launch() && !s.ini_only(), "{}", s.key);
             assert_eq!(s.when, When::Now, "{}", s.key);
@@ -1913,5 +2008,26 @@ mod traced_tests {
                 "water_reflection_ssr",
             ]
         );
+    }
+
+    #[test]
+    fn nofilter_rows_are_four_live_switches_off_by_default_one_bit_each() {
+        use super::{NOFILTER_ALL, Page, SETTINGS, Target, When};
+        let rows: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::NoFilter(_))).collect();
+        let keys: Vec<_> = rows.iter().map(|s| s.key).collect();
+        assert_eq!(keys, ["nofilter_vignette", "nofilter_color", "nofilter_grain", "nofilter_lens"]);
+        let mut bits = 0u8;
+        for s in rows {
+            let Target::NoFilter(bit) = s.target else { unreachable!() };
+            assert_eq!(bit.count_ones(), 1, "{}", s.key);
+            assert_eq!(bits & bit, 0, "unique bit for {}", s.key);
+            bits |= bit;
+            assert_eq!(s.page, Page::Picture);
+            assert_eq!(s.when, When::Now);
+            assert_eq!(s.target.layer_default(), Some("off"));
+            let env = s.env.expect("a LARP_NOFILTER_ variable");
+            assert!(env.starts_with("LARP_NOFILTER_"), "{env}");
+        }
+        assert_eq!(bits, NOFILTER_ALL);
     }
 }

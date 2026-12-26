@@ -53,6 +53,7 @@ pub(crate) mod files;
 mod files_card;
 mod files_tiles;
 mod film;
+pub mod framewarp;
 pub mod frames;
 pub(crate) mod handles;
 mod hooks;

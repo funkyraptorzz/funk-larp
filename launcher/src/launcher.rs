@@ -229,7 +229,22 @@ pub const PAGES: [Page; 13] = [
             ("HDR", &[g("hdr"), g("hdr_interface_white"), g("hdr_brightest")]),
             (
                 "Picture",
-                &[g("exposure"), g("gamma"), g("vignette"), g("aim_vignette"), g("dark_edges"), g("heat_haze"), g("depth_of_field"), g("no_letterbox"), g("motion_blur"), g("motion_blur_scale")],
+                &[
+                    g("exposure"),
+                    g("gamma"),
+                    g("vignette"),
+                    g("aim_vignette"),
+                    g("dark_edges"),
+                    g("heat_haze"),
+                    g("nofilter_vignette"),
+                    g("nofilter_color"),
+                    g("nofilter_grain"),
+                    g("nofilter_lens"),
+                    g("depth_of_field"),
+                    g("no_letterbox"),
+                    g("motion_blur"),
+                    g("motion_blur_scale"),
+                ],
             ),
             ("HUD", &[g("hud_placement"), g("hud_scale"), x("virtual_hud")]),
             ("Performance panel", &[g("perf_overlay"), g("panel_scale"), g("panel_corner")]),
@@ -242,7 +257,7 @@ pub const PAGES: [Page; 13] = [
         groups: &[
             ("Upscaler", &[g("upscaler"), g("upscaler_mode"), g("dlss_preset"), g("upscaler_sharpening"), g("texture_sharpness")]),
             ("Frame generation", &[g("frame_generation"), g("frame_generator"), g("mfg_unlocker")]),
-            ("Latency", &[g("reflex")]),
+            ("Latency", &[g("reflex"), g("frame_warp"), g("frame_warp_reach")]),
         ],
     },
     Page {
@@ -297,7 +312,7 @@ pub const PAGES: [Page; 13] = [
         groups: &[
             ("Triggers", &[g("ds_triggers"), g("ds_trigger_strength")]),
             ("Haptics and sound", &[g("ds_haptics"), g("haptics_gain"), g("ds_speaker")]),
-            ("Light bar and touchpad", &[g("ds_lightbar"), g("ds_touchpad")]),
+            ("Light bar and touchpad", &[g("ds_lightbar"), g("ds_touchpad"), g("pad_view_first_person")]),
         ],
     },
     Page {
@@ -306,7 +321,7 @@ pub const PAGES: [Page; 13] = [
         blurb: "The game's files, what it starts with, and the folders.",
         groups: &[
             ("Program", &[Item::Program, Item::Runtime, Item::TakeOver]),
-            ("Game", &[x("movies"), g("first_person"), g("first_person_fov"), x("mods"), x("trainer"), Item::OwnedDlc, g("language")]),
+            ("Game", &[x("movies"), g("first_person"), g("fov_first_on_foot"), g("fov_first_vehicle"), x("mods"), x("trainer"), Item::OwnedDlc, g("language")]),
             ("Folders", &[Item::Folder(0), Item::Folder(1)]),
         ],
     },

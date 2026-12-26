@@ -78,6 +78,9 @@ pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
+/// `sl::kBufferTypeBidirectionalDistortionField` (2.14.16): how the tagged
+/// picture was distorted, for DLSS-G (`render::framewarp::field`).
+pub const BUFFER_BIDIRECTIONAL_DISTORTION_FIELD: u32 = 50;
 pub const BUFFER_BACKBUFFER: u32 = 53;
 
 // `sl::ResourceType` (a char).

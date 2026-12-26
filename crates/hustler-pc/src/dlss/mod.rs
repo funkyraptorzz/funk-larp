@@ -12,4 +12,5 @@ mod fsr;
 mod game;
 mod ngx;
 
-pub(crate) use game::{answers, draws, frame, function, maker, missing, on, pick, ready, render_size, size, start, takes_model, takes_sizes, wants_other_sizes};
+pub(crate) use game::{answers, draws, frame, function, maker, missing, ngx_for_latewarp, on, pick, ready, render_size, size, start, takes_model, takes_sizes, wants_other_sizes};
+pub(crate) use ngx::Latewarp;

@@ -1,0 +1,2512 @@
+//! Experimental NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX Feature ID 15).
+//!
+//! The look latch and pad polls publish coherent watermarks. At presentation,
+//! estimate only the motion newer than the rendered view, with a radial angle
+//! budget and an orbit inferred from recent camera positions. Keep UI unwarped.
+//!
+//! Attribution:
+//! - The online axis calibrator and trust gate are ported from
+//!   `chasmlol/reflex2-framewarp-reshade`.
+//! - The camera tuning controls, mirrored margins and field experiment adapt
+//!   `tomk134/vodka-fw` v0.7.0-fw4 (`02792df`, GPL-3.0-or-later).
+//! - The stick velocity predictor (`cam_rate`, `stick_mean`), the mouse
+//!   slow-pan smoother (`mouse_rate`, exact/rate blend), warp timing
+//!   normalization (`span`), `slow_fade`, the eased calibrator weight and the
+//!   enabled-mode defaults are adapted from `tomk134/vodka-fw` Build 21
+//!   (commit `0ede3b2`, `patches/vodka-v0.7.3-framewarp.patch`,
+//!   GPL-3.0-or-later) by tomk134 (`tomgks#1371` on Fluxer).
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use larp_game::settings::Target;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
+
+use crate::dlss::Latewarp;
+use crate::streamline::camera::View;
+
+/// The DLSS-G distortion field (`tomk134`'s Frame-Warp-with-Frame-Gen fix),
+/// recorded by [`present_warp`] and tagged by `crate::streamline`.
+pub(crate) mod field;
+mod margin;
+
+/// Selection mode (`settings.ini` `frame_warp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    /// Disabled (default): zero overhead.
+    Off = 0,
+    /// Enabled: NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX Feature 15).
+    On = 1,
+}
+
+impl Mode {
+    pub fn from_u8(v: u8) -> Self {
+        if v == 0 { Self::Off } else { Self::On }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "disabled" | "default" => Some(Self::Off),
+            "1" | "on" | "true" | "yes" | "enabled" | "auto" | "nvidia" | "reflex2" | "reflex 2"
+            | "latewarp" | "ngx" => Some(Self::On),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::On => "Reflex 2",
+        }
+    }
+}
+
+/// Active mode (off until selected in settings.ini or F10).
+static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+static ENV_INIT: OnceLock<CameraTuning> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CameraTuning {
+    orbit: f64,
+    stick_pitch: f64,
+}
+
+impl CameraTuning {
+    fn parse(orbit: Option<&str>, stick_pitch: Option<&str>) -> Self {
+        fn fraction(value: Option<&str>) -> f64 {
+            value
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .map_or(0.0, |v| v.clamp(0.0, 1.0))
+        }
+        Self {
+            orbit: fraction(orbit),
+            stick_pitch: fraction(stick_pitch),
+        }
+    }
+}
+
+/// An on/off environment switch: `0|off|false|no` and `1|on|true|yes`.
+/// Anything else (or unset) keeps `default`.
+fn switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => default,
+    }
+}
+
+/// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
+static WITH_FG: AtomicBool = AtomicBool::new(true);
+/// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
+const DEFAULT_REACH_DEG: f32 = 1.9;
+static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(DEFAULT_REACH_DEG.to_bits());
+static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+
+/// Parses `LARP_FRAME_WARP_MAX_DEG` using the same finite-and-clamped policy
+/// across both the GPU runtime and the F10 settings display.
+pub fn parse_reach_env(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|d| d.is_finite())
+        .map(|d| d.clamp(0.25, 15.0))
+}
+
+/// The most the warp turns a frame (degrees, before the camera's, frame rate's
+/// and zoom's shares): a valid `LARP_FRAME_WARP_MAX_DEG` wins, then the
+/// setting, then 1.9. Always within `0.25..=15`.
+fn resolve_reach(env: Option<&str>, setting: Option<f32>) -> f32 {
+    env.and_then(parse_reach_env)
+        .or(setting.filter(|d| d.is_finite()))
+        .unwrap_or(DEFAULT_REACH_DEG)
+        .clamp(0.25, 15.0)
+}
+
+/// `frame_warp_reach` from settings.ini or F10 (`None`: default 1.9 degrees).
+/// `LARP_FRAME_WARP_MAX_DEG` takes precedence when it holds a number.
+pub fn set_reach(degrees: Option<f32>) {
+    let env = std::env::var("LARP_FRAME_WARP_MAX_DEG").ok();
+    let reach = resolve_reach(env.as_deref(), degrees);
+    if MAX_DEG_BITS.swap(reach.to_bits(), Ordering::Relaxed) != reach.to_bits() {
+        tracing::info!(max_deg = reach, "frame warp: reach changed");
+    }
+}
+
+/// Why Frame Warp is or is not warping, as of the last presented frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WarpState {
+    /// Armed: nothing to warp on the last frame (a still camera or a reset).
+    Ready = 0,
+    /// The last frame was warped.
+    Active = 1,
+    /// `nvngx_latewarp.dll` was not found.
+    MissingDll = 2,
+    /// NGX or feature 15 failed (sticky for this session).
+    NgxFailed = 3,
+    /// Frame generation that takes no warped picture presents this frame:
+    /// Skodar or XeSS FG, or Streamline's DLSS-G with `LARP_FRAME_WARP_WITH_FG=0`.
+    BlockedByFg = 4,
+    /// Streamline refused the distortion field (until resize).
+    FieldRefused = 5,
+    /// The picture is stretched to the window, which bypasses the warp.
+    Stretched = 6,
+    /// Mouse input is in use and its scale is not yet known.
+    CalibratingMouse = 7,
+}
+
+impl WarpState {
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Active,
+            2 => Self::MissingDll,
+            3 => Self::NgxFailed,
+            4 => Self::BlockedByFg,
+            5 => Self::FieldRefused,
+            6 => Self::Stretched,
+            7 => Self::CalibratingMouse,
+            _ => Self::Ready,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn working(self) -> bool {
+        matches!(self, Self::Ready | Self::Active)
+    }
+}
+
+static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
+/// NGX allocation, feature creation or evaluation failed on the main path.
+static NGX_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Records why the last frame was (not) warped. Ignored while Frame Warp is off.
+pub(crate) fn note(state: WarpState) {
+    if active() {
+        STATE.store(state as u8, Ordering::Relaxed);
+    }
+}
+
+/// A resize clears a refused field; the next frame states its own reason.
+pub(crate) fn clear_field_refused() {
+    let _ = STATE.compare_exchange(
+        WarpState::FieldRefused as u8,
+        WarpState::Ready as u8,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
+    if !dll_present {
+        Some(WarpState::MissingDll)
+    } else if failed {
+        Some(WarpState::NgxFailed)
+    } else {
+        None
+    }
+}
+
+fn current_state() -> WarpState {
+    if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
+        return WarpState::MissingDll;
+    }
+    if NGX_FAILED.load(Ordering::Relaxed) {
+        return WarpState::NgxFailed;
+    }
+    if crate::streamline::is_foreign_fg() {
+        return WarpState::BlockedByFg;
+    }
+    WarpState::from_u8(STATE.load(Ordering::Relaxed))
+}
+
+/// For the settings UI: why Frame Warp is unavailable in this run.
+pub(crate) fn missing(target: Target) -> Option<&'static str> {
+    if target != Target::FrameWarp || !active() {
+        return None;
+    }
+    match current_state() {
+        WarpState::MissingDll => Some("nvngx_latewarp.dll not found in bin\\dlss\\ or bin\\streamline\\."),
+        WarpState::NgxFailed => Some("NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)."),
+        _ => None,
+    }
+}
+
+/// Lock states:
+/// - `BLOCK_LOCKED`: set by `hustler-input::mouselook` when `LookInputBlock` locks camera look.
+/// - `MENU_LOCKED`: set by `hustler-input::frame` while F10 settings menu owns input.
+static BLOCK_LOCKED: AtomicBool = AtomicBool::new(false);
+static MENU_LOCKED: AtomicBool = AtomicBool::new(false);
+static VEHICLE: AtomicBool = AtomicBool::new(false);
+static TRACE: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub fn set_vehicle(on: bool) {
+    VEHICLE.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+fn look_locked() -> bool {
+    BLOCK_LOCKED.load(Ordering::Acquire) || MENU_LOCKED.load(Ordering::Acquire)
+}
+
+#[inline]
+fn first_person_now() -> bool {
+    crate::engine::first_person::on()
+}
+
+/// Live telemetry counters (lock-free reads for overlay & status).
+static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
+static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
+static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
+/// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
+static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
+static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Initializes optional tuning overrides from `LARP_FRAME_WARP*` environment variables once.
+pub fn init_from_env() {
+    camera_tuning();
+}
+
+fn camera_tuning() -> &'static CameraTuning {
+    ENV_INIT.get_or_init(|| {
+        TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
+        let with_fg = std::env::var("LARP_FRAME_WARP_WITH_FG").ok();
+        WITH_FG.store(switch(with_fg.as_deref(), true), Ordering::Relaxed);
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_MAX_DEG")
+            && let Ok(deg) = v.trim().parse::<f32>()
+            && deg.is_finite()
+        {
+            MAX_DEG_BITS.store(deg.clamp(0.25, 15.0).to_bits(), Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_INPUT_DELAY_MS")
+            && let Ok(ms) = v.trim().parse::<f32>()
+            && ms.is_finite()
+        {
+            INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Ordering::Relaxed);
+        }
+        let orbit = std::env::var("LARP_FRAME_WARP_ORBIT").ok();
+        let pitch = std::env::var("LARP_FRAME_WARP_PITCH").ok();
+        let tuning = CameraTuning::parse(orbit.as_deref(), pitch.as_deref());
+        tracing::info!(
+            with_fg = WITH_FG.load(Ordering::Relaxed),
+            fg_field = fg_field(),
+            orbit = tuning.orbit,
+            stick_pitch = tuning.stick_pitch,
+            edge_pad = edge_pad(),
+            max_deg = f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)),
+            input_delay_ms = f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)),
+            "frame warp: effective tuning (LARP_FRAME_WARP_* overrides applied)"
+        );
+        tuning
+    })
+}
+
+/// Selected by `frame_warp` in settings.ini or F10.
+pub fn set_mode(mode: Mode) {
+    init_from_env();
+    let prev = MODE.swap(mode as u8, Ordering::AcqRel);
+    if prev != mode as u8 {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        tracing::info!(mode = mode.label(), "frame warp: mode changed");
+        STATE.store(WarpState::Ready as u8, Ordering::Relaxed);
+        if mode == Mode::Off {
+            ACTIVE_BACKEND.store(0, Ordering::Relaxed);
+            WARPED_FRAMES.store(0, Ordering::Relaxed);
+            SKIPPED_FRAMES.store(0, Ordering::Relaxed);
+            LAST_GPU_US.store(0, Ordering::Relaxed);
+            LAST_AGE_MS_X10.store(0, Ordering::Relaxed);
+            LAST_WARP_DEG_X100.store(0, Ordering::Relaxed);
+            CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            *GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+/// Current Frame Warp mode.
+#[inline]
+pub fn mode() -> Mode {
+    init_from_env();
+    Mode::from_u8(MODE.load(Ordering::Relaxed))
+}
+
+/// Fast-path check: true when Reflex 2 Frame Warp is enabled.
+#[inline]
+pub fn active() -> bool {
+    MODE.load(Ordering::Relaxed) != Mode::Off as u8
+}
+
+/// Whether `dlss::game` should capture depth + camera inputs for Frame Warp.
+#[inline]
+pub(crate) fn wants_inputs() -> bool {
+    active() && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
+}
+
+/// The optional field describes a rotation around the eye. A translated
+/// view needs depth-dependent disocclusion handling and cannot use it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WarpPath {
+    /// No frame is generated: the warped picture goes to the back buffer.
+    Direct,
+    /// DLSS-G is given the warped picture without a field (`LARP_FRAME_WARP_FG_FIELD=0`).
+    FrameGeneration,
+    /// DLSS-G is given the warped picture and its distortion field.
+    RotationField,
+}
+
+impl WarpPath {
+    fn for_generation(field: bool, refused: bool) -> Option<Self> {
+        match (field, refused) {
+            (false, _) => Some(Self::FrameGeneration),
+            (true, false) => Some(Self::RotationField),
+            (true, true) => None,
+        }
+    }
+
+    fn radius(self, radius: f64) -> f64 {
+        if self == Self::RotationField { 0.0 } else { radius }
+    }
+}
+
+pub(crate) fn present_path(foreign: bool, generating: bool, refused: bool) -> Result<WarpPath, WarpState> {
+    choose_path(foreign, generating, refused, WITH_FG.load(Ordering::Relaxed), fg_field())
+}
+
+fn choose_path(
+    foreign: bool,
+    generating: bool,
+    refused: bool,
+    with_fg: bool,
+    field: bool,
+) -> Result<WarpPath, WarpState> {
+    if foreign || (generating && !with_fg) {
+        Err(WarpState::BlockedByFg)
+    } else if generating {
+        WarpPath::for_generation(field, refused).ok_or(WarpState::FieldRefused)
+    } else {
+        Ok(WarpPath::Direct)
+    }
+}
+
+fn use_warped_picture(path: Option<WarpPath>, warped: bool, recorded: bool) -> bool {
+    warped
+        && match path {
+            Some(WarpPath::Direct | WarpPath::FrameGeneration) => true,
+            Some(WarpPath::RotationField) => recorded,
+            None => false,
+        }
+}
+
+/// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
+/// `0|off|false|no`).
+fn fg_field() -> bool {
+    static FIELD: OnceLock<bool> = OnceLock::new();
+    *FIELD.get_or_init(|| switch(std::env::var("LARP_FRAME_WARP_FG_FIELD").ok().as_deref(), true))
+}
+
+/// Default mirrored margin per edge, in output pixels.
+const DEFAULT_EDGE_PAD: u32 = 96;
+
+fn margin_pixels(value: Option<&str>) -> u32 {
+    value
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_EDGE_PAD)
+        .min(256)
+        / 8
+        * 8
+}
+
+fn edge_pad() -> u32 {
+    static PAD: OnceLock<u32> = OnceLock::new();
+    *PAD.get_or_init(|| margin_pixels(std::env::var("LARP_FRAME_WARP_EDGE_PAD").ok().as_deref()))
+}
+
+/// Snapshot of live Reflex 2 Frame Warp metrics.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct OverlayStats {
+    pub(crate) state: WarpState,
+    pub(crate) with_fg: bool,
+    pub(crate) gpu_us: u64,
+    pub(crate) age_ms: f32,
+    pub(crate) warp_deg: f32,
+}
+
+impl OverlayStats {
+    fn now() -> Self {
+        Self {
+            state: current_state(),
+            with_fg: WITH_FG.load(Ordering::Relaxed),
+            gpu_us: u64::from(LAST_GPU_US.load(Ordering::Relaxed)),
+            age_ms: LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
+            warp_deg: LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0,
+        }
+    }
+
+    fn status(&self, shown: u32) -> String {
+        let with = if shown > 1 { format!(" + DLSS-G {shown}x") } else { String::new() };
+        match self.state {
+            WarpState::MissingDll => "nvngx_latewarp.dll not found (put in bin\\dlss\\ or bin\\streamline\\)".to_owned(),
+            WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
+            WarpState::BlockedByFg if !self.with_fg => {
+                "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
+            }
+            WarpState::BlockedByFg => {
+                "Paused: frame generation is on (only Streamline DLSS-G can warp)".to_owned()
+            }
+            WarpState::FieldRefused => "Paused: DLSS-G refused the distortion field (until resize)".to_owned(),
+            WarpState::Stretched => "Paused: picture stretched to the window".to_owned(),
+            WarpState::CalibratingMouse => "NVIDIA Reflex 2 (calibrating mouse...)".to_owned(),
+            WarpState::Ready => format!("NVIDIA Reflex 2{with} ready (warps while the camera turns)"),
+            WarpState::Active if self.gpu_us > 0 && shown > 1 => format!(
+                "Reflex 2{with} | {} us GPU | input age {:.1} ms | {:.2} deg",
+                self.gpu_us, self.age_ms, self.warp_deg
+            ),
+            WarpState::Active if self.gpu_us > 0 => format!(
+                "NVIDIA Reflex 2 (NGX) | {} us GPU | input age {:.1} ms | {:.2} deg",
+                self.gpu_us, self.age_ms, self.warp_deg
+            ),
+            WarpState::Active => format!("NVIDIA Reflex 2 (NGX){with}"),
+        }
+    }
+}
+
+/// Lock-free live snapshot (`None` when Frame Warp is Off).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn overlay_stats() -> Option<OverlayStats> {
+    active().then(OverlayStats::now)
+}
+
+/// Live status string.
+#[allow(dead_code)]
+pub fn status() -> String {
+    overlay_stats()
+        .map(|s| s.status(crate::streamline::shown_per_frame()))
+        .unwrap_or_default()
+}
+
+// ============================================================================
+// 1. Live Raw Mouse + Controller Input Tracker & Online Camera Calibration
+// ============================================================================
+
+const STICK_SCALE: f64 = 1_000_000.0;
+const STICK_FRESH_NS: u64 = 50_000_000;
+
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn now_ns() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConsumedInput {
+    mouse_ts: u64,
+    stick_ts: u64,
+    stick_epoch: u64,
+    scale: [f64; 2],
+    generation: u64,
+    first: bool,
+    vehicle: bool,
+    frame_ns: u64,
+    pub(crate) mouse_x: i64,
+    pub(crate) mouse_y: i64,
+    pub(crate) stick_x: i64,
+    pub(crate) stick_y: i64,
+}
+
+pub(crate) fn snapshot_consumed() -> ConsumedInput {
+    if !active() {
+        return ConsumedInput::default();
+    }
+    let tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    ConsumedInput {
+        generation: GENERATION.load(Ordering::Acquire),
+        first: first_person_now(),
+        vehicle: VEHICLE.load(Ordering::Relaxed),
+        frame_ns: now_ns(),
+        ..tracker.consumed
+    }
+}
+
+#[inline]
+pub fn record_mouse_counts(dx: i32, dy: i32) {
+    if !active() || (dx == 0 && dy == 0) || look_locked() {
+        return;
+    }
+    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y) = tracker.live_mouse;
+    tracker.push_mouse(now_ns(), x + i64::from(dx), y + i64::from(dy));
+}
+
+pub fn mark_input_consumed(scale: [f32; 2]) {
+    if active() {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.consumed.scale = scale.map(f64::from);
+        tracker.consume_mouse(now_ns());
+    }
+}
+
+pub fn discard_mouse() {
+    if active() {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        if tracker.live_mouse != (tracker.consumed.mouse_x, tracker.consumed.mouse_y) {
+            tracker.consume_mouse(now_ns());
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[inline]
+pub fn set_look_locked(locked: bool) {
+    if BLOCK_LOCKED.swap(locked, Ordering::AcqRel) != locked {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[inline]
+pub fn set_menu_locked(locked: bool) {
+    if MENU_LOCKED.swap(locked, Ordering::AcqRel) != locked {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub fn record_stick(rx: f32, ry: f32) {
+    if !active() || look_locked() {
+        return;
+    }
+    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    if active() && !look_locked() {
+        let generation = GENERATION.load(Ordering::Acquire);
+        tracker.integrate_stick(now_ns(), generation, rx, ry);
+    }
+}
+
+fn stick_curve(rx: f32, ry: f32) -> (f64, f64) {
+    const DEADZONE: f64 = 0.12;
+    let x = f64::from(rx);
+    let y = f64::from(ry);
+    let mag = (x * x + y * y).sqrt();
+    if mag <= DEADZONE || !mag.is_finite() {
+        return (0.0, 0.0);
+    }
+    let norm = ((mag - DEADZONE) / (1.0 - DEADZONE)).min(1.0);
+    let shaped = norm * (0.45 + 0.55 * norm);
+    let scale = shaped / mag;
+    (x * scale, y * scale)
+}
+
+const CAL_WINDOW: usize = 15;
+const CAL_MIN_SAMPLES: usize = 8;
+const TRUST_MOST: i32 = 24;
+const TRUST_ON: i32 = 10;
+const TRUST_CUT: i32 = 3;
+
+#[derive(Clone, Debug)]
+pub(crate) struct AxisCalibrator {
+    per_unit: f64,
+    known: bool,
+    window: [f64; CAL_WINDOW],
+    count: usize,
+    next: usize,
+    trust: i32,
+    eased: f64,
+    min_delta: f64,
+    max_delta: f64,
+    min_abs_per_unit: f64,
+}
+
+impl AxisCalibrator {
+    fn new(min_delta: f64, max_delta: f64, min_abs_per_unit: f64) -> Self {
+        Self {
+            per_unit: 0.0,
+            known: false,
+            window: [0.0; CAL_WINDOW],
+            count: 0,
+            next: 0,
+            trust: 0,
+            eased: 0.0,
+            min_delta,
+            max_delta,
+            min_abs_per_unit,
+        }
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn is_trusted(&self) -> bool {
+        self.known && self.trust >= TRUST_ON
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn per_unit(&self) -> f64 {
+        if self.is_trusted() { self.per_unit } else { 0.0 }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.min_delta, self.max_delta, self.min_abs_per_unit);
+    }
+
+    fn observe_mouse(&mut self, delta: f64, angle: f64, scale: f64, old: f64) {
+        if (delta != 0.0 || self.known)
+            && scale.is_finite()
+            && scale.abs() >= self.min_abs_per_unit
+            && (!self.known || (scale - old).abs() > 0.04 * old.abs())
+        {
+            self.reset();
+            self.per_unit = scale;
+            self.known = true;
+            self.trust = 5;
+        }
+        self.measure(delta, angle);
+    }
+
+    fn weighted_scale(&self) -> f64 {
+        if !self.known {
+            return 0.0;
+        }
+        self.per_unit * self.eased
+    }
+
+    pub(crate) fn measure(&mut self, delta: f64, angle: f64) {
+        self.judge(delta, angle);
+        let weight = (self.trust as f64 / TRUST_ON as f64).clamp(0.0, 1.0);
+        let weight = weight * weight * (3.0 - 2.0 * weight);
+        self.eased += (weight - self.eased) * if weight < self.eased { 0.5 } else { 0.35 };
+    }
+
+    fn judge(&mut self, delta: f64, angle: f64) {
+        if delta.abs() < 1e-9 {
+            if angle.abs() > 0.01 {
+                self.trust = (self.trust - TRUST_CUT).max(0);
+            }
+            return;
+        }
+        if self.known {
+            let told = self.per_unit * delta;
+            let off = (angle - told).abs();
+            let tol = (1.5 * self.per_unit.abs()).min(0.0025) + 0.20 * told.abs();
+            if off <= tol {
+                self.trust = (self.trust + 1).min(TRUST_MOST);
+            } else {
+                self.trust = (self.trust - TRUST_CUT).max(0);
+            }
+        }
+        if delta.abs() < self.min_delta || delta.abs() > self.max_delta {
+            return;
+        }
+        self.window[self.next] = angle / delta;
+        self.next = (self.next + 1) % CAL_WINDOW;
+        self.count = (self.count + 1).min(CAL_WINDOW);
+        if self.count < CAL_MIN_SAMPLES {
+            return;
+        }
+        let mut sorted = [0.0f64; CAL_WINDOW];
+        sorted[..self.count].copy_from_slice(&self.window[..self.count]);
+        sorted[..self.count].sort_by(f64::total_cmp);
+        let middle = sorted[self.count / 2];
+        let agree = sorted[..self.count]
+            .iter()
+            .filter(|&&v| (v - middle).abs() <= 0.15 * middle.abs())
+            .count();
+        if middle.abs() >= self.min_abs_per_unit && agree * 10 >= self.count * 6 {
+            if self.known && self.min_delta >= 1.0 && !(0.15..=3.0).contains(&(middle / self.per_unit)) {
+                return;
+            }
+            self.per_unit = middle;
+            self.known = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MouseSample {
+    ts_ns: u64,
+    x: i64,
+    y: i64,
+}
+
+struct PoseTracker {
+    tuning: CameraTuning,
+    consumed: ConsumedInput,
+    live_mouse: (i64, i64),
+    correction: [f64; 2],
+    orbit: Orbit,
+    latest: Option<(View, ConsumedInput)>,
+    budget: f64,
+    mouse_history: VecDeque<MouseSample>,
+    stick_generation: u64,
+    stick_rx: f32,
+    stick_ry: f32,
+    mouse_yaw: AxisCalibrator,
+    mouse_pitch: AxisCalibrator,
+    cam_rate: [f64; 2],
+    cam_rate_ns: u64,
+    frame_s: f64,
+    stick_mean: [f64; 2],
+    suppressed_cam_sign: [f64; 2],
+    span: f64,
+    prev_view: Option<View>,
+    prev_consumed: Option<ConsumedInput>,
+}
+
+impl PoseTracker {
+    fn new(tuning: CameraTuning) -> Self {
+        Self {
+            tuning,
+            consumed: ConsumedInput::default(),
+            live_mouse: (0, 0),
+            correction: [0.0; 2],
+            orbit: Orbit::default(),
+            latest: None,
+            budget: 0.7,
+            mouse_history: VecDeque::with_capacity(512),
+            stick_generation: 0,
+            stick_rx: 0.0,
+            stick_ry: 0.0,
+            mouse_yaw: AxisCalibrator::new(6.0, 4000.0, 2e-5),
+            mouse_pitch: AxisCalibrator::new(6.0, 4000.0, 2e-5),
+            cam_rate: [0.0; 2],
+            cam_rate_ns: 0,
+            frame_s: 0.0,
+            stick_mean: [0.0; 2],
+            suppressed_cam_sign: [0.0; 2],
+            span: 0.0,
+            prev_view: None,
+            prev_consumed: None,
+        }
+    }
+
+    fn consume_mouse(&mut self, ts: u64) {
+        (self.consumed.mouse_x, self.consumed.mouse_y) = self.live_mouse;
+        self.consumed.mouse_ts = ts;
+    }
+
+    fn push_mouse(&mut self, ts_ns: u64, x: i64, y: i64) {
+        self.live_mouse = (x, y);
+        if self.mouse_history.len() >= 512 {
+            self.mouse_history.pop_front();
+        }
+        self.mouse_history.push_back(MouseSample { ts_ns, x, y });
+    }
+
+    fn live_mouse_at(&self, target: u64, base: ConsumedInput) -> (i64, i64) {
+        self.mouse_history
+            .iter()
+            .rev()
+            .find(|s| s.ts_ns <= target && s.ts_ns > base.mouse_ts)
+            .map_or((base.mouse_x, base.mouse_y), |s| (s.x, s.y))
+    }
+
+    fn integrate_stick(&mut self, ts_ns: u64, generation: u64, rx: f32, ry: f32) {
+        let prev_ts = self.consumed.stick_ts;
+        if ts_ns == 0 || ts_ns < prev_ts {
+            return;
+        }
+        let elapsed = ts_ns - prev_ts;
+        if prev_ts == 0 || generation != self.stick_generation || elapsed > STICK_FRESH_NS {
+            self.consumed.stick_epoch = self.consumed.stick_epoch.wrapping_add(1);
+        } else if elapsed != 0 {
+            let dt = elapsed as f64 * 1e-9;
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            self.consumed.stick_x += (sx * dt * STICK_SCALE).round() as i64;
+            self.consumed.stick_y += (sy * dt * STICK_SCALE).round() as i64;
+        }
+        self.consumed.stick_ts = ts_ns;
+        self.stick_generation = generation;
+        self.stick_rx = rx;
+        self.stick_ry = ry;
+    }
+
+    fn reset_prediction(&mut self) {
+        self.orbit = Orbit::default();
+        self.correction = [0.0; 2];
+        self.cam_rate = [0.0; 2];
+        self.cam_rate_ns = 0;
+        self.frame_s = 0.0;
+        self.stick_mean = [0.0; 2];
+        self.suppressed_cam_sign = [0.0; 2];
+        self.span = 0.0;
+        self.mouse_history.clear();
+        for a in [&mut self.mouse_yaw, &mut self.mouse_pitch] {
+            a.reset();
+        }
+    }
+
+    fn mouse_rate(&self, cutoff: u64) -> Option<[f64; 2]> {
+        let mut iter = self.mouse_history.iter().rev().skip_while(|s| s.ts_ns > cutoff);
+        let last = iter.next()?;
+        let gap = cutoff.saturating_sub(last.ts_ns);
+        if gap >= 80_000_000 {
+            return None;
+        }
+        let mut first = last;
+        let mut reports = 0u64;
+        for s in iter {
+            let span = last.ts_ns.saturating_sub(s.ts_ns);
+            if span > 150_000_000 {
+                break;
+            }
+            first = s;
+            reports += 1;
+            let travel = ((last.x - s.x) as f64).hypot((last.y - s.y) as f64);
+            if travel >= 16.0 && span >= 8_000_000 {
+                break;
+            }
+        }
+        let span = last.ts_ns.saturating_sub(first.ts_ns);
+        if reports == 0 || span < 8_000_000 {
+            return None;
+        }
+        if gap > (3 * span / reports).max(12_000_000) {
+            return None;
+        }
+        let counts = [(last.x - first.x) as f64, (last.y - first.y) as f64];
+        if counts == [0.0; 2] {
+            return None;
+        }
+        let seconds = span.max(cutoff.saturating_sub(first.ts_ns).saturating_sub(2_000_000)) as f64 * 1e-9;
+        Some([
+            self.mouse_yaw.weighted_scale() * counts[0] / seconds,
+            self.mouse_pitch.weighted_scale() * counts[1] / seconds,
+        ])
+    }
+
+    fn stick_rate(&self, now: u64) -> [f64; 2] {
+        if self.consumed.stick_ts == 0
+            || now.saturating_sub(self.consumed.stick_ts) >= STICK_FRESH_NS
+            || self.cam_rate_ns == 0
+            || now.saturating_sub(self.cam_rate_ns) >= 150_000_000
+        {
+            return [0.0; 2];
+        }
+        let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+        let held = |now: f64, mean: f64| {
+            if mean.abs() < 0.02 || now * mean <= 0.0 {
+                0.0
+            } else {
+                (now / mean).min(1.25)
+            }
+        };
+        let rate = [
+            self.cam_rate[0] * held(sx, self.stick_mean[0]),
+            self.cam_rate[1] * held(sy, self.stick_mean[1]) * self.tuning.stick_pitch,
+        ];
+        let part = slow_fade(rate[0].hypot(rate[1]));
+        rate.map(|r| r * part)
+    }
+
+    #[allow(dead_code)]
+    fn missed_present(&mut self) {
+        self.prev_view = None;
+        self.prev_consumed = None;
+        self.latest = None;
+        self.reset_prediction();
+    }
+
+    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool) -> Prediction {
+        let prev = self.prev_view.zip(self.prev_consumed);
+        self.prev_view = Some(*view);
+        self.prev_consumed = Some(c);
+        let Some((v, p)) = prev else {
+            return Prediction::default();
+        };
+        let (yaw, pitch, jump) = observed_camera_delta(&v, view);
+        let dt = c.frame_ns.saturating_sub(p.frame_ns);
+        if reset
+            || !c.compatible(p)
+            || dt == 0
+            || dt > 120_000_000
+            || yaw.hypot(pitch) > 0.61
+            || jump > 6.0
+            || (v.angle - view.angle).abs() > 0.12
+            || dot3(axis(&v, 1), axis(view, 1)) < 0.9
+        {
+            self.reset_prediction();
+            return Prediction::default();
+        }
+        let mouse = [(c.mouse_x - p.mouse_x) as f64, (c.mouse_y - p.mouse_y) as f64];
+        let stick = [
+            (c.stick_x - p.stick_x) as f64 / STICK_SCALE,
+            (c.stick_y - p.stick_y) as f64 / STICK_SCALE,
+        ];
+        let observed = [yaw, pitch];
+        let error = [yaw - self.correction[0], pitch - self.correction[1]];
+        if stick == [0.0; 2] {
+            self.mouse_yaw.observe_mouse(mouse[0], yaw, c.scale[0], p.scale[0]);
+            self.mouse_pitch.observe_mouse(mouse[1], pitch, c.scale[1], p.scale[1]);
+        }
+        let seconds = dt as f64 * 1e-9;
+        self.frame_s = if self.frame_s == 0.0 {
+            seconds
+        } else {
+            self.frame_s + (seconds - self.frame_s) * 0.1
+        };
+        let frame_s = self.frame_s.max(1e-4);
+        let seen = [yaw / frame_s, pitch / frame_s];
+        let fresh = self.cam_rate_ns != 0 && now.saturating_sub(self.cam_rate_ns) < 150_000_000;
+        let speed = seen[0].hypot(seen[1]).max(self.cam_rate[0].hypot(self.cam_rate[1])).to_degrees();
+        let quick = ((speed - 4.0) / 36.0).clamp(0.0, 1.0);
+        let follow = if fresh { 1.0 - (-seconds / (0.27 - 0.233 * quick)).exp() } else { 1.0 };
+        let prev_stick_mean = self.stick_mean;
+        let continuous = c.stick_epoch == p.stick_epoch && p.stick_ts != 0;
+        let sampled = continuous && c.stick_ts > p.stick_ts;
+        let unchanged = continuous
+            && c.stick_ts == p.stick_ts
+            && stick == [0.0; 2]
+            && now.saturating_sub(c.stick_ts) < STICK_FRESH_NS;
+        let new_stick_mean = if sampled {
+            let stick_s = (c.stick_ts - p.stick_ts) as f64 * 1e-9;
+            stick.map(|axis| axis / stick_s)
+        } else if unchanged {
+            prev_stick_mean
+        } else if p.stick_ts == 0 && c.stick_ts == 0 {
+            stick.map(|axis| axis / seconds)
+        } else {
+            [0.0; 2]
+        };
+        for i in 0..2 {
+            let stick_reversed = prev_stick_mean[i] * new_stick_mean[i] < 0.0;
+            if self.suppressed_cam_sign[i] != 0.0 {
+                if new_stick_mean[i].abs() < 0.02 || stick_reversed {
+                    self.suppressed_cam_sign[i] = 0.0;
+                } else if seen[i] * self.suppressed_cam_sign[i] > 0.0 || (unchanged && seen[i] == 0.0) {
+                    self.cam_rate[i] = 0.0;
+                    continue;
+                } else {
+                    self.suppressed_cam_sign[i] = 0.0;
+                    self.cam_rate[i] = seen[i];
+                    continue;
+                }
+            }
+            if self.cam_rate[i] * seen[i] < 0.0 {
+                self.cam_rate[i] = seen[i];
+            } else if stick_reversed {
+                let old_sign = if self.cam_rate[i] != 0.0 {
+                    self.cam_rate[i].signum()
+                } else if seen[i] != 0.0 {
+                    seen[i].signum()
+                } else {
+                    0.0
+                };
+                self.suppressed_cam_sign[i] = old_sign;
+                self.cam_rate[i] = 0.0;
+            } else {
+                self.cam_rate[i] += (seen[i] - self.cam_rate[i]) * follow;
+            }
+        }
+        self.cam_rate_ns = now;
+        self.stick_mean = new_stick_mean;
+        let input_turn = mouse != [0.0; 2] || stick != [0.0; 2];
+        if !c.first && !c.vehicle {
+            self.orbit.observe(&v, view, input_turn);
+        }
+        let newer = self.latest.filter(|(n, b)| {
+            let (x, y, d) = observed_camera_delta(view, n);
+            delay == 0
+                && b.compatible(c)
+                && b.frame_ns > c.frame_ns
+                && b.frame_ns <= now
+                && b.frame_ns - c.frame_ns < 55_000_000
+                && (n.angle - view.angle).abs() < 0.015
+                && (b.mouse_x != c.mouse_x || b.mouse_y != c.mouse_y || b.stick_x != c.stick_x || b.stick_y != c.stick_y)
+                && x.hypot(y) < 0.15
+                && d < 0.6
+                && dot3(axis(n, 1), axis(view, 1)) > 0.99
+        });
+        let (base, b) = newer.unwrap_or((*view, c));
+        let (lx, ly, _) = observed_camera_delta(view, &base);
+        let (mx, my) = if delay == 0 {
+            self.live_mouse
+        } else {
+            self.live_mouse_at(now.saturating_sub(delay), b)
+        };
+        let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+        let mut pad = [
+            (self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
+            (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE,
+        ];
+        let elapsed = now.saturating_sub(self.consumed.stick_ts);
+        if self.consumed.stick_ts != 0 && elapsed < STICK_FRESH_NS {
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
+            pad[0] += sx * seconds;
+            pad[1] += sy * seconds;
+        }
+        let use_mouse = remaining != [0.0; 2]
+            || (pad == [0.0; 2] && (mouse != [0.0; 2] || (stick == [0.0; 2] && b.mouse_ts >= b.stick_ts)));
+        let ts = if use_mouse { b.mouse_ts } else { b.stick_ts };
+        let consumed = if use_mouse { c.mouse_ts } else { c.stick_ts };
+        let span = now.saturating_sub(consumed) as f64 * 1e-9;
+        let mut even = 1.0;
+        if consumed > 0 && span > 0.002 && span < 0.1 {
+            self.span = if self.span == 0.0 { span } else { self.span + (span - self.span) * 0.08 };
+            even = (self.span / span).clamp(0.6, 1.6);
+        }
+        let mut raw = [lx, ly];
+        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+            let whole = if self.span > 0.0 { self.span } else { span.min(0.1) };
+            let reach = if span > 0.0 {
+                whole * (now.saturating_sub(ts) as f64 * 1e-9 / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let turn = if use_mouse {
+                let rate = self.mouse_rate(now.saturating_sub(delay)).unwrap_or([0.0; 2]);
+                let exact = ((remaining[0].hypot(remaining[1]) - 2.0) / 6.0).clamp(0.0, 1.0);
+                let scale = [self.mouse_yaw.weighted_scale(), self.mouse_pitch.weighted_scale()];
+                let turn: [f64; 2] = std::array::from_fn(|i| {
+                    exact * scale[i] * remaining[i] * even + (1.0 - exact) * rate[i] * reach
+                });
+                let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
+                turn.map(|t| t * part)
+            } else if pad != [0.0; 2] && sampled && self.consumed.stick_epoch == c.stick_epoch {
+                self.stick_rate(now).map(|r| r * reach)
+            } else {
+                [0.0; 2]
+            };
+            for i in 0..2 {
+                raw[i] += turn[i];
+            }
+        }
+        let response = if c.first {
+            0.006
+        } else if c.vehicle {
+            0.022
+        } else {
+            0.013
+        };
+        let alpha = 1.0 - (-seconds / response).exp();
+        let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
+        self.budget += (time_gain - self.budget) * 0.2;
+        let profile = if c.first {
+            1.0
+        } else if c.vehicle {
+            0.36
+        } else {
+            0.68
+        };
+        let zoom = (view.angle as f64 / 0.95).clamp(0.45, 1.0);
+        let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
+            * profile
+            * self.budget
+            * zoom;
+        let goal = radial_clamp(raw, limit);
+        for i in 0..2 {
+            let old = self.correction[i];
+            let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
+            self.correction[i] += (goal[i] - old) * weight;
+        }
+        let mag = self.correction[0].hypot(self.correction[1]);
+        if mag > limit {
+            self.correction = self.correction.map(|x| x * limit / mag);
+        }
+        let trusted = newer.is_some()
+            || !use_mouse
+            || [&self.mouse_yaw, &self.mouse_pitch].iter().any(|a| a.known && a.eased > 0.05);
+        Prediction {
+            turn: self.correction,
+            radius: self.orbit.effective() * self.tuning.orbit,
+            trusted,
+            calibrating: !trusted && !self.mouse_history.is_empty(),
+            age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
+            observed,
+            error,
+            raw,
+            newer: newer.is_some(),
+        }
+    }
+}
+
+impl ConsumedInput {
+    fn compatible(self, other: Self) -> bool {
+        self.generation == other.generation && self.first == other.first && self.vehicle == other.vehicle
+    }
+}
+
+pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
+    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.latest = view.map(|v| (v, c));
+}
+
+#[derive(Default)]
+struct Prediction {
+    turn: [f64; 2],
+    radius: f64,
+    age_ms: f64,
+    trusted: bool,
+    calibrating: bool,
+    observed: [f64; 2],
+    error: [f64; 2],
+    raw: [f64; 2],
+    newer: bool,
+}
+
+fn slow_fade(speed: f64) -> f64 {
+    let t = ((speed.to_degrees() - 1.0) / 3.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
+    let mag = turn[0].hypot(turn[1]);
+    if !mag.is_finite() || mag < 1e-10 {
+        return [0.0; 2];
+    }
+    turn.map(|x| x * soft_clamp(mag, limit) / mag)
+}
+
+fn axis(v: &View, row: usize) -> [f64; 3] {
+    std::array::from_fn(|i| v.to_world[row][i])
+}
+
+#[derive(Default)]
+struct Orbit {
+    radius: f64,
+    confidence: f64,
+}
+
+impl Orbit {
+    fn observe(&mut self, prev: &View, cur: &View, driven: bool) {
+        let back = std::array::from_fn(|i| cur.to_world[2][i] - prev.to_world[2][i]);
+        let moved = std::array::from_fn(|i| cur.to_world[3][i] - prev.to_world[3][i]);
+        let angle_sq = dot3(back, back);
+        if !driven || angle_sq < 0.003_f64.powi(2) {
+            if dot3(moved, moved) > 0.0004 {
+                self.confidence *= 0.65;
+            }
+            return;
+        }
+        let r = dot3(moved, back) / angle_sq;
+        let residual = std::array::from_fn(|i| moved[i] - r * back[i]);
+        if !(0.45..=6.0).contains(&r) || dot3(residual, residual) > 0.12 * dot3(moved, moved) {
+            self.confidence *= 0.55;
+        } else if self.confidence < 0.05 {
+            self.radius = r;
+            self.confidence = 0.1;
+        } else if (r - self.radius).abs() > 0.35 * self.radius {
+            self.confidence *= 0.5;
+        } else {
+            self.radius += (r - self.radius) * 0.18;
+            self.confidence = (self.confidence + 0.14).min(1.0);
+        }
+    }
+
+    fn effective(&self) -> f64 {
+        self.radius * ((self.confidence - 0.25) / 0.75).clamp(0.0, 1.0)
+    }
+}
+
+static POSE: LazyPose = LazyPose::new();
+
+struct LazyPose(OnceLock<Mutex<PoseTracker>>);
+impl LazyPose {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+    fn get(&self) -> &Mutex<PoseTracker> {
+        self.0.get_or_init(|| Mutex::new(PoseTracker::new(*camera_tuning())))
+    }
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, PoseTracker>> {
+        self.get().lock()
+    }
+}
+
+// ============================================================================
+// 2. Camera Geometry & Matrix Helpers
+// ============================================================================
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(v: [f64; 3]) -> [f64; 3] {
+    let l = dot3(v, v).sqrt();
+    if l > 1e-12 {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+fn rotate_axis(v: [f64; 3], k: [f64; 3], angle: f64) -> [f64; 3] {
+    let (s, c) = angle.sin_cos();
+    let kxv = cross3(k, v);
+    let kdv = dot3(k, v);
+    [
+        v[0] * c + kxv[0] * s + k[0] * kdv * (1.0 - c),
+        v[1] * c + kxv[1] * s + k[1] * kdv * (1.0 - c),
+        v[2] * c + kxv[2] * s + k[2] * kdv * (1.0 - c),
+    ]
+}
+
+#[inline]
+pub(crate) fn soft_clamp(x: f64, limit: f64) -> f64 {
+    if limit <= 0.0 {
+        return 0.0;
+    }
+    let knee = limit * 0.75;
+    let a = x.abs();
+    if a <= knee {
+        x
+    } else {
+        let excess = a - knee;
+        let span = limit - knee;
+        let out = knee + span * (excess / (excess + span));
+        out.copysign(x)
+    }
+}
+
+pub(crate) fn observed_camera_delta(prev: &View, cur: &View) -> (f64, f64, f64) {
+    let f_prev = [-prev.to_world[2][0], -prev.to_world[2][1], -prev.to_world[2][2]];
+    let f_cur = axis(cur, 2).map(|x| -x);
+    let dyaw = (f_prev[1] * f_cur[0] - f_prev[0] * f_cur[1])
+        .atan2(f_prev[0] * f_cur[0] + f_prev[1] * f_cur[1]);
+    let elevation = |f: [f64; 3]| f[2].atan2(f[0].hypot(f[1]));
+    let dpitch = elevation(f_cur) - elevation(f_prev);
+    let dx = cur.to_world[3][0] - prev.to_world[3][0];
+    let dy = cur.to_world[3][1] - prev.to_world[3][1];
+    let dz = cur.to_world[3][2] - prev.to_world[3][2];
+    (dyaw, dpitch, (dx * dx + dy * dy + dz * dz).sqrt())
+}
+
+#[cfg(test)]
+fn build_target_view(rendered: &View, yaw: f64, pitch: f64) -> View {
+    orbit_view(rendered, yaw, pitch, 0.0)
+}
+
+fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f64) -> View {
+    let right0 = [rendered.to_world[0][0], rendered.to_world[0][1], rendered.to_world[0][2]];
+    let back0 = [rendered.to_world[2][0], rendered.to_world[2][1], rendered.to_world[2][2]];
+    let fwd0 = [-back0[0], -back0[1], -back0[2]];
+    let pos0 = [rendered.to_world[3][0], rendered.to_world[3][1], rendered.to_world[3][2]];
+
+    let w_up = [0.0, 0.0, 1.0];
+    let yaw_angle = -yaw_right_rad;
+    let right1 = norm3(rotate_axis(right0, w_up, yaw_angle));
+    let fwd1 = norm3(rotate_axis(fwd0, w_up, yaw_angle));
+
+    let cur_pitch = dot3(fwd1, w_up).clamp(-1.0, 1.0).asin();
+    const MAX_PITCH: f64 = 1.48;
+    let bound = MAX_PITCH.max(cur_pitch.abs());
+    let clamped_dp = (cur_pitch + pitch_up_rad).clamp(-bound, bound) - cur_pitch;
+
+    let fwd2 = norm3(rotate_axis(fwd1, right1, clamped_dp));
+    let up2 = norm3(cross3(right1, fwd2));
+    let right2 = norm3(cross3(fwd2, up2));
+    let back2 = [-fwd2[0], -fwd2[1], -fwd2[2]];
+
+    let shift = std::array::from_fn(|i| radius * (back2[i] - back0[i]));
+    let gain = 0.05 / dot3(shift, shift).sqrt().max(0.05);
+    let pos0 = std::array::from_fn(|i| pos0[i] + gain * shift[i]);
+    let to_world = [
+        [right2[0], right2[1], right2[2], 0.0],
+        [up2[0], up2[1], up2[2], 0.0],
+        [back2[0], back2[1], back2[2], 0.0],
+        [pos0[0], pos0[1], pos0[2], 1.0],
+    ];
+    let from_world = [
+        [right2[0], up2[0], back2[0], 0.0],
+        [right2[1], up2[1], back2[1], 0.0],
+        [right2[2], up2[2], back2[2], 0.0],
+        [-dot3(pos0, right2), -dot3(pos0, up2), -dot3(pos0, back2), 1.0],
+    ];
+    View {
+        to_world,
+        from_world,
+        to_clip: rendered.to_clip,
+        from_clip: rendered.from_clip,
+        near: rendered.near,
+        far: rendered.far,
+        angle: rendered.angle,
+        aspect: rendered.aspect,
+    }
+}
+
+#[inline]
+fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r * 4 + c] = m[r][c] as f32;
+        }
+    }
+    out
+}
+
+pub(super) fn latewarp_mats(target: &View, rendered: &View) -> [[f32; 16]; 4] {
+    [
+        to_f32_16(&target.from_world),
+        to_f32_16(&target.to_clip),
+        to_f32_16(&rendered.from_world),
+        to_f32_16(&rendered.to_clip),
+    ]
+}
+
+// ============================================================================
+// 3. NVIDIA Reflex 2 (`nvngx_latewarp.dll`) Discovery & NGX Handle Creation
+// ============================================================================
+
+/// Searches standard FUNK/Hustler and NVIDIA NGX folders for `nvngx_latewarp.dll`.
+pub fn latewarp_dll_path() -> Option<PathBuf> {
+    latewarp_dll().map(Path::to_path_buf)
+}
+
+fn latewarp_dll() -> Option<&'static Path> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            for var in ["LARP_LATEWARP_PATH", "LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
+                if let Ok(val) = std::env::var(var) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        candidates.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.to_path_buf());
+                candidates.push(dir.join("dlss"));
+                candidates.push(dir.join("streamline"));
+            }
+            for dir in &candidates {
+                let dll = dir.join("nvngx_latewarp.dll");
+                if dll.is_file() {
+                    return Some(dll);
+                }
+            }
+            let ota_root = Path::new(r"C:\ProgramData\NVIDIA\NGX\models\latewarp");
+            if let Some(found) = find_file_recursive(ota_root, "nvngx_latewarp.dll", 4) {
+                return Some(found);
+            }
+            None
+        })
+        .as_deref()
+}
+
+fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(target))
+        {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(hit) = find_file_recursive(&p, target, max_depth - 1)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Directory containing `nvngx_latewarp.dll`, used by `dlss::ngx` and `streamline`
+/// so NGX includes it in its feature search paths.
+pub(crate) fn latewarp_search_dir() -> Option<String> {
+    latewarp_dll_path().and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+}
+
+pub(super) fn new_latewarp() -> Option<Latewarp> {
+    let dll = latewarp_dll_path()?;
+    let ngx = crate::dlss::ngx_for_latewarp()?;
+    match ngx.latewarp() {
+        Ok(lw) => {
+            tracing::info!(
+                dll = %dll.display(),
+                "frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15, 4-matrix gather path)"
+            );
+            Some(lw)
+        }
+        Err(why) => {
+            tracing::warn!("frame warp (Reflex 2): Latewarp init failed: {why}");
+            None
+        }
+    }
+}
+
+// ============================================================================
+// 4. Depth Ring Capture (Upscaler Dispatch -> Present)
+// ============================================================================
+
+/// Inputs captured at upscaler dispatch for a single presenting frame.
+pub(crate) struct WarpFrameInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) depth_size: [u32; 2],
+    pub(crate) depth_inverted: bool,
+    pub(crate) reset: bool,
+    pub(crate) view: View,
+    pub(crate) consumed: ConsumedInput,
+    pub(crate) mvec_scale: [f32; 2],
+}
+
+struct DepthRing {
+    width: u64,
+    height: u32,
+    format: DXGI_FORMAT,
+    next: usize,
+    textures: Vec<ID3D12Resource>,
+}
+
+impl DepthRing {
+    const SLOTS: usize = 6;
+
+    fn take(&mut self, device: &ID3D12Device, src_desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+        if self.width != src_desc.Width || self.height != src_desc.Height || self.format != src_desc.Format {
+            self.width = src_desc.Width;
+            self.height = src_desc.Height;
+            self.format = src_desc.Format;
+            self.next = 0;
+            self.textures.clear();
+        }
+        let at = self.next % Self::SLOTS;
+        if at == self.textures.len() {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: src_desc.Width,
+                Height: src_desc.Height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: plain default-heap 2D texture matching source depth format & size.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        None,
+                        &mut tex,
+                    )
+                    .ok()?;
+            }
+            self.textures.push(tex?);
+        }
+        self.next = at + 1;
+        self.textures.get(at).cloned()
+    }
+}
+
+static DEPTH_RING: Mutex<Option<DepthRing>> = Mutex::new(None);
+static CAPTURED: Mutex<VecDeque<WarpFrameInputs>> = Mutex::new(VecDeque::new());
+
+/// Captures a copy of `depth` (in `COMMON` layout before and after) and the
+/// frame's camera + consumed input snapshot at upscaler dispatch.
+pub(crate) fn capture(
+    list: &ID3D12GraphicsCommandList7,
+    device: &ID3D12Device,
+    depth: &ID3D12Resource,
+    scene: &crate::streamline::Scene,
+) {
+    if !wants_inputs() {
+        return;
+    }
+    let view = crate::streamline::camera::seen(scene.planes, scene.angle, scene.depth_inverted);
+    let consumed = snapshot_consumed();
+    publish_view(view, consumed);
+    let Some(view) = view else {
+        return;
+    };
+    // SAFETY: `depth` is a live D3D12 resource.
+    let src_desc = unsafe { depth.GetDesc() };
+    if src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src_desc.SampleDesc.Count != 1 {
+        return;
+    }
+    let dst = {
+        let mut ring = DEPTH_RING.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = ring.get_or_insert_with(|| DepthRing {
+            width: 0,
+            height: 0,
+            format: DXGI_FORMAT_UNKNOWN,
+            next: 0,
+            textures: Vec::new(),
+        });
+        ring.take(device, &src_desc)
+    };
+    let Some(dst) = dst else {
+        return;
+    };
+    // SAFETY: `list` is open; `depth` enters and leaves in COMMON; `dst` rests in NON_PIXEL_SHADER_RESOURCE.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(&dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        list.CopyResource(&dst, depth);
+        list.ResourceBarrier(&[
+            transition(depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        ]);
+    }
+    let mvec_scale = std::array::from_fn(|i| scene.motion_scale[i] / scene.drawn[i].max(1) as f32);
+    let mut queue = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
+    while queue.len() >= 3 {
+        queue.pop_front();
+    }
+    queue.push_back(WarpFrameInputs {
+        depth: dst,
+        depth_size: scene.drawn,
+        depth_inverted: scene.depth_inverted,
+        reset: scene.reset,
+        view,
+        consumed,
+        mvec_scale,
+    });
+}
+
+fn take_captured() -> Option<WarpFrameInputs> {
+    CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+// ============================================================================
+// 5. GPU Timestamp Timer & Frame Warp Engine
+// ============================================================================
+
+struct GpuTimer {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    ptr: *const u64,
+    freq: u64,
+    has_sample: bool,
+}
+
+// SAFETY: accessed strictly under `ENGINE` mutex.
+unsafe impl Send for GpuTimer {}
+
+impl GpuTimer {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Option<Self> {
+        // SAFETY: plain query on a live direct queue.
+        let freq = unsafe { queue.GetTimestampFrequency() }.ok()?;
+        if freq == 0 {
+            return None;
+        }
+        let qdesc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: 2,
+            NodeMask: 0,
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: valid device & query heap desc.
+        unsafe { device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
+        let heap = heap?;
+        let rheap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let rdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation & persistent map.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &rheap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rdesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .ok()?;
+        }
+        let readback = readback?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: 16 };
+        // SAFETY: persistent readback mapping.
+        unsafe { readback.Map(0, Some(&range), Some(&mut ptr)) }.ok()?;
+        Some(Self {
+            heap,
+            readback,
+            ptr: ptr.cast::<u64>(),
+            freq,
+            has_sample: false,
+        })
+    }
+
+    fn read_last_us(&self) -> Option<u32> {
+        if !self.has_sample || self.freq == 0 {
+            return None;
+        }
+        // SAFETY: mapped readback buffer holds 2 u64 timestamps.
+        let (t0, t1) = unsafe { (*self.ptr, *self.ptr.add(1)) };
+        if t1 > t0 {
+            let us = ((t1 - t0) as f64 * 1_000_000.0 / self.freq as f64).round() as u32;
+            (us <= 50_000).then_some(us)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn begin(&self, list: &ID3D12GraphicsCommandList) {
+        unsafe {
+            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        }
+    }
+
+    unsafe fn end(&mut self, list: &ID3D12GraphicsCommandList) {
+        unsafe {
+            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.readback, 0);
+        }
+        self.has_sample = true;
+    }
+}
+
+/// Keep all recorded warp resources alive until the present's submission fence completes.
+#[derive(Default)]
+pub(crate) struct WarpWork {
+    _output: Option<ID3D12Resource>,
+    _depth: Option<ID3D12Resource>,
+    _margin: Option<margin::Hold>,
+    _field: Option<field::Field>,
+}
+
+/// Outcome of [`present_warp`] for a single present in `render/screen.rs`.
+#[derive(Default)]
+pub(crate) struct PresentWarp {
+    /// Warped 3D scene texture (resting in `COMMON` layout) to use in place of
+    /// the engine's `picture.resource` for both HUDless DLSS-G and backbuffer compositing.
+    pub(crate) picture: Option<ID3D12Resource>,
+    /// Optional DLSS-G bidirectional distortion field (resting in `field::REST`).
+    pub(crate) field: Option<field::Field>,
+    /// True if the distortion field failed to record (caller notifies Streamline).
+    pub(crate) field_failed: bool,
+    /// Resources to retain on `Flight` until the GPU fence completes.
+    pub(crate) work: WarpWork,
+}
+
+struct FrameWarpEngine {
+    margin: margin::Margin,
+    ngx: Option<Latewarp>,
+    ngx_tried: bool,
+    output: Option<ID3D12Resource>,
+    out_size: [u32; 2],
+    out_fmt: DXGI_FORMAT,
+    timer: Option<GpuTimer>,
+    frame_counter: u64,
+    last_log: Option<Instant>,
+}
+
+// SAFETY: Accessed strictly under `ENGINE` mutex.
+unsafe impl Send for FrameWarpEngine {}
+
+impl FrameWarpEngine {
+    fn new() -> Self {
+        Self {
+            margin: margin::Margin::default(),
+            ngx: None,
+            ngx_tried: false,
+            output: None,
+            out_size: [0, 0],
+            out_fmt: DXGI_FORMAT_UNKNOWN,
+            timer: None,
+            frame_counter: 0,
+            last_log: None,
+        }
+    }
+
+    fn ensure_output(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> bool {
+        if self.output.is_some() && self.out_size == size && self.out_fmt == fmt {
+            return true;
+        }
+        self.output = None;
+        let uav_fmt = uav_compatible_format(fmt);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: uav_fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: plain UAV-capable default-heap texture creation, resting in COMMON.
+        if unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut out,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        self.output = out;
+        self.out_size = size;
+        self.out_fmt = fmt;
+        true
+    }
+
+    fn before_resize(&mut self) {
+        self.margin.before_resize();
+        if let Some(ref mut ngx) = self.ngx {
+            ngx.release_feature();
+        }
+        self.output = None;
+        self.out_size = [0, 0];
+    }
+}
+
+static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
+static GENERATION_FIELD: Mutex<Option<field::Field>> = Mutex::new(None);
+
+/// Releases resolution-dependent Frame Warp textures before swapchain resize.
+pub(crate) fn before_resize() {
+    clear_field_refused();
+    CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *DEPTH_RING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(engine) = ENGINE.get()
+        && let Ok(mut eng) = engine.lock()
+    {
+        eng.before_resize();
+    }
+}
+
+fn uav_compatible_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+        other => other,
+    }
+}
+
+fn transition(
+    res: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed COM pointer, barrier does not own or release it.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Records NVIDIA Reflex 2 Frame Warp (and, when Streamline DLSS-G is generating,
+/// its bidirectional distortion field) on `list`.
+///
+/// `picture` is the engine's HUDless 3D scene texture in `COMMON` layout (restored
+/// to `COMMON` on exit). When warped, `PresentWarp::picture` is the warped scene
+/// in `COMMON` layout, ready for `Screen::show` to composite with unwarped HUD
+/// and overlays (and to draw into DLSS-G's HUDless layer).
+#[expect(clippy::too_many_arguments, reason = "present-time warp inputs")]
+pub(crate) fn present_warp(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    list: &ID3D12GraphicsCommandList7,
+    picture: &ID3D12Resource,
+    out_size: [u32; 2],
+    color_fmt: DXGI_FORMAT,
+) -> PresentWarp {
+    if mode() == Mode::Off {
+        return PresentWarp::default();
+    }
+    let inputs = take_captured();
+    let path = match present_path(
+        crate::streamline::is_foreign_fg(),
+        crate::streamline::is_streamline_generating(),
+        crate::streamline::field_refused(),
+    ) {
+        Ok(p) => Some(p),
+        Err(why) => {
+            SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            note(why);
+            None
+        }
+    };
+    let Ok(base_list): Result<ID3D12GraphicsCommandList, _> = list.cast() else {
+        return PresentWarp::default();
+    };
+    let mut work = WarpWork::default();
+    let target = path.zip(inputs.as_ref()).and_then(|(p, inp)| {
+        record_warp(device, queue, &base_list, picture, out_size, color_fmt, inp, p, &mut work)
+    });
+
+    let mut field_slot = GENERATION_FIELD.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut recorded, mut field_failed) = (false, false);
+    if path == Some(WarpPath::RotationField)
+        && (target.is_some() || field_slot.is_some())
+        && let Some(inp) = &inputs
+    {
+        match field::Field::ensure(&mut field_slot, device, out_size) {
+            Ok(()) => {
+                recorded = field_slot
+                    .as_ref()
+                    .is_some_and(|f| f.record(&base_list, &inp.view, &target.unwrap_or(inp.view), inp.mvec_scale));
+            }
+            Err(error) => tracing::warn!(%error, "frame warp: could not create the DLSS-G distortion field"),
+        }
+        field_failed = !recorded;
+    }
+    let field = field_slot.clone().filter(|_| recorded);
+    if field_failed {
+        *field_slot = None;
+    }
+    drop(field_slot);
+
+    let warped = use_warped_picture(path, target.is_some(), recorded);
+    let warped_pic = work._output.clone().filter(|_| warped);
+    work._depth = inputs.map(|i| i.depth);
+    work._field = field.clone();
+    PresentWarp {
+        picture: warped_pic,
+        field,
+        field_failed,
+        work,
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal warp recorder")]
+fn record_warp(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    list: &ID3D12GraphicsCommandList,
+    hudless_tex: &ID3D12Resource,
+    out_size: [u32; 2],
+    color_fmt: DXGI_FORMAT,
+    inputs: &WarpFrameInputs,
+    path: WarpPath,
+    work: &mut WarpWork,
+) -> Option<View> {
+    if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
+        SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        note(WarpState::BlockedByFg);
+        return None;
+    }
+
+    let now = now_ns();
+    let delay_ns = (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
+
+    let c = inputs.consumed;
+    let pred = {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        let reset = inputs.reset
+            || look_locked()
+            || c.generation != GENERATION.load(Ordering::Acquire)
+            || c.first != first_person_now()
+            || c.vehicle != VEHICLE.load(Ordering::Relaxed);
+        tracker.predict(&inputs.view, c, now, delay_ns, reset)
+    };
+    note(if NGX_FAILED.load(Ordering::Relaxed) {
+        WarpState::NgxFailed
+    } else if pred.calibrating {
+        WarpState::CalibratingMouse
+    } else {
+        WarpState::Ready
+    });
+    let [dyaw, dpitch] = pred.turn;
+    let turn_deg = dyaw.hypot(dpitch).to_degrees();
+    let age_ms = pred.age_ms;
+    LAST_AGE_MS_X10.store((age_ms * 10.0).round() as u32, Ordering::Relaxed);
+    LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
+    if TRACE.load(Ordering::Relaxed) {
+        tracing::info!(
+            frame_ns = c.frame_ns,
+            mouse_ns = c.mouse_ts,
+            pad_ns = c.stick_ts,
+            first = c.first,
+            vehicle = c.vehicle,
+            observed = ?pred.observed,
+            raw = ?pred.raw,
+            applied = ?pred.turn,
+            next_frame_residual = ?pred.error,
+            radius = path.radius(pred.radius),
+            newer = pred.newer,
+            trusted = pred.trusted,
+            age_ms,
+            "frame warp: camera trace (radians)"
+        );
+    }
+
+    if turn_deg < 0.02 {
+        return None;
+    }
+
+    let mut eng = ENGINE
+        .get_or_init(|| Mutex::new(FrameWarpEngine::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !eng.ngx_tried {
+        eng.ngx_tried = true;
+        eng.ngx = new_latewarp();
+    }
+    if eng.ngx.is_none() {
+        if latewarp_dll_path().is_some() {
+            NGX_FAILED.store(true, Ordering::Relaxed);
+            note(WarpState::NgxFailed);
+        } else {
+            note(WarpState::MissingDll);
+        }
+        return None;
+    }
+    if !eng.ensure_output(device, out_size, color_fmt) {
+        return None;
+    }
+    let output = eng.output.as_ref()?.clone();
+
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
+    work._output = Some(output.clone());
+
+    eng.frame_counter = eng.frame_counter.wrapping_add(1);
+    if eng.timer.is_none() {
+        eng.timer = GpuTimer::new(device, queue);
+    }
+    if let Some(ref timer) = eng.timer
+        && let Some(us) = timer.read_last_us()
+    {
+        LAST_GPU_US.store(us, Ordering::Relaxed);
+    }
+    let time_this = eng.frame_counter % 8 == 1 && eng.timer.is_some();
+
+    // SAFETY: valid open graphics command list, live resources; both textures
+    // enter and leave in COMMON layout.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(hudless_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        if time_this
+            && let Some(ref timer) = eng.timer
+        {
+            timer.begin(list);
+        }
+    }
+
+    let pad = edge_pad();
+    let padded = if pad == 0 {
+        None
+    } else {
+        eng.margin.record(device, list, hudless_tex, &output, inputs, &target_view, pad)
+    };
+    let ok = if let Some((ok, hold)) = padded {
+        work._margin = Some(hold);
+        ok
+    } else if let Some(ngx) = eng.ngx.as_mut() {
+        ngx.evaluate(
+            list,
+            hudless_tex,
+            &inputs.depth,
+            &output,
+            out_size,
+            inputs.depth_size,
+            inputs.depth_inverted,
+            latewarp_mats(&target_view, &inputs.view),
+        )
+    } else {
+        false
+    };
+
+    // SAFETY: restore both textures to COMMON on either result.
+    unsafe {
+        if time_this
+            && let Some(ref mut timer) = eng.timer
+        {
+            timer.end(list);
+        }
+        list.ResourceBarrier(&[
+            transition(hudless_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+            transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        ]);
+    }
+
+    if !ok {
+        SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        if eng.ngx.as_ref().is_some_and(Latewarp::failed) {
+            NGX_FAILED.store(true, Ordering::Relaxed);
+            note(WarpState::NgxFailed);
+        }
+        return None;
+    }
+
+    ACTIVE_BACKEND.store(1, Ordering::Relaxed);
+    note(WarpState::Active);
+    let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let should_log = eng
+        .last_log
+        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+    if should_log {
+        eng.last_log = Some(Instant::now());
+        tracing::info!(
+            gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
+            age_ms = format_args!("{age_ms:.1}"),
+            warp_deg = format_args!("{turn_deg:.2}"),
+            warped,
+            first_person = first_person_now(),
+            "frame warp (Reflex 2): telemetry"
+        );
+    }
+
+    Some(target_view)
+}
+
+#[cfg(test)]
+mod camera_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn experimental_paths_preserve_default_and_reject_failed_fields() {
+        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
+        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
+        assert_eq!(WarpPath::for_generation(true, true), None);
+        assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
+        assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
+        assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);
+        for value in [None, Some(""), Some("-96"), Some("NaN"), Some("bad")] {
+            assert_eq!(margin_pixels(value), 96, "{value:?}");
+        }
+        for value in [Some("0"), Some(" 0 "), Some("1"), Some("7")] {
+            assert_eq!(margin_pixels(value), 0, "{value:?}");
+        }
+        assert_eq!(margin_pixels(Some(" 96 ")), 96);
+        assert_eq!(margin_pixels(Some("99")), 96);
+        assert_eq!(margin_pixels(Some("1024")), 256);
+    }
+
+    #[test]
+    fn a_present_is_warped_unless_its_generator_takes_no_warped_picture() {
+        for (with_fg, field) in [(false, false), (false, true), (true, false), (true, true)] {
+            for refused in [false, true] {
+                assert_eq!(choose_path(false, false, refused, with_fg, field), Ok(WarpPath::Direct));
+                for generating in [false, true] {
+                    assert_eq!(
+                        choose_path(true, generating, refused, with_fg, field),
+                        Err(WarpState::BlockedByFg)
+                    );
+                }
+            }
+        }
+        assert_eq!(choose_path(false, true, false, true, true), Ok(WarpPath::RotationField));
+        assert_eq!(choose_path(false, true, true, true, true), Err(WarpState::FieldRefused));
+        for refused in [false, true] {
+            assert_eq!(choose_path(false, true, refused, true, false), Ok(WarpPath::FrameGeneration));
+            assert_eq!(choose_path(false, true, refused, false, true), Err(WarpState::BlockedByFg));
+        }
+    }
+
+    #[test]
+    fn a_warped_picture_is_shown_only_with_the_field_that_describes_it() {
+        use WarpPath::{Direct, FrameGeneration, RotationField};
+        assert!(use_warped_picture(Some(RotationField), true, true));
+        assert!(!use_warped_picture(Some(RotationField), true, false), "warped, its field failed");
+        assert!(!use_warped_picture(Some(RotationField), false, true), "a still frame's zero field");
+        for path in [Direct, FrameGeneration] {
+            assert!(use_warped_picture(Some(path), true, false), "{path:?} has no field");
+            assert!(!use_warped_picture(Some(path), false, false), "{path:?}");
+        }
+        for recorded in [false, true] {
+            assert!(!use_warped_picture(None, true, recorded), "refused or paused");
+        }
+    }
+
+    #[test]
+    fn enabled_mode_defaults_combine_with_dlss_g_and_switches_still_disable() {
+        assert_eq!(Mode::from_u8(Mode::Off as u8), Mode::Off);
+        assert!(switch(None, true));
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert!(!switch(Some(off), true), "{off}");
+        }
+        for on in ["1", "on", "True", "yes"] {
+            assert!(switch(Some(on), false), "{on}");
+        }
+        for other in ["", "2", "maybe"] {
+            assert!(switch(Some(other), true) && !switch(Some(other), false), "{other}");
+        }
+    }
+
+    #[test]
+    fn reach_prefers_a_valid_environment_value_then_the_setting_then_1_9() {
+        assert_eq!(resolve_reach(None, None), 1.9);
+        assert_eq!(resolve_reach(None, Some(3.0)), 3.0);
+        assert_eq!(resolve_reach(Some(" 2.5 "), Some(3.0)), 2.5);
+        assert_eq!(resolve_reach(Some("bad"), Some(3.0)), 3.0);
+        assert_eq!(resolve_reach(Some("NaN"), None), 1.9);
+        assert_eq!(resolve_reach(None, Some(f32::INFINITY)), 1.9);
+        assert_eq!(resolve_reach(None, Some(0.1)), 0.25);
+        assert_eq!(resolve_reach(Some("40"), None), 15.0);
+    }
+
+    #[test]
+    fn slow_fade_suppresses_invisible_leads_and_keeps_visible_ones() {
+        let deg = |d: f64| d.to_radians();
+        assert_eq!(slow_fade(0.0), 0.0);
+        assert_eq!(slow_fade(deg(0.9)), 0.0);
+        assert_eq!(slow_fade(deg(1.0)), 0.0);
+        assert!((slow_fade(deg(2.5)) - 0.5).abs() < 1e-9);
+        assert_eq!(slow_fade(deg(4.0)), 1.0);
+        assert_eq!(slow_fade(deg(90.0)), 1.0);
+        assert_eq!(slow_fade(-deg(90.0)), 0.0, "callers pass a magnitude");
+        let mut last = 0.0;
+        for d in 0..=50 {
+            let f = slow_fade(deg(f64::from(d) * 0.1));
+            assert!(f >= last);
+            last = f;
+        }
+    }
+
+    #[test]
+    fn calibrator_weight_eases_up_and_down_without_jumps() {
+        let mut cal = AxisCalibrator::new(6.0, 4000.0, 2e-5);
+        let scale = 0.001;
+        let mut last = 0.0;
+        let mut steps = 0;
+        for _ in 0..40 {
+            cal.measure(20.0, 20.0 * scale);
+            let w = cal.weighted_scale() / scale;
+            assert!(w >= last - 1e-12 && w - last <= 0.35 + 1e-9, "{last} -> {w}");
+            if w > 0.0 && w < 0.95 {
+                steps += 1;
+            }
+            last = w;
+        }
+        assert!(cal.is_trusted() && last > 0.99 && steps >= 4, "{last} after {steps} steps");
+        let mut fell = false;
+        for _ in 0..24 {
+            cal.measure(20.0, -20.0 * scale);
+            let w = cal.weighted_scale() / scale;
+            assert!(w >= 0.5 * last - 1e-12, "{last} -> {w}");
+            fell |= w < last;
+            last = w;
+        }
+        assert!(fell && last < 0.01, "{last}");
+        cal.reset();
+        assert_eq!(cal.eased, 0.0);
+    }
+
+    #[test]
+    fn telemetry_never_claims_calibration_when_blocked_or_failed() {
+        let stats = |state| OverlayStats {
+            state,
+            with_fg: true,
+            gpu_us: 0,
+            age_ms: 0.0,
+            warp_deg: 0.0,
+        };
+        for state in [
+            WarpState::MissingDll,
+            WarpState::NgxFailed,
+            WarpState::BlockedByFg,
+            WarpState::FieldRefused,
+            WarpState::Stretched,
+            WarpState::Ready,
+            WarpState::Active,
+        ] {
+            for shown in [1, 4] {
+                let text = stats(state).status(shown);
+                assert!(!text.contains("calibrating"), "{state:?}: {text}");
+                assert!(!text.is_empty(), "{state:?}");
+            }
+        }
+        assert!(stats(WarpState::CalibratingMouse).status(1).contains("calibrating mouse"));
+        assert!(stats(WarpState::MissingDll).status(1).contains("nvngx_latewarp.dll"));
+        assert!(stats(WarpState::NgxFailed).status(1).contains("NGX feature 15 failed"));
+        let blocked = stats(WarpState::BlockedByFg).status(1);
+        assert!(blocked.contains("frame generation is on") && blocked.contains("Streamline"), "{blocked}");
+        let env_off = OverlayStats { with_fg: false, ..stats(WarpState::BlockedByFg) };
+        assert!(env_off.status(1).contains("LARP_FRAME_WARP_WITH_FG=0"));
+        let ready_after_warp = OverlayStats { gpu_us: 120, age_ms: 9.5, warp_deg: 0.4, ..stats(WarpState::Ready) };
+        assert!(ready_after_warp.status(1).contains("ready"));
+        let warped = OverlayStats { state: WarpState::Active, ..ready_after_warp };
+        assert!(warped.status(1).contains("120 us GPU") && !warped.status(1).contains("DLSS-G"));
+        for shown in 2..=4 {
+            let with = format!("Reflex 2 + DLSS-G {shown}x");
+            assert!(warped.status(shown).contains(&with) && warped.status(shown).contains("120 us GPU"));
+            assert!(ready_after_warp.status(shown).contains(&with));
+            assert!(!stats(WarpState::FieldRefused).status(shown).contains(&with));
+        }
+        let widest = OverlayStats { gpu_us: 50_000, age_ms: 100.0, warp_deg: 15.0, ..warped };
+        for s in (0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..widest }).chain([env_off]) {
+            for shown in [1, 4] {
+                assert!(s.status(shown).chars().count() <= 74, "{}", s.status(shown));
+            }
+        }
+        for v in 0..=8 {
+            let state = WarpState::from_u8(v);
+            assert_eq!(state as u8, if v == 8 { 0 } else { v });
+            assert_eq!(state.working(), matches!(state, WarpState::Ready | WarpState::Active));
+        }
+    }
+
+    #[test]
+    fn notes_are_ignored_while_off_and_a_resize_clears_only_a_refused_field() {
+        assert!(!active());
+        note(WarpState::Stretched);
+        assert_ne!(WarpState::from_u8(STATE.load(Ordering::Relaxed)), WarpState::Stretched);
+        STATE.store(WarpState::Stretched as u8, Ordering::Relaxed);
+        clear_field_refused();
+        assert_eq!(WarpState::from_u8(STATE.load(Ordering::Relaxed)), WarpState::Stretched);
+        STATE.store(WarpState::FieldRefused as u8, Ordering::Relaxed);
+        clear_field_refused();
+        assert_eq!(WarpState::from_u8(STATE.load(Ordering::Relaxed)), WarpState::Ready);
+        assert!(overlay_stats().is_none() && status().is_empty());
+    }
+
+    pub(super) fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
+        let base = View {
+            to_world: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ],
+            from_world: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-pos[0], -pos[2], pos[1], 1.0],
+            ],
+            to_clip: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.7777778, 0.0, 0.0],
+                [0.0, 0.0, 0.0001, -1.0],
+                [0.0, 0.0, 0.1, 0.0],
+            ],
+            from_clip: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.5625, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 10.0],
+                [0.0, 0.0, -1.0, 0.001],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            angle: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        if yaw_right == 0.0 && pitch_up == 0.0 {
+            base
+        } else {
+            build_target_view(&base, yaw_right, pitch_up)
+        }
+    }
+
+    #[test]
+    fn mode_parser_handles_reflex2_aliases_and_defaults_off() {
+        assert_eq!(Mode::parse("off"), Some(Mode::Off));
+        assert_eq!(Mode::parse("0"), Some(Mode::Off));
+        assert_eq!(Mode::parse("default"), Some(Mode::Off));
+        assert_eq!(Mode::parse("on"), Some(Mode::On));
+        assert_eq!(Mode::parse("1"), Some(Mode::On));
+        assert_eq!(Mode::parse("auto"), Some(Mode::On));
+        assert_eq!(Mode::parse("nvidia"), Some(Mode::On));
+        assert_eq!(Mode::parse("reflex2"), Some(Mode::On));
+        assert_eq!(Mode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn axis_calibrator_learns_scale_and_gates_trust() {
+        let mut cal = AxisCalibrator::new(6.0, 4000.0, 2e-5);
+        assert!(!cal.is_trusted());
+        let true_scale = 0.0018_f64;
+        for _ in 0..20 {
+            cal.measure(20.0, 20.0 * true_scale);
+        }
+        assert!(cal.is_trusted());
+        assert!((cal.per_unit() - true_scale).abs() < 1e-6);
+
+        for _ in 0..5 {
+            cal.measure(20.0, 20.0 * true_scale * 2.5);
+        }
+        assert!(!cal.is_trusted());
+    }
+
+    #[test]
+    fn target_view_rotation_matches_observed_delta() {
+        let v0 = test_view([10.0, 20.0, 1.8], 0.0, 0.0);
+        let v1 = build_target_view(&v0, 0.03, 0.015);
+        let (dyaw, dpitch, pos_jump) = observed_camera_delta(&v0, &v1);
+        assert!((dyaw - 0.03).abs() < 1e-5, "dyaw={dyaw}");
+        assert!((dpitch - 0.015).abs() < 1e-5, "dpitch={dpitch}");
+        assert!(pos_jump < 1e-9);
+    }
+
+    #[test]
+    fn diagonal_turn_respects_radial_limit() {
+        let limit = 1.9_f64.to_radians();
+        let [x, y] = radial_clamp([0.2, -0.1], limit);
+        assert!(x.hypot(y) < limit && x.hypot(y) > 0.95 * limit);
+        assert!((x + 2.0 * y).abs() < 1e-10);
+        assert_eq!(radial_clamp([f64::NAN, 0.0], limit), [0.0; 2]);
+    }
+
+    #[test]
+    fn orbit_preserves_pivot_and_rejects_unrelated_translation() {
+        let mut v = test_view([15.0, 10.0, 2.0], 0.0, 0.0);
+        let mut orbit = Orbit::default();
+        for _ in 0..12 {
+            let next = orbit_view(&v, 0.01, 0.003, 3.0);
+            for i in 0..3 {
+                let pivot = |v: &View| v.to_world[3][i] - 3.0 * v.to_world[2][i];
+                assert!((pivot(&v) - pivot(&next)).abs() < 1e-9);
+                assert!((dot3(axis(&next, 3), axis(&next, i)) + next.from_world[3][i]).abs() < 1e-9);
+            }
+            orbit.observe(&v, &next, true);
+            v = next;
+        }
+        assert!((orbit.effective() - 3.0).abs() < 1e-8);
+        let mut bad = orbit_view(&v, 0.01, 0.0, 0.0);
+        bad.to_world[3][2] += 0.5;
+        for _ in 0..3 {
+            orbit.observe(&v, &bad, true);
+        }
+        assert_eq!(orbit.effective(), 0.0);
+        let far = orbit_view(&v, 0.2, 0.1, 5.5);
+        assert!(observed_camera_delta(&v, &far).2 <= 0.050001);
+    }
+
+    #[test]
+    fn steep_pitch_and_yaw_wrap_use_world_z() {
+        let v = test_view([0.0; 3], 3.13, -1.16);
+        let next = build_target_view(&v, 0.04, -0.01);
+        let (yaw, pitch, _) = observed_camera_delta(&v, &next);
+        assert!((yaw - 0.04).abs() < 1e-8 && (pitch + 0.01).abs() < 1e-8);
+    }
+
+    #[test]
+    fn delayed_input_never_rewinds_past_the_consumed_packet() {
+        let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+        t.push_mouse(10, 3, 5);
+        t.consume_mouse(11);
+        let base = t.consumed;
+        t.push_mouse(12, 10, 20);
+        t.push_mouse(13, 20, 30);
+        assert_eq!(t.live_mouse_at(5, base), (3, 5));
+        assert_eq!(t.live_mouse_at(12, base), (10, 20));
+        assert_eq!(t.live_mouse_at(14, base), (20, 30));
+        assert_eq!((t.consumed.mouse_x, t.consumed.mouse_y), (3, 5));
+    }
+
+    #[test]
+    fn missed_present_discards_prediction_even_within_the_camera_time_limit() {
+        let mut tracker = PoseTracker::new(CameraTuning::parse(None, None));
+        let v = test_view([0.0; 3], 0.0, 0.0);
+        let c = ConsumedInput { first: true, frame_ns: 10_000_000, ..Default::default() };
+        tracker.predict(&v, c, c.frame_ns, 0, false);
+        tracker.correction = [0.01, -0.02];
+        tracker.latest = Some((v, c));
+        tracker.cam_rate = [0.4, -0.1];
+        tracker.cam_rate_ns = c.frame_ns;
+        tracker.stick_mean = [0.5, 0.2];
+        tracker.frame_s = 0.02;
+        tracker.span = 0.008;
+        tracker.missed_present();
+        assert!(tracker.prev_view.is_none() && tracker.prev_consumed.is_none() && tracker.latest.is_none());
+        assert_eq!(tracker.correction, [0.0; 2]);
+        assert_eq!((tracker.cam_rate, tracker.cam_rate_ns), ([0.0; 2], 0));
+        assert_eq!((tracker.stick_mean, tracker.frame_s, tracker.span), ([0.0; 2], 0.0, 0.0));
+        let c2 = ConsumedInput { frame_ns: 30_000_000, mouse_x: 10, ..c };
+        let p = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, c2.frame_ns, 0, false);
+        assert_eq!(p.observed, [0.0; 2]);
+        assert_eq!(p.turn, [0.0; 2]);
+        assert_eq!(tracker.prev_consumed.unwrap().frame_ns, c2.frame_ns);
+    }
+
+    #[test]
+    fn newer_view_consumes_its_input_once_and_cuts_clear_prediction() {
+        let mut tracker = PoseTracker::new(CameraTuning::parse(None, None));
+        let v = test_view([0.0; 3], 0.0, 0.0);
+        let c = ConsumedInput {
+            first: true,
+            frame_ns: 10_000_000,
+            mouse_ts: 9_000_000,
+            scale: [0.001, -0.001],
+            ..Default::default()
+        };
+        tracker.predict(&v, c, c.frame_ns, 0, false);
+        let c2 = ConsumedInput { frame_ns: 30_000_000, mouse_ts: 29_000_000, mouse_x: 10, ..c };
+        let c3 = ConsumedInput { frame_ns: 50_000_000, mouse_ts: 49_000_000, mouse_x: 20, ..c };
+        tracker.latest = Some((build_target_view(&v, 0.02, 0.0), c3));
+        tracker.push_mouse(48_000_000, 20, 0);
+        let pred = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false);
+        assert!(pred.newer && (pred.raw[0] - 0.01).abs() < 1e-8);
+        assert!(pred.turn[0] > 0.0 && pred.radius == 0.0);
+        assert_eq!(tracker.predict(&v, c3, 52_000_000, 0, true).turn, [0.0; 2]);
+    }
+
+    #[test]
+    fn confidence_and_zoom_recalibrate_without_an_on_off_threshold() {
+        let mut a = AxisCalibrator::new(6.0, 4000.0, 2e-5);
+        a.observe_mouse(10.0, 0.01, 0.001, 0.0);
+        assert!(a.weighted_scale() > 0.0 && a.weighted_scale() < 0.001);
+        a.observe_mouse(10.0, -0.005, -0.0005, 0.001);
+        assert!(a.weighted_scale() < 0.0 && a.weighted_scale() > -0.0005);
+    }
+
+    #[test]
+    fn soft_clamp_stays_below_gather_threshold() {
+        let lim = 1.9_f64.to_radians();
+        assert!((soft_clamp(0.01, lim) - 0.01).abs() < 1e-9);
+        assert!(soft_clamp(0.5, lim) < lim);
+        assert!(soft_clamp(-0.5, lim) > -lim);
+    }
+}

@@ -34,6 +34,7 @@ mod trees;
 mod ultra_plus;
 mod unheld;
 pub mod threads;
+pub mod timecycle;
 pub mod view_angle;
 mod watchdog;
 mod water_order;
@@ -124,6 +125,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         or_without(letterbox::install(base));
         or_without(unheld::install(base, hooks));
         or_without(watchdog::install(base));
+        timecycle::install(base);
         phone::install(base);
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)

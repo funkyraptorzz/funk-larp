@@ -40,3 +40,8 @@ pub fn touchpad(mode: Option<u8>) {
 pub fn light_bar(colour: Option<Option<[u8; 3]>>) {
     playstation::choose_lightbar(colour);
 }
+
+/// Hold View (DualSense touchpad click / Xbox View) alone for 0.5 s to toggle first-person view (`LARP_PAD_VIEW_FIRST_PERSON`).
+pub fn view_first_person(on: Option<bool>) {
+    crate::frame::choose_view_first_person(on);
+}
