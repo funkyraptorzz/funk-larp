@@ -537,6 +537,31 @@ mod place {
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
+/// Baseline per-category streaming budgets (after initial target/growth scaling) and pool cap, for VRAM breathing.
+static BASE_SHARES: OnceLock<([u64; 10], u64)> = OnceLock::new();
+
+/// Scales the title's ten streaming budgets to `share_thousandths` / 1000 of their baseline
+/// when VRAM is over Windows' budget, and restores them when headroom returns.
+pub(crate) fn breathe(share_thousandths: u32) -> Option<([u64; 10], [u64; 10])> {
+    let &(base, pool) = BASE_SHARES.get()?;
+    let share = u128::from(share_thousandths.clamp(400, 1000));
+    let word = |rva: usize| (super::base() + rva) as *mut u64;
+    let mut after = [0u64; 10];
+    // SAFETY: `BASE_SHARES` is only populated after `begin()` verified the mapped title image.
+    unsafe {
+        for i in 0..10 {
+            let b = base[i];
+            let next = if b > pool || !b.is_multiple_of(PAGE as u64) {
+                b
+            } else {
+                ((u128::from(b) * share / 1000) as u64) & !(PAGE as u64 - 1)
+            };
+            AtomicU64::from_ptr(word(place::SHARES + 8 * i)).store(next, Relaxed);
+            after[i] = next >> 20;
+        }
+    }
+    Some((base.map(|b| b >> 20), after))
+}
 
 /// What the pool has to know from others.
 pub struct Asked {
@@ -646,6 +671,11 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
             }
             tracing::info!("streamed memory: a pool of {} MiB; the engine's is {} MiB ({room:?})", larger >> 20, budget >> 20);
         }
+        let mut base_shares = [0u64; 10];
+        for (i, slot) in base_shares.iter_mut().enumerate() {
+            *slot = figure(place::SHARES + 8 * i).load(Relaxed);
+        }
+        let _ = BASE_SHARES.set((base_shares, figures.budget.load(Relaxed)));
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         POOL.set(Mutex::new(Pool::new(at, bytes, figures, awaited))).is_ok()
     }

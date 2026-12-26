@@ -102,9 +102,134 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
-/// A frame ended: whether the card's memory is short is looked at anew.
+/// Moonshine VRAM breathing budgets: when local VRAM exceeds Windows' budget for sustained frames,
+/// smoothly scale down the title's 10 streaming budgets (1000 -> 600, or 400 if >150 MiB over)
+/// to avoid WDDM PCIe paging cliffs, and restore once 320 MiB of headroom returns.
+/// `LARP_BREATHING_BUDGETS=0` disables.
+mod breath {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    const WHOLE: u32 = 1000;
+    const LEAST: u32 = 600;
+    const DEEPEST: u32 = 400;
+    const FAR: u64 = 150 << 20;
+    const DEEP_EVERY: u32 = 60;
+    const DOWN: u32 = 30;
+    const UP: u32 = 20;
+    const PATIENCE: u32 = 20;
+    const DOWN_EVERY: u32 = 12;
+    const UP_EVERY: u32 = 90;
+    const ROOM: u64 = 320 << 20;
+
+    #[derive(Clone, Copy, Debug)]
+    struct State {
+        share: u32,
+        over: u32,
+        far: u32,
+        clear: u32,
+    }
+
+    impl State {
+        const NEW: Self = Self { share: WHOLE, over: 0, far: 0, clear: 0 };
+
+        fn step(&mut self, used: u64, budget: u64) -> Option<u32> {
+            if budget == 0 {
+                return None;
+            }
+            if used > budget {
+                self.clear = 0;
+                self.over += 1;
+                if self.over >= PATIENCE && self.share > LEAST {
+                    self.over = PATIENCE - DOWN_EVERY;
+                    self.share = self.share.saturating_sub(DOWN).max(LEAST);
+                    return Some(self.share);
+                }
+                self.far = if used > budget + FAR && self.share <= LEAST { self.far + 1 } else { 0 };
+                if self.far >= DEEP_EVERY && self.share > DEEPEST {
+                    self.far = 0;
+                    self.share = self.share.saturating_sub(DOWN).max(DEEPEST);
+                    return Some(self.share);
+                }
+                return None;
+            }
+            (self.over, self.far) = (0, 0);
+            if self.share == WHOLE || used + ROOM > budget {
+                self.clear = 0;
+                return None;
+            }
+            self.clear += 1;
+            if self.clear < UP_EVERY {
+                return None;
+            }
+            self.clear = 0;
+            self.share = (self.share + UP).min(WHOLE);
+            Some(self.share)
+        }
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State::NEW);
+    static SAID: AtomicU32 = AtomicU32::new(WHOLE);
+
+    pub(super) fn tick(used: u64, budget: u64) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| !std::env::var("LARP_BREATHING_BUDGETS").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+            return;
+        }
+        let Ok(mut state) = STATE.try_lock() else { return };
+        let step = state.step(used, budget);
+        drop(state);
+        let Some(share) = step else { return };
+        let Some((base_mb, now_mb)) = crate::system::streamed::breathe(share) else { return };
+        let last = SAID.load(Relaxed);
+        if share == WHOLE || share == LEAST || share == DEEPEST || share.abs_diff(last) >= 90 || last == WHOLE {
+            SAID.store(share, Relaxed);
+            tracing::info!(
+                share,
+                card_mb = used >> 20,
+                windows_gives_mb = budget >> 20,
+                ?base_mb,
+                ?now_mb,
+                "breathing budgets: streaming scaled to {share}/1000 (LARP_BREATHING_BUDGETS=0 disables)"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const MB: u64 = 1 << 20;
+        const GIVES: u64 = 12_000 * MB;
+
+        #[test]
+        fn card_with_room_never_breathes() {
+            let mut s = State::NEW;
+            assert!((0..500).all(|_| s.step(GIVES, GIVES).is_none()));
+            assert!((0..500).all(|_| s.step(GIVES - 100 * MB, GIVES).is_none()));
+        }
+
+        #[test]
+        fn sustained_overbudget_scales_down_and_recovers() {
+            let mut s = State::NEW;
+            let down: Vec<u32> = (0..220).filter_map(|_| s.step(GIVES + 200 * MB, GIVES)).collect();
+            assert_eq!(down.first().copied(), Some(970));
+            assert!(down.contains(&LEAST));
+            let deep: Vec<u32> = (0..600).filter_map(|_| s.step(GIVES + 200 * MB, GIVES)).collect();
+            assert_eq!(deep.last().copied(), Some(DEEPEST));
+            let up: Vec<u32> = (0..3_000).filter_map(|_| s.step(GIVES - 500 * MB, GIVES)).collect();
+            assert_eq!(up.last().copied(), Some(WHOLE));
+        }
+    }
+}
+
+/// A frame ended: whether the card's memory is short is looked at anew, and VRAM breathing budgets tick.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    if let Some([used, room]) = memory_used() {
+        IS_SHORT.store(used + SHORT > room, Relaxed);
+        breath::tick(used, room);
+    } else {
+        IS_SHORT.store(false, Relaxed);
+    }
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.

@@ -115,9 +115,15 @@ struct Counts {
 
 /// Whether the processor may read all of the bytes, of which there are some.
 ///
-/// The game's memory comes and goes in whole pages of ours, so a byte of each is enough. (Windows has a function that says it, but it goes over all
-/// the memory round the address that is of the same kind, a page at a time: up to a millisecond, and a hundred models can arrive in one frame.)
+/// Pages inside a committed [`pieces::Piece`] stay alive for the process lifetime, so buffers
+/// wholly inside one need zero `ReadProcessMemory` syscalls. Otherwise fall back to probing one
+/// byte per 64 KiB granule.
 fn readable(address: u64, len: u64) -> bool {
+    if let Some(piece) = pieces::around(address as usize)
+        && address.checked_add(len).is_some_and(|end| end <= piece.to as u64)
+    {
+        return true;
+    }
     let next = (address + 1).next_multiple_of(GRANULE);
     std::iter::once(address).chain((next..address + len).step_by(GRANULE as usize)).all(|at| files::copied(at, &mut [0]))
 }

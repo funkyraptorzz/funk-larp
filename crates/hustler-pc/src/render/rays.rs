@@ -307,8 +307,9 @@ pub(crate) struct Counts {
     /// Geometries that shared what was unpacked for the one before.
     pub(super) shared: AtomicU64,
     pub(super) triangles: AtomicU64,
-    /// Sizes the engine asked for; memory it took and gave back; what there was none for.
+    /// Sizes the engine asked for; prebuild cache hits; memory it took and gave back; what there was none for.
     asked: AtomicU64,
+    prebuild_hits: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -318,6 +319,57 @@ pub(crate) struct Counts {
 
 /// Who hears that at an address there is no structure of instances any more ([`Rays::tells`]).
 type Told = Box<dyn Fn(u64) + Send + Sync>;
+
+/// Size-relevant geometry shape key for memoizing `GetRaytracingAccelerationStructurePrebuildInfo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GeomKey {
+    Triangles {
+        flags: u8,
+        has_transform: bool,
+        index_format: u32,
+        vertex_format: u32,
+        index_count: u32,
+        vertex_count: u32,
+        has_index_buf: bool,
+        vertex_stride: u64,
+    },
+    Aabbs {
+        flags: u8,
+        aabb_count: u64,
+        stride: u64,
+    },
+}
+
+impl GeomKey {
+    fn of(g: &Geometry) -> Self {
+        let flags = ((g.0[0] >> 32) as u8) & 3;
+        if !g.of_triangles() {
+            return Self::Aabbs { flags, aabb_count: g.0[1], stride: g.stride() };
+        }
+        let (numbers, corners) = g.counts();
+        let (of_numbers, of_corners) = g.formats();
+        Self::Triangles {
+            flags,
+            has_transform: g.transform() != 0,
+            index_format: if g.packed() { NUMBERS_16 } else { of_numbers },
+            vertex_format: g.corners_format(),
+            index_count: if g.packed() { 3 * g.triangles() } else { numbers },
+            vertex_count: corners,
+            has_index_buf: numbers != 0,
+            vertex_stride: if of_corners == SMALL { 12 } else { g.stride() },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrebuildKey {
+    kind: u32,
+    flags: u32,
+    count: u32,
+    geoms: Vec<GeomKey>,
+}
+
+const PREBUILD_CACHE_CAP: usize = 16_384;
 
 /// See the module.
 pub(crate) struct Rays {
@@ -346,6 +398,9 @@ pub(crate) struct Rays {
     on: bool,
     /// Those of triangles that stay as they are, to be traced fast ([`chosen`]).
     fast: bool,
+    /// Memoize `GetRaytracingAccelerationStructurePrebuildInfo` by normalized geometry shape (`LARP_RT_PREBUILD_CACHE=0` disables).
+    prebuild_on: bool,
+    prebuild_cache: Mutex<HashMap<PrebuildKey, [u64; 3]>>,
     /// Structures of instances the engine asked the size of: for each size the most instances. It asks once for the most there will be.
     tops: Mutex<BTreeMap<u64, u32>>,
     /// Flags a structure is not brought up to date with, though it was built with them.
@@ -365,18 +420,49 @@ unsafe impl Send for Rays {}
 unsafe impl Sync for Rays {}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
+/// Scoped to RTAS + compute/copy/pixel shading (`LARP_SCOPED_RT_BARRIERS=0` restores global `SYNC_ALL`).
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
-    let structures = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-        AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-    };
-    let memory = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    static SCOPED: OnceLock<bool> = OnceLock::new();
+    let scoped = *SCOPED.get_or_init(|| !std::env::var("LARP_SCOPED_RT_BARRIERS").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+    let (structures, memory) = if scoped {
+        let rt_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+            | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        let mem_sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+            | D3D12_BARRIER_SYNC_COPY
+            | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        (
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: rt_sync,
+                SyncAfter: rt_sync,
+                AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+            },
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: mem_sync,
+                SyncAfter: mem_sync,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            },
+        )
+    } else {
+        (
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+                AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+            },
+            D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            },
+        )
     };
     let all = [memory, structures];
     let group = D3D12_BARRIER_GROUP {
@@ -505,6 +591,8 @@ impl Rays {
             least,
             on: std::env::var("LARP_PC_RENDER_RAYS").is_ok_and(|v| v.trim() == "0").not(),
             fast: std::env::var("LARP_RT_PREFER_STATIC_TRACE").is_ok_and(|v| v.trim() == "0").not(),
+            prebuild_on: std::env::var("LARP_RT_PREBUILD_CACHE").is_ok_and(|v| v.trim() == "0").not(),
+            prebuild_cache: Mutex::default(),
             tops: Mutex::default(),
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             structures,
@@ -578,10 +666,31 @@ impl Rays {
     /// How big a structure gets that is built with these flags, as the driver says it.
     fn says(&self, of: &Inputs, flags: u32, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
+        let key = self.prebuild_on.then(|| PrebuildKey {
+            kind: of.kind,
+            flags,
+            count: if of.kind == TOP { of.count } else { geometries.len() as u32 },
+            geoms: if of.kind == TOP { Vec::new() } else { geometries.iter().map(GeomKey::of).collect() },
+        });
+        if let Some(ref key) = key
+            && let Some(&cached) = self.prebuild_cache.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+        {
+            self.counts.prebuild_hits.fetch_add(1, Relaxed);
+            return cached;
+        }
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        says(&self.device, &inputs(of.kind, flags, if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        let result = says(&self.device, &inputs(of.kind, flags, if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all));
+        if let Some(key) = key
+            && result[0] != 0
+        {
+            let mut cache = self.prebuild_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() < PREBUILD_CACHE_CAP {
+                cache.insert(key, result);
+            }
+        }
+        result
     }
 
     /// How big a structure gets.
@@ -905,7 +1014,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked and {} shared, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back ({} MiB at most kept for older ones of instances), {} without memory",
+             {} sizes asked ({} cached), {} taken, {} given back ({} MiB at most kept for older ones of instances), {} without memory",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -923,6 +1032,7 @@ impl Rays {
             kept >> 20,
             pool >> 20,
             n(&c.asked),
+            n(&c.prebuild_hits),
             n(&c.taken),
             n(&c.given_back),
             n(&c.held) >> 20,
