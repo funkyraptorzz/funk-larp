@@ -1,0 +1,8 @@
+# Translated shaders are kept on disk under names made of these sources' own text: the same text in every checkout.
+crates/larp-shader/src/**/*.rs text eol=lf
+crates/hustler-pc/src/render/fidelity/*.rs text eol=lf
+crates/hustler-pc/shaders/fidelity/* text eol=lf
+*.dxil binary
+
+# The command processor of Windows may miss a label in a file with other ends of lines.
+*.cmd text eol=crlf

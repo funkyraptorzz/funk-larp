@@ -1,0 +1,45 @@
+/target/
+/dist/
+*.log
+*.part
+*.zip
+*.pdb
+*.dmp
+*.mdmp
+*.rpf
+*.xvd
+*.xs
+
+# Local runtime downloads and game-derived data.
+/D3D12/
+/dlss/
+/fsr/
+/streamline/
+/sdl3-license.txt
+/.cache/
+/cache/
+/data/
+/dumps/
+/game/
+/logs/
+/saves/
+/storage/
+/replay-output/
+/game-dir.txt
+
+# Built here (BUILD.cmd), made of the player's game (SETUP.cmd), or from the release of Hustler (README.md)
+/bin/
+/Fidelity-Enhance.exe
+/env.ini
+/options.ini
+/bindings.ini
+
+# What the launcher keeps, and the player's own presets
+/launcher-data/
+/profiles/
+/options.ini.fidelity
+*.before-launcher
+/launcher/target/
+
+# What a software device keeps of the programs it compiled for tests.
+vkd3d-proton.cache*

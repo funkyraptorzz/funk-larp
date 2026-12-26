@@ -1,0 +1,13 @@
+//! NVIDIA's DLSS in the place of the game's own upscaler.
+//!
+//! The engine has two ways to make its picture as large as the screen: a temporal one of its own, and AMD's FidelityFX, which the smaller console takes.
+//! For the second it calls a library through four functions and says all an upscaler wants to know. Here is what answers them.
+//!
+//! * [`ffx`]: what the game says, as values.
+//! * [`ngx`]: NVIDIA's library.
+//! * [`game`]: both together, as the engine calls them.
+mod ffx;
+mod game;
+mod ngx;
+
+pub(crate) use game::{answers, draws, frame, function, maker, missing, on, pick, ready, render_size, size, start, takes_model, takes_sizes, wants_other_sizes};
