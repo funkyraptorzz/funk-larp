@@ -113,16 +113,78 @@ pub(super) fn leaves(hash: u64) -> bool {
     LEFT_OUT.get_or_init(|| left_out(std::env::var(SWITCH).ok().as_deref())).as_ref().is_none_or(|left| left.contains(&hash))
 }
 
+/// Optional stage-wide override (`compute`, `mesh`, `vertex`, `all`) to translate an entire
+/// shader stage via `funk3-dev`'s `larp-shader` instead of `render.pack` (for A/B bisecting).
+const STAGE_SWITCH: &str = "LARP_PC_RENDER_FIDELITY_STAGE";
+/// Optional hash-list override (comma-separated hex hashes, or `@path/to/file`) to translate
+/// only specific shaders via `funk3-dev`'s `larp-shader` (for fast A/B bisecting).
+const ONLY_SWITCH: &str = "LARP_PC_RENDER_FIDELITY_ONLY";
+
+fn only_override() -> Option<&'static HashSet<u64>> {
+    static ONLY: OnceLock<Option<HashSet<u64>>> = OnceLock::new();
+    ONLY.get_or_init(|| {
+        let raw = std::env::var(ONLY_SWITCH).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let text = if let Some(path) = trimmed.strip_prefix('@') {
+            std::fs::read_to_string(path.trim()).ok()?
+        } else {
+            trimmed.to_owned()
+        };
+        let set: HashSet<u64> = text
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+            .collect();
+        if set.is_empty() { None } else { Some(set) }
+    })
+    .as_ref()
+}
+
+fn wants_override(hash: u64, stage: Stage) -> bool {
+    wants_by_stage(stage) || only_override().is_some_and(|set| set.contains(&hash))
+}
+
+fn stage_override() -> Option<Option<Stage>> {
+    static OVERRIDE: OnceLock<Option<Option<Stage>>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        match std::env::var(STAGE_SWITCH).ok()?.trim().to_ascii_lowercase().as_str() {
+            "compute" => Some(Some(Stage::Compute)),
+            "mesh" => Some(Some(Stage::Mesh)),
+            "vertex" => Some(Some(Stage::Vertex)),
+            "pixel" => Some(Some(Stage::Pixel)),
+            "all" => Some(None),
+            _ => None,
+        }
+    })
+}
+
+fn wants_by_stage(stage: Stage) -> bool {
+    match stage_override() {
+        Some(None) => true,
+        Some(Some(want)) => stage == want,
+        None => false,
+    }
+}
+
 /// Starts translating those of the list this PC has met before. `folder`: where what the renderer keeps lies. `lacks`: whether the pack is without a
 /// program. None where all are to stay the pack's.
 pub(super) fn start(folder: Option<&Path>, lacks: impl Fn(u64, Stage) -> bool + Send + Sync + 'static) -> Option<Arc<Fidelity>> {
     let without = left_out(std::env::var(SWITCH).ok().as_deref())?;
     let folder = folder.map(|f| f.join(FOLDER));
     let blocks = folder.as_deref().and_then(|f| blocks::Blocks::open(f, &without)).map(Arc::new);
-    let wants = move |hash, stage| !without.contains(&hash) && (list::has(hash, stage) || lacks(hash, stage));
+    if let Some(ov) = stage_override() {
+        tracing::info!("PC renderer: {STAGE_SWITCH} active ({ov:?}): translating matching stage via Fidelity larp-shader");
+    }
+    if let Some(only) = only_override() {
+        tracing::info!("PC renderer: {ONLY_SWITCH} active ({} hashes): translating matching shaders via Fidelity larp-shader", only.len());
+    }
+    let wants = move |hash, stage| !without.contains(&hash) && (list::has(hash, stage) || lacks(hash, stage) || wants_override(hash, stage));
     let all = Arc::new(Fidelity { blocks, ..Fidelity::new(folder, Box::new(wants)) });
     all.met_before();
-    for i in 0..THREADS {
+    let threads = if stage_override().is_some() || only_override().is_some() { 12 } else { THREADS };
+    for i in 0..threads {
         let its = Arc::downgrade(&all);
         let work = move || {
             while let Some(all) = its.upgrade() {
@@ -150,7 +212,7 @@ pub(super) fn state(folder: &Path) -> Vec<u8> {
     list::feed(&mut |bytes| {
         all.update(bytes);
     });
-    for switch in larp_shader::SWITCHES.iter().chain(&[SWITCH, evennoise::SWITCH]) {
+    for switch in larp_shader::SWITCHES.iter().chain(&[SWITCH, STAGE_SWITCH, ONLY_SWITCH, evennoise::SWITCH]) {
         all.update(switch.as_bytes()).update(std::env::var(switch).unwrap_or_default().as_bytes());
     }
     all.update(&[u8::from(words::expected()), u8::from(night::on()), u8::from(evennoise::on())]);
@@ -230,6 +292,9 @@ impl Fidelity {
             return;
         }
         let Some(folder) = &self.folder else { return };
+        if wants_override(hash, stage) && !list::has(hash, stage) {
+            return;
+        }
         // (First under another name: a file cut short would have to be found out.)
         let (path, first) = (folder.join(file(hash, stage)), folder.join(format!("{hash:016x}.new")));
         let written = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&first, code)).and_then(|()| std::fs::rename(&first, &path));

@@ -40,6 +40,10 @@ const TRANSLATED: &[(u64, Stage)] = &[
     // values over in two banks in turn, with every second wait left out: with that on, Vodka's players on NVIDIA saw a grid of dots and trails in reflections.
     (0xa53a_7977_fe76_2268, Compute),
     (0xbe14_e72d_8636_2031, Compute),
+    // NPC cloth simulation / deformation compute pair: the pack's translation explodes nearby LOD0 simulated clothing into T-pose / spiky geometry.
+    // Translating both via Fidelity's larp-shader fixes NPC clothing cleanly.
+    (0x5124_16d9_75ac_e48b, Compute),
+    (0x570f_1473_f464_1b30, Compute),
 ];
 
 /// Programs that hand something on to each other another way than the pack's do: all of a group are Fidelity's, or none.
