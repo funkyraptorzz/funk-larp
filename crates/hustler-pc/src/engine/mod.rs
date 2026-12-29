@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod batch_contexts;
 pub mod budget;
 pub mod crowds;
 pub mod effects;
@@ -14,6 +15,7 @@ pub mod first_person;
 mod glass;
 mod hair;
 pub(crate) mod jobs;
+mod joinwake;
 pub mod letterbox;
 mod low_latency;
 mod near_far;
@@ -107,7 +109,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         low_latency::install(base, hooks)?;
+        // Install joinwake before jobs::install so Job_PoolWakeWorkers verifies cleanly before jobs hooks +0x4DA_42B1.
+        joinwake::install_pc(base);
         jobs::install(base)?;
+        or_without(batch_contexts::install(base));
         order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;

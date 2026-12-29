@@ -97,6 +97,8 @@ struct State {
     threads: usize,
     /// Whether anything is changed.
     on: bool,
+    /// Directly inspect `*(job + 0x00)` dependency semaphore (`*dep_sem < 0`) instead of EMA `ready_at` (`LARP_LPT_DYNAMIC_POP=0` reverts).
+    dynamic_pop: bool,
     kinds: [Kind; KINDS],
     since: Instant,
     /// The frame under way: when its first job was queued (microseconds after `since`), how many there are, and which was done last, and when: that times
@@ -194,6 +196,7 @@ impl State {
             lock,
             threads,
             on,
+            dynamic_pop: !std::env::var("LARP_LPT_DYNAMIC_POP").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")),
             kinds: [const { Kind { takes: AtomicU32::new(0), taken: AtomicU32::new(0), ready: AtomicU32::new(0), begins: AtomicU32::new(0) } }; KINDS],
             since: Instant::now(),
             began: AtomicU64::new(0),
@@ -252,8 +255,15 @@ impl State {
             let mut waits = [Waits::default(); MOST];
             let mut n = 0;
             while n < count.min(MOST) && job(n) != 0 {
-                if let Some(k) = self.kinds.get(kind(job(n))) {
-                    waits[n] = Waits { takes: k.takes.load(Relaxed), ready: k.ready.load(Relaxed) <= now };
+                let j = job(n);
+                if let Some(k) = self.kinds.get(kind(j)) {
+                    let ready = if self.dynamic_pop {
+                        let dep_sem = (j as *const usize).read();
+                        dep_sem == 0 || (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Acquire) < 0
+                    } else {
+                        k.ready.load(Relaxed) <= now
+                    };
+                    waits[n] = Waits { takes: k.takes.load(Relaxed), ready };
                 }
                 n += 1;
             }
@@ -261,7 +271,8 @@ impl State {
                 return None;
             }
             let threads = (self.threads as *const u32).read_volatile();
-            let chosen = if self.on && self.ahead.load(Relaxed) < threads / 2 { choice(&waits[..n], threads) } else { 0 };
+            let cap = if self.dynamic_pop { threads.saturating_sub(2).max(1) } else { threads / 2 };
+            let chosen = if self.on && self.ahead.load(Relaxed) < cap { choice(&waits[..n], threads) } else { 0 };
             if chosen > 0 {
                 put_first(slots, r.len, read, chosen);
                 self.ahead.fetch_add(1, Relaxed);
@@ -569,16 +580,16 @@ mod tests {
     }
 
     #[test]
-    fn half_of_the_threads_keep_the_order() {
+    fn cap6_leaves_two_threads_in_fifo_order() {
         let mut ring = Ring::new(9, true);
-        ring.takes(&[(1, 9_000), (2, 8_000), (3, 7_000), (4, 6_000), (5, 5_000), (90, 10)]);
-        ring.queue(&[Some(90), Some(90), Some(5), Some(4), Some(3), Some(2), Some(1)]);
-        let took: Vec<_> = (0..4).map(|_| ring.take().1.unwrap()).collect();
-        assert_eq!(took.iter().map(|t| t.kind).collect::<Vec<_>>(), [1, 2, 3, 4]);
-        assert_eq!(ring.take().1, Some(Took { kind: 90, ahead: false }), "four of eight are ahead");
+        ring.takes(&[(1, 11_000), (2, 10_000), (3, 9_000), (4, 8_000), (5, 7_000), (6, 6_000), (7, 5_000), (90, 10)]);
+        ring.queue(&[Some(90), Some(90), Some(7), Some(6), Some(5), Some(4), Some(3), Some(2), Some(1)]);
+        let took: Vec<_> = (0..6).map(|_| ring.take().1.unwrap()).collect();
+        assert_eq!(took.iter().map(|t| t.kind).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(ring.take().1, Some(Took { kind: 90, ahead: false }), "six of eight are ahead (two stay FIFO)");
         // One of them is done.
         ring.state.record(took[2], || ());
-        assert_eq!(ring.take().1, Some(Took { kind: 5, ahead: true }));
+        assert_eq!(ring.take().1, Some(Took { kind: 7, ahead: true }));
         assert_eq!(ring.take().1, Some(Took { kind: 90, ahead: false }));
     }
 
