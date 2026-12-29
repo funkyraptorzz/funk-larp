@@ -57,9 +57,9 @@ impl MemoryScope {
         let mut access_before = D3D12_BARRIER_ACCESS(0);
         if has_compute {
             sync_before |= if compute_queue {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
             } else {
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING
+                D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
             };
             access_before |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
         }
@@ -84,12 +84,10 @@ impl MemoryScope {
             | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
             | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
-            | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE
+            | D3D12_BARRIER_ACCESS_COPY_DEST;
         if !compute_queue {
             access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_INDEX_BUFFER;
-        }
-        if has_copy {
-            access_after |= D3D12_BARRIER_ACCESS_COPY_DEST;
         }
         D3D12_GLOBAL_BARRIER {
             SyncBefore: sync_before,

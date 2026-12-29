@@ -15809,7 +15809,11 @@ impl<'a> Lower<'a> {
         };
         let name = inst.name();
         if name == "buffer_gl0_inv" || name == "buffer_gl1_inv" {
-            // The host has no console buffer cache to invalidate.
+            // Emit a DXIL global UAV memory fence (UAVFenceGlobal = mode 2, no group sync) so
+            // AMD RDNA 2-4 per-CU L0/GL0 vector caches stay coherent across threadgroups.
+            let mode = self.s.m.i32(2);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
             return Ok(());
         }
         if *lds || *tfe {

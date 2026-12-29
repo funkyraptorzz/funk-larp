@@ -294,7 +294,7 @@ impl Recorder {
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
-        let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let again = !top && job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let (flags, sizes) = all.chosen(&job.of, &geometries);
         if !again && sizes[0] > room {

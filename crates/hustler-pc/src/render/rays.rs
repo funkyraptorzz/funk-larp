@@ -405,6 +405,8 @@ pub(crate) struct Rays {
     tops: Mutex<BTreeMap<u64, u32>>,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// Force full TLAS rebuilds instead of incremental refits (`LARP_RT_FULL_TLAS`, default ON on AMD RDNA 2–4 to prevent `0x887A0006` hangs).
+    full_tlas: bool,
     frame: AtomicU64,
     /// [`Rays::left`], and one (0: there was none).
     left: AtomicU64,
@@ -427,16 +429,14 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     let (structures, memory) = if scoped {
         // SAFETY: GetType() is a read-only query on a valid command list.
         let compute_queue = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        let pixel = if compute_queue { D3D12_BARRIER_SYNC(0) } else { D3D12_BARRIER_SYNC_PIXEL_SHADING };
+        let shading = if compute_queue { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
         let rt_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-            | D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            | pixel;
-        let mem_sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+            | shading;
+        let mem_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY
-            | pixel;
+            | shading;
         (
             D3D12_GLOBAL_BARRIER {
                 SyncBefore: rt_sync,
@@ -448,7 +448,10 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
                 SyncBefore: mem_sync,
                 SyncAfter: mem_sync,
                 AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE
+                    | D3D12_BARRIER_ACCESS_COPY_DEST,
             },
         )
     } else {
@@ -597,7 +600,14 @@ impl Rays {
             prebuild_on: std::env::var("LARP_RT_PREBUILD_CACHE").is_ok_and(|v| v.trim() == "0").not(),
             prebuild_cache: Mutex::default(),
             tops: Mutex::default(),
-            not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            not_again: ALLOW_COMPACTION,
+            full_tlas: {
+                let on = full_tlas_on(std::env::var("LARP_RT_FULL_TLAS").ok().as_deref(), of_amd(device));
+                if on {
+                    tracing::info!("PC renderer: forcing full TLAS builds instead of refits (LARP_RT_FULL_TLAS)");
+                }
+                on
+            },
             structures,
             _numbers: numbers,
             pool,
@@ -698,7 +708,11 @@ impl Rays {
 
     /// How big a structure gets.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
-        rounded(self.says(of, of.wanted(), geometries))
+        let mut sizes = rounded(self.says(of, of.wanted(), geometries));
+        if of.kind == TOP && self.full_tlas {
+            sizes[2] = sizes[1];
+        }
+        sizes
     }
 
     /// The flags a structure is built with, and how big it gets: never bigger than [`Self::sizes`] says.
@@ -1044,12 +1058,20 @@ impl Rays {
     }
 }
 
-/// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
-fn of_nvidia(device: &ID3D12Device) -> bool {
+/// Whether the card is one of AMD's. (On RDNA 2–4, incremental TLAS refits can hang with `0x887A0006`.)
+fn of_amd(device: &ID3D12Device) -> bool {
     // SAFETY: plain queries.
     unsafe {
         let of = |f: IDXGIFactory4| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?.GetDesc1();
-        CreateDXGIFactory1().and_then(of).is_ok_and(|d| d.VendorId == 0x10DE)
+        CreateDXGIFactory1().and_then(of).is_ok_and(|d| d.VendorId == 0x1002)
+    }
+}
+
+fn full_tlas_on(asked: Option<&str>, amd: bool) -> bool {
+    match asked.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => amd,
     }
 }
 
