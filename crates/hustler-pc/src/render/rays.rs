@@ -420,20 +420,23 @@ unsafe impl Send for Rays {}
 unsafe impl Sync for Rays {}
 
 /// What reads and writes structures, and what builds them, waits for what did before.
-/// Uses global `SYNC_ALL | ACCESS_COMMON` by default for full Blackwell/RDNA safety (`LARP_SCOPED_RT_BARRIERS=1` opts into scoped RT sync).
+/// Uses scoped RT + compute/copy barriers by default (`LARP_SCOPED_RT_BARRIERS=0` reverts to global `SYNC_ALL | ACCESS_COMMON`).
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     static SCOPED: OnceLock<bool> = OnceLock::new();
-    let scoped = *SCOPED.get_or_init(|| std::env::var("LARP_SCOPED_RT_BARRIERS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")));
+    let scoped = *SCOPED.get_or_init(|| !std::env::var("LARP_SCOPED_RT_BARRIERS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")));
     let (structures, memory) = if scoped {
+        // SAFETY: GetType() is a read-only query on a valid command list.
+        let compute_queue = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        let pixel = if compute_queue { D3D12_BARRIER_SYNC(0) } else { D3D12_BARRIER_SYNC_PIXEL_SHADING };
         let rt_sync = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COMPUTE_SHADING
-            | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+            | pixel;
         let mem_sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING
             | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
             | D3D12_BARRIER_SYNC_COPY
-            | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+            | pixel;
         (
             D3D12_GLOBAL_BARRIER {
                 SyncBefore: rt_sync,

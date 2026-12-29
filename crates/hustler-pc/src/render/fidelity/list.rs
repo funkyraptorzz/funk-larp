@@ -97,15 +97,25 @@ const FOR_NIGHT_LIGHTS: &[(u64, Stage)] = &[
 ];
 
 macro_rules! written {
-    ($($hash:literal $(views $views:literal)? $(interface $interface:literal)?;)*) => {
-        &[$((
+    ($($hash:literal $(stage $stage:ident $ext:literal)? $(views $views:literal)? $(interface $interface:literal)?;)*) => {
+        &[$(written!(@item $hash; $($stage $ext)?; $($views)?; $($interface)?;)),*]
+    };
+    (@item $hash:literal; ; $($views:literal)?; $($interface:literal)?;) => {
+        written!(@build $hash, Compute, "compute", $($views)?, $($interface)?)
+    };
+    (@item $hash:literal; $stage:ident $ext:literal; $($views:literal)?; $($interface:literal)?;) => {
+        written!(@build $hash, Stage::$stage, $ext, $($views)?, $($interface)?)
+    };
+    (@build $hash:literal, $stage:expr, $ext:literal, $($views:literal)?, $($interface:literal)?) => {
+        (
             parsed($hash),
+            $stage,
             Written {
-                code: include_bytes!(concat!("../../../shaders/fidelity/", $hash, ".compute.dxil")),
-                views: concat!("", $(include_str!(concat!("../../../shaders/fidelity/", $hash, ".compute.", $views)))?),
-                interface: concat!("", $(include_str!(concat!("../../../shaders/fidelity/", $hash, ".compute.", $interface)))?),
+                code: include_bytes!(concat!("../../../shaders/fidelity/", $hash, ".", $ext, ".dxil")),
+                views: concat!("", $(include_str!(concat!("../../../shaders/fidelity/", $hash, ".", $ext, ".", $views)))?),
+                interface: concat!("", $(include_str!(concat!("../../../shaders/fidelity/", $hash, ".", $ext, ".", $interface)))?),
             },
-        )),*]
+        )
     };
 }
 
@@ -116,8 +126,8 @@ const fn parsed(hash: &str) -> u64 {
     }
 }
 
-/// Those written by hand, all of them compute programs (`shaders/fidelity/`).
-const WRITTEN: &[(u64, Written)] = written! {
+/// Those written by hand (`shaders/fidelity/`, stage-aware for Compute/Vertex/Pixel/Mesh).
+const WRITTEN: &[(u64, Stage, Written)] = written! {
     // The sun's shadow: four rays a pixel, leaves by their cut-out, and raw for Ray Reconstruction.
     "1250dc0656b3c091" views "views";
     "43ce3255529b200a" views "views";
@@ -183,7 +193,7 @@ pub(super) fn has(hash: u64, stage: Stage) -> bool {
         || (words::expected() && FOR_RAY_RECONSTRUCTION.contains(&(hash, stage)))
         || at_night(hash, stage)
         || evennoise::has(hash, stage)
-        || (stage == Compute && WRITTEN.iter().any(|w| w.0 == hash))
+        || WRITTEN.iter().any(|w| w.0 == hash && w.1 == stage)
 }
 
 /// Whether a program is to be made with the rules for the windows at night.
@@ -192,7 +202,7 @@ pub(super) fn at_night(hash: u64, stage: Stage) -> bool {
 }
 
 pub(super) fn written(hash: u64, stage: Stage) -> Option<&'static Written> {
-    WRITTEN.iter().find(|w| w.0 == hash && stage == Compute).map(|w| &w.1)
+    WRITTEN.iter().find(|w| w.0 == hash && w.1 == stage).map(|w| &w.2)
 }
 
 /// The group a program is in, and its number.
@@ -205,14 +215,14 @@ pub(super) fn feed(to: &mut dyn FnMut(&[u8])) {
     TRANSLATED.iter().chain(FOR_RAY_RECONSTRUCTION).chain(FOR_NIGHT_LIGHTS).for_each(|(hash, _)| to(&hash.to_le_bytes()));
     evennoise::PROGRAMS.iter().for_each(|(hash, _)| to(&hash.to_le_bytes()));
     TOGETHER.iter().for_each(|group| to(&group.iter().flat_map(|(hash, _)| hash.to_le_bytes()).collect::<Vec<_>>()));
-    for (hash, w) in WRITTEN {
+    for (hash, _, w) in WRITTEN {
         [&hash.to_le_bytes()[..], w.code, w.views.as_bytes(), w.interface.as_bytes()].into_iter().for_each(&mut *to);
     }
 }
 
 #[cfg(test)]
 pub(super) fn all_written() -> impl Iterator<Item = (u64, &'static Written)> {
-    WRITTEN.iter().map(|w| (w.0, &w.1))
+    WRITTEN.iter().map(|w| (w.0, &w.2))
 }
 
 #[cfg(test)]
@@ -227,7 +237,7 @@ mod tests {
             .chain(FOR_NIGHT_LIGHTS)
             .copied()
             .chain(evennoise::PROGRAMS.iter().map(|&(h, _)| (h, Compute)))
-            .chain(WRITTEN.iter().map(|w| (w.0, Compute)))
+            .chain(WRITTEN.iter().map(|w| (w.0, w.1)))
             .collect();
         let count = all.len();
         all.sort_unstable();

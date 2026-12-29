@@ -154,7 +154,7 @@ impl Recorder {
             }
             rays::barrier(&list);
             write(&list, words.into_iter());
-            self.tracker.memory();
+            self.tracker.memory_copy();
             self.worked = true;
         }
     }
@@ -481,7 +481,7 @@ impl Recorder {
         let r = self.shared();
         let list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());
-        self.tracker.memory();
+        self.tracker.memory_copy();
         self.tracker.emit(&list);
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
@@ -561,7 +561,7 @@ impl Recorder {
                 rays::barrier(&list);
             }
         }
-        self.tracker.memory();
+        self.tracker.memory_copy();
         self.worked = true;
     }
 }

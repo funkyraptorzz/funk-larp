@@ -998,8 +998,10 @@ impl Recorder {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
         // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
-            self.tracker.memory();
+        if before == WRITTEN {
+            self.tracker.memory_compute();
+        } else if matches!(before, 8 | 10) {
+            self.tracker.memory_copy();
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
@@ -1242,11 +1244,11 @@ impl Recorder {
         let room = self.cuts.as_mut()?;
         let at = room.take(parts);
         let (buffer, to) = (room.buffer.clone(), room.va + at);
-        self.tracker.memory();
+        self.tracker.memory_compute();
         self.tracker.emit(list);
         // SAFETY: a list of ours; bytes that were seen to be there, and room for the parts.
         unsafe { r.parts.cut(list, from, to, parts, whose) };
-        self.tracker.memory();
+        self.tracker.memory_compute();
         self.state = 0;
         self.sets[1] = Set::default();
         Some((buffer, at))

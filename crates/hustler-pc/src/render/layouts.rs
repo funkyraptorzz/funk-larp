@@ -12,11 +12,93 @@
 //! and it is right for every case. It costs this card 1 us, and no less with fewer stages. What does count is that a texture's barrier says
 //! exactly what is done in the layout it is written in ([`Layout::uses`]): "anything by anybody" on both sides took 2.6 us instead of a half
 //! (measured in `barriers_cost.rs`), and there are some hundred in a frame.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::decode::Part;
+
+/// Classified memory barrier scope so copy and compute-UAV barriers avoid stalling ROPs (`LARP_CLASSIFIED_BARRIERS=0` reverts to `SYNC_ALL`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryScope(u8);
+
+impl MemoryScope {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const COMPUTE: Self = Self(1);
+    pub(crate) const COPY: Self = Self(2);
+    pub(crate) const ALL: Self = Self(4);
+
+    #[inline]
+    fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    fn global_barrier(self, compute_queue: bool) -> D3D12_GLOBAL_BARRIER {
+        static CLASSIFIED: OnceLock<bool> = OnceLock::new();
+        let classified = *CLASSIFIED.get_or_init(|| {
+            !std::env::var("LARP_CLASSIFIED_BARRIERS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+        });
+        if !classified || (self.0 & Self::ALL.0) != 0 {
+            return D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+        }
+        let has_compute = (self.0 & Self::COMPUTE.0) != 0;
+        let has_copy = (self.0 & Self::COPY.0) != 0;
+        let mut sync_before = D3D12_BARRIER_SYNC(0);
+        let mut access_before = D3D12_BARRIER_ACCESS(0);
+        if has_compute {
+            sync_before |= if compute_queue {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            } else {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING
+            };
+            access_before |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        }
+        if has_copy {
+            sync_before |= D3D12_BARRIER_SYNC_COPY
+                | if compute_queue { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+            access_before |= D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        }
+        let sync_after = if compute_queue {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_INDEX_INPUT
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        };
+        let mut access_after = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        if !compute_queue {
+            access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+        }
+        if has_copy {
+            access_after |= D3D12_BARRIER_ACCESS_COPY_DEST;
+        }
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+        }
+    }
+}
 use super::fast::Map;
 use super::textures::Tex;
 
@@ -228,19 +310,16 @@ fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D
 }
 
 /// One call's barriers: everything written so far is seen (`memory`), and these layouts change.
-fn put(list: &ID3D12GraphicsCommandList7, memory: bool, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
-    let all = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_ALL,
-        SyncAfter: D3D12_BARRIER_SYNC_ALL,
-        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-    };
+fn put(list: &ID3D12GraphicsCommandList7, memory: MemoryScope, textures: &[D3D12_TEXTURE_BARRIER]) -> bool {
+    // SAFETY: GetType() is a read-only query on a valid command list.
+    let compute_queue = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let global = memory.global_barrier(compute_queue);
     let mut groups = Vec::with_capacity(2);
-    if memory {
+    if !memory.is_none() {
         groups.push(D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
         });
     }
     if !textures.is_empty() {
@@ -322,13 +401,13 @@ pub(crate) struct Tracker {
     settled: bool,
     pending: Pending,
     /// What was written before must be seen by what comes.
-    memory: bool,
+    memory: MemoryScope,
     pub(crate) counts: Counts,
 }
 
 impl Tracker {
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
-    fn turn(pending: &mut Pending, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
+    fn turn(pending: &mut Pending, memory: &mut MemoryScope, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
@@ -341,7 +420,9 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+                if pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) }) {
+                    memory.merge(MemoryScope::ALL);
+                }
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
             }
             return;
@@ -349,7 +430,9 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(i));
             if from != to {
-                *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                if pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) }) {
+                    memory.merge(MemoryScope::ALL);
+                }
                 state.now[i] = to;
             }
         }
@@ -380,9 +463,20 @@ impl Tracker {
         }
     }
 
-    /// What was written before is seen by what comes.
+    /// What was written before is seen by what comes (full global barrier).
     pub(crate) fn memory(&mut self) {
-        self.memory = true;
+        self.memory.merge(MemoryScope::ALL);
+    }
+
+    /// Compute UAV writes must be visible to subsequent shaders/copies/indirects without stalling ROPs.
+    #[allow(dead_code)]
+    pub(crate) fn memory_compute(&mut self) {
+        self.memory.merge(MemoryScope::COMPUTE);
+    }
+
+    /// Copy / transfer writes must be visible to subsequent shaders/copies/indirects without stalling ROPs.
+    pub(crate) fn memory_copy(&mut self) {
+        self.memory.merge(MemoryScope::COPY);
     }
 
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
@@ -457,7 +551,7 @@ impl Tracker {
 
     /// A list begins: what the engine said of textures in this segment holds for it too.
     pub(crate) fn enter(&mut self) {
-        self.memory = true;
+        self.memory = MemoryScope::ALL;
         self.settled = false;
         debug_assert!(self.pending.changes.is_empty());
         for state in self.states.values_mut() {
@@ -474,7 +568,7 @@ impl Tracker {
         let written = self.written();
         self.bound.clear();
         self.settled = false;
-        self.memory = true;
+        self.memory = MemoryScope::ALL;
         for state in self.states.values_mut() {
             let whole = Range::whole(&state.tex);
             Self::turn(&mut self.pending, &mut self.memory, state, whole, |_| Layout::Home);
@@ -485,7 +579,7 @@ impl Tracker {
     /// Nothing recorded in the list is worth running: it is as if it had not begun (nothing was sent, everything is at home).
     pub(crate) fn forget(&mut self) {
         self.pending = Pending::default();
-        self.memory = false;
+        self.memory = MemoryScope::NONE;
     }
 
     /// The textures that left home in this segment.
@@ -507,7 +601,7 @@ impl Tracker {
 
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
-        if self.pending.changes.is_empty() && !self.memory {
+        if self.pending.changes.is_empty() && self.memory.is_none() {
             return;
         }
         let changes = std::mem::take(&mut self.pending.changes);
@@ -538,15 +632,22 @@ impl Tracker {
                 }
             }
             let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
-            self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
+            let mem = if hands != 0 {
+                MemoryScope::ALL
+            } else if n == 0 {
+                self.memory
+            } else {
+                MemoryScope::NONE
+            };
+            self.counts.emitted += u64::from(put(list, mem, &before));
             if hands != 0 {
                 of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.counts.emitted += u64::from(put(list, true, &after));
+                self.counts.emitted += u64::from(put(list, MemoryScope::COPY, &after));
             }
         }
         self.counts.textures += changes.len() as u64;
-        self.memory = false;
+        self.memory = MemoryScope::NONE;
         self.pending.batch = 0;
     }
 }
@@ -646,7 +747,7 @@ mod tests {
         assert_eq!(t.counts.entered, 1);
         t.segment();
         t.enter();
-        assert!(t.pending.changes.is_empty() && t.memory);
+        assert!(t.pending.changes.is_empty() && !t.memory.is_none());
         // Without a list only the wish is noted.
         t.state(&colour, level(3), true, false);
         assert!(t.pending.changes.is_empty());

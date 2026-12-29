@@ -135,7 +135,7 @@ impl Recorder {
             unsafe { list.CopyTextureRegion(&place(to, 0), 0, 0, 0, &place(&from.resource, first), None) };
         }
         all.iter().for_each(|&(from, plane, _)| self.tracker.after_visit(from, part(plane)));
-        self.tracker.memory();
+        self.tracker.memory_copy();
     }
 
     fn markers() -> Result<&'static Markers, String> {
@@ -194,12 +194,12 @@ impl Recorder {
         if let (Some(card), Some((buffer, from))) = (card, at.and_then(|at| r.space.place(at))) {
             let marker = Kind::Bias.marker(card.place.number);
             // (The card may have written the constants itself.)
-            self.tracker.memory();
+            self.tracker.memory_copy();
             self.tracker.emit(list);
             // SAFETY: an open list; four bytes the program just read, and the second word of a marker of ours.
             unsafe { list.CopyBufferRegion(&markers.buffer, Markers::at(marker) + 4, buffer, from, 4) };
             markers.sign(list, marker, card.ticket);
-            self.tracker.memory();
+            self.tracker.memory_copy();
         }
         Ok(())
     }

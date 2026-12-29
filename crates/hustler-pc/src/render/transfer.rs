@@ -347,7 +347,7 @@ impl Recorder {
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
-        self.tracker.memory();
+        self.tracker.memory_copy();
         Ok(())
     }
 
@@ -396,7 +396,7 @@ impl Recorder {
             self.put_in_place(&list, t);
             self.tracker.after_visit(t, Range::whole(t));
         }
-        self.tracker.memory();
+        self.tracker.memory_copy();
         self.worked = true;
     }
 
@@ -524,7 +524,7 @@ impl Recorder {
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
-            self.tracker.memory();
+            self.tracker.memory_copy();
             Ok(())
         }
     }
@@ -769,7 +769,7 @@ impl Recorder {
             }
         }
         // (What reads it waits for the copy.)
-        self.tracker.memory();
+        self.tracker.memory_copy();
         self.worked = true;
     }
 
@@ -894,7 +894,7 @@ impl Recorder {
                     (Ok((heap, n)), Some((buffer, at))) => {
                         list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n);
                         list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, n, 1, buffer, at);
-                        self.tracker.memory();
+                        self.tracker.memory_copy();
                         self.worked = true;
                     }
                     (Err(why), _) => r.why(&why),
@@ -965,7 +965,7 @@ impl Recorder {
                     None => r.why("answers to queries outside the space"),
                 }
             }
-            self.tracker.memory();
+            self.tracker.memory_copy();
             self.worked = true;
         }
     }

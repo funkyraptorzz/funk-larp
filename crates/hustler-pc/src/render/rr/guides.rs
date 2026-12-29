@@ -304,7 +304,19 @@ pub(in crate::render) fn texture(device: &ID3D12Device, [width, height]: [u32; 2
 
 /// Takes textures of ours from home to where shaders write them (`there`), or back.
 pub(in crate::render) fn turn(list: &ID3D12GraphicsCommandList7, all: &[&ID3D12Resource], there: bool) {
-    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+    static CLASSIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let classified = *CLASSIFIED.get_or_init(|| {
+        !std::env::var("LARP_CLASSIFIED_BARRIERS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    });
+    let home = if classified {
+        (
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_LAYOUT_COMMON,
+        )
+    } else {
+        (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON)
+    };
     let away = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
     let (before, after) = if there { (home, away) } else { (away, home) };
     let barriers: Vec<_> = all
