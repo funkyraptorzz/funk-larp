@@ -407,6 +407,8 @@ pub(crate) struct Rays {
     not_again: u32,
     /// Force full TLAS rebuilds instead of incremental refits (`LARP_RT_FULL_TLAS`, default ON on AMD RDNA 2–4 to prevent `0x887A0006` hangs).
     full_tlas: bool,
+    /// Compact static `of_file` BLASes in-place via temporary RTAS scratch (`LARP_RT_COMPACT_STATIC=0` disables).
+    compact_static: bool,
     frame: AtomicU64,
     /// [`Rays::left`], and one (0: there was none).
     left: AtomicU64,
@@ -552,6 +554,32 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
     Ok(made)
 }
 
+/// An RTAS-capable buffer of the card's own memory for temporary pre-compaction static BLAS builds.
+pub(super) fn own_rtas_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, String> {
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+        ..Default::default()
+    };
+    let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let device: ID3D12Device10 = device.cast().map_err(err("the device is no ID3D12Device10"))?;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut made) }
+        .map_err(err("a buffer for static BLAS compaction"))?;
+    let made = made.ok_or("no buffer for static BLAS compaction")?;
+    super::card::stays_by(&device, &made, desc.Flags);
+    // SAFETY: a name for whoever looks at a capture.
+    let _ = unsafe { made.SetName(w!("the builds' compact bench")) };
+    Ok(made)
+}
+
 impl Rays {
     /// `mapper`: who puts memory behind the structures' addresses.
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
@@ -608,6 +636,7 @@ impl Rays {
                 }
                 on
             },
+            compact_static: !std::env::var("LARP_RT_COMPACT_STATIC").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")),
             structures,
             _numbers: numbers,
             pool,
@@ -628,6 +657,11 @@ impl Rays {
     /// Structures are built.
     pub(super) fn on(&self) -> bool {
         self.on
+    }
+
+    /// Static `of_file` BLASes are compacted in-place on the GPU (`LARP_RT_COMPACT_STATIC`).
+    pub(super) fn compact_static(&self) -> bool {
+        self.compact_static
     }
 
     /// Whoever shows structures of instances hears from now on where there is none any more.
@@ -723,6 +757,16 @@ impl Rays {
         }
         let (flags, sizes) = chosen(flags, |flags| self.says(of, flags, geometries));
         (flags, rounded(sizes))
+    }
+
+    /// Flags and sizes for a static BLAS built with `ALLOW_COMPACTION` for immediate GPU compaction.
+    pub(super) fn chosen_compact(&self, of: &Inputs, geometries: &[Geometry], base_flags: u32) -> Option<(u32, [u64; 3])> {
+        if of.kind == TOP || geometries.is_empty() || base_flags & ALLOW_UPDATE != 0 {
+            return None;
+        }
+        let flags = base_flags | ALLOW_COMPACTION;
+        let sizes = rounded(self.says(of, flags, geometries));
+        (sizes[0] != 0).then_some((flags, sizes))
     }
 
     /// The same for a description of the engine's.

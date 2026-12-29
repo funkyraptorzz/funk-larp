@@ -69,6 +69,8 @@ struct Build {
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
+    /// Temporary RTAS VA for static `of_file` BLAS compaction: build into this VA, then `COPY_MODE_COMPACT` into `to`.
+    compact_from: Option<u64>,
     /// What the card writes behind it: that there is something now, for whoever builds with it or sends rays through it ([`super::super::tops`]).
     marks: Vec<Word>,
 }
@@ -273,6 +275,15 @@ impl Recorder {
         b.va + at
     }
 
+    /// Room on the temporary RTAS compaction bench, which was seen to have it.
+    fn compact_bench(&mut self, bytes: u64) -> u64 {
+        let b = self.compact_bench.as_mut().expect("a compact bench");
+        let at = b.used;
+        b.used = (at + bytes).next_multiple_of(256);
+        debug_assert!(b.used <= b.bytes);
+        b.va + at
+    }
+
     /// Has something unpacked for a build: where on the bench it comes out, `bytes` of it. Several geometries in a row are often of the same corners: what the
     /// last one of the batch was unpacked from in the same way is there already. (After Fidelity's `rt.rs`, GPL-3.0-or-later, from Vodka.)
     fn unpacked(&mut self, batch: &mut Batch, step: Step, from: u64, words: Vec<u32>, groups: u32, bytes: u64) -> u64 {
@@ -296,9 +307,19 @@ impl Recorder {
         let sum = job.of.sum(&geometries);
         let again = !top && job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
         // (Asked now: what the engine was told once may have been for fewer instances.)
-        let (flags, sizes) = all.chosen(&job.of, &geometries);
+        let (mut flags, mut sizes) = all.chosen(&job.of, &geometries);
         if !again && sizes[0] > room {
             return Err("a structure that takes more than its memory".into());
+        }
+        let mut compact_bytes = 0u64;
+        if job.of_file && !top && !again && job.size_to == 0 && all.compact_static() {
+            if let Some((cf, cs)) = all.chosen_compact(&job.of, &geometries, flags)
+                && cs[0] <= room
+            {
+                flags = cf;
+                sizes = cs;
+                compact_bytes = cs[0].next_multiple_of(256);
+            }
         }
         let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
 
@@ -330,12 +351,13 @@ impl Recorder {
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
-        unsafe { self.make_room(batch, needs, job) }?;
+        unsafe { self.make_room(batch, needs, compact_bytes, job) }?;
+        let compact_from = (compact_bytes != 0).then(|| self.compact_bench(compact_bytes));
         let (described, marks) = (Vec::with_capacity(geometries.len()), Vec::new());
-        let mut build = Build { to: job.to, of: job.of, flags, again, instances, geometries: described, notes: 0, size: None, marks };
+        let mut build = Build { to: job.to, of: job.of, flags, again, instances, geometries: described, notes: 0, size: None, compact_from, marks };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count.max(all.most(room))) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags, sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built { flags, sum, small: compact_from.is_some() || (again && before.is_some_and(|b| b.small)) };
         let (place, word) = all.built(job.to, is, kept, top);
         build.marks.extend(word);
         if top {
@@ -448,10 +470,10 @@ impl Recorder {
         (space.room(space.title_address(address)) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
-    /// Sees to it that the bench has room for a build. (What is built there twice is built one after the other, and one of instances is not built beside
-    /// what they are.)
-    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, job: &Job) -> Result<(), String> {
-        let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
+    /// Sees to it that the bench (and temporary RTAS compaction bench, if needed) has room for a build.
+    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, compact_bytes: u64, job: &Job) -> Result<(), String> {
+        let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes)
+            || (compact_bytes != 0 && self.compact_bench.as_ref().is_none_or(|b| b.used + compact_bytes > b.bytes));
         if full || batch.builds.iter().any(|b| b.to == job.to || b.of.kind != job.of.kind) {
             // SAFETY: the caller's.
             unsafe { self.finish(batch) };
@@ -466,6 +488,16 @@ impl Recorder {
                 r.rays.no_longer(old.buffer);
             }
         }
+        if compact_bytes != 0 && self.compact_bench.as_ref().is_none_or(|b| compact_bytes > b.bytes) {
+            let r = self.shared();
+            let bytes = compact_bytes.next_power_of_two().max(BENCH);
+            let buffer = rays::own_rtas_buffer(&r.device, bytes)?;
+            // SAFETY: a plain query.
+            let va = unsafe { buffer.GetGPUVirtualAddress() };
+            if let Some(old) = self.compact_bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+                r.rays.no_longer(old.buffer);
+            }
+        }
         Ok(())
     }
 
@@ -473,6 +505,9 @@ impl Recorder {
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
+            b.used = 0;
+        }
+        if let Some(b) = &mut self.compact_bench {
             b.used = 0;
         }
         if batch.builds.is_empty() {
@@ -516,7 +551,7 @@ impl Recorder {
                 let flags = if b.again { r.rays.again(b.flags) } else { b.flags };
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: b.to,
+                    DestAccelerationStructureData: b.compact_from.unwrap_or(b.to),
                     Inputs: rays::inputs(b.of.kind, flags, count, b.instances, &b.geometries),
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
@@ -529,6 +564,17 @@ impl Recorder {
             }
             self.crumb(|| "behind the builds".into());
             rays::barrier(&list);
+            let mut compacted = false;
+            for b in &batch.builds {
+                if let Some(from) = b.compact_from {
+                    list.CopyRaytracingAccelerationStructure(b.to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                    r.rays.counts.made_small.fetch_add(1, Relaxed);
+                    compacted = true;
+                }
+            }
+            if compacted {
+                rays::barrier(&list);
+            }
             write(&list, batch.builds.iter().flat_map(|b| &b.marks).copied());
             // (Ray Reconstruction follows what moves in reflections: the instances are on the bench until the next batch.)
             if let Some(store) = rr::store() {

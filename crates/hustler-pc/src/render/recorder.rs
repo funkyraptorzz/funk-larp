@@ -629,6 +629,8 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
+    /// Temporary RTAS buffer for in-place GPU compaction of static `of_file` BLASes.
+    compact_bench: Option<structures::Bench>,
     /// Where the numbers of groups of a dispatch go that is cut into parts, and the first group of the part that is recorded.
     cuts: Option<parts::Room>,
     first_group: u32,
@@ -703,6 +705,7 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
+            compact_bench: None,
             cuts: None,
             first_group: 0,
             picked: true,
