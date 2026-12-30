@@ -59,6 +59,10 @@ const HOOK_OTHER_CODE: u8 = 2;
 /// Native nofilter's groups held at neutral (`NOFILTER_*` bits).
 static MASK: AtomicU8 = AtomicU8::new(0);
 static HOOK_STATE: AtomicU8 = AtomicU8::new(HOOK_NONE);
+/// Leonida Enhanced Edition visual enhancements: No Yellow Tint + 11 Color Filters.
+static NO_YELLOW_TINT: AtomicBool = AtomicBool::new(false);
+static COLOR_FILTER: AtomicU8 = AtomicU8::new(0);
+static COLOR_FILTER_STRENGTH: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 
 /// Sets or clears one `NOFILTER_*` group bit live.
 pub fn set(bit: u8, on: bool) {
@@ -67,6 +71,22 @@ pub fn set(bit: u8, on: bool) {
     } else {
         MASK.fetch_and(!(bit & NOFILTER_ALL), Ordering::Relaxed);
     }
+}
+
+/// Enables or disables Leonida's dynamic No Yellow Tint cap live.
+pub fn set_no_yellow_tint(on: bool) {
+    NO_YELLOW_TINT.store(on, Ordering::Relaxed);
+}
+
+/// Selects a live color filter preset (`0` = off, `1..=11` = Leonida presets).
+pub fn set_color_filter(preset: u8) {
+    COLOR_FILTER.store(preset.min(11), Ordering::Relaxed);
+}
+
+/// Sets the color filter blend strength (`0.1..=1.0`).
+pub fn set_color_filter_strength(strength: f32) {
+    let clamped = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 1.0 };
+    COLOR_FILTER_STRENGTH.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
 /// The nofilter groups held at neutral this frame.
@@ -154,10 +174,117 @@ struct At {
     name_count: usize,
 }
 
+/// Extra timecycle variable hashes resolved alongside [`HOLDS`]:
+/// 0..2 = No Yellow Tint sky probes (`gpu_fx_density`, `vfx_thunder_chance`),
+/// 2..13 = Leonida's 11 color-filter variables (`colorlooks.h`).
+const EXTRA_HASHES: [u32; 13] = [
+    joaat("gpu_fx_density"),      // 0: rain (1 in rain/drizzle, 0 when dry)
+    joaat("vfx_thunder_chance"),  // 1: thunder (0.5 or 1 in dry storms)
+    0x5023_e4b8,                  // 2: CF_BLOOM
+    0x66c4_fcf2,                  // 3: CF_SATURATION
+    0x74ca_0a02,                  // 4: CF_TINT_R
+    0x78d2_11b2,                  // 5: CF_TINT_G
+    0x8ab3_b575,                  // 6: CF_TINT_B
+    0xeb31_d648,                  // 7: CF_SHIFT_R
+    0x933e_a663,                  // 8: CF_SHIFT_G
+    0xd086_a0f6,                  // 9: CF_SHIFT_B
+    0xa67d_2b83,                  // 10: CF_PHOTO_GRADE
+    0x616c_a4b3,                  // 11: CF_PHOTO_SATURATION
+    0x9614_c2d5,                  // 12: CF_PHOTO_CONTRAST
+];
+
+const IDX_TEMP: usize = 11; // color_temperature_target in HOLDS
+const IDX_TINT: usize = 12; // color_temperature_tint in HOLDS
+const EX_RAIN: usize = 0;
+const EX_THUNDER: usize = 1;
+const CF_BLOOM: usize = 2;
+const CF_SATURATION: usize = 3;
+const CF_TINT_R: usize = 4;
+const CF_TINT_G: usize = 5;
+const CF_TINT_B: usize = 6;
+const CF_SHIFT_R: usize = 7;
+const CF_SHIFT_G: usize = 8;
+const CF_SHIFT_B: usize = 9;
+const CF_PHOTO_GRADE: usize = 10;
+const CF_PHOTO_SAT: usize = 11;
+const CF_PHOTO_CONTRAST: usize = 12;
+
+/// One color-filter variable override `(extra_index, target_value)`.
+const CF_PRESETS: [&[(usize, f32)]; 11] = [
+    // 1: Mexico
+    &[(CF_TINT_R, 1.0), (CF_TINT_G, 0.6), (CF_TINT_B, 0.2), (CF_SATURATION, 0.8)],
+    // 2: Bleach
+    &[(CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 0.4), (CF_PHOTO_CONTRAST, 1.4)],
+    // 3: Cold Blue
+    &[(CF_TINT_R, 0.5), (CF_TINT_G, 0.75), (CF_TINT_B, 1.0), (CF_SATURATION, 0.8)],
+    // 4: Matrix
+    &[(CF_TINT_R, 0.6), (CF_TINT_G, 1.0), (CF_TINT_B, 0.6), (CF_PHOTO_GRADE, 1.0), (CF_PHOTO_CONTRAST, 1.2)],
+    // 5: Vivid
+    &[(CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 1.50), (CF_PHOTO_CONTRAST, 1.12)],
+    // 6: Deep Black
+    &[(CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 1.10), (CF_PHOTO_CONTRAST, 1.27), (CF_SHIFT_R, -0.030), (CF_SHIFT_G, -0.030), (CF_SHIFT_B, -0.030)],
+    // 7: Teal and Orange
+    &[(CF_TINT_R, 1.12), (CF_TINT_G, 0.96), (CF_TINT_B, 0.80), (CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 1.10), (CF_PHOTO_CONTRAST, 1.10), (CF_SHIFT_R, -0.015), (CF_SHIFT_G, 0.0), (CF_SHIFT_B, 0.02)],
+    // 8: Faded 80s
+    &[(CF_TINT_R, 1.00), (CF_TINT_G, 0.92), (CF_TINT_B, 0.94), (CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 0.90), (CF_PHOTO_CONTRAST, 0.86), (CF_SHIFT_R, 0.02), (CF_SHIFT_G, 0.02), (CF_SHIFT_B, 0.02)],
+    // 9: Sepia
+    &[(CF_TINT_R, 1.24), (CF_TINT_G, 0.96), (CF_TINT_B, 0.64), (CF_SATURATION, 0.0), (CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 1.0), (CF_PHOTO_CONTRAST, 1.05)],
+    // 10: Clear Day
+    &[(CF_TINT_R, 0.82), (CF_TINT_G, 0.92), (CF_TINT_B, 1.02), (CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 1.28), (CF_PHOTO_CONTRAST, 1.13), (CF_SHIFT_R, -0.010), (CF_SHIFT_G, -0.008), (CF_SHIFT_B, -0.004)],
+    // 11: San Andreas PS2
+    &[(CF_TINT_R, 1.24), (CF_TINT_G, 0.87), (CF_TINT_B, 0.38), (CF_PHOTO_GRADE, 1.0), (CF_PHOTO_SAT, 1.35), (CF_PHOTO_CONTRAST, 1.00), (CF_SHIFT_R, 0.060), (CF_SHIFT_G, 0.016), (CF_SHIFT_B, -0.026), (CF_BLOOM, 0.4)],
+];
+
+struct Resolved {
+    holds: [u32; HOLDS.len()],
+    extra: [u32; EXTRA_HASHES.len()],
+}
+
+struct SkyRamp {
+    sky: f32,
+    last: Option<std::time::Instant>,
+}
+
+static SKY_RAMP: std::sync::Mutex<SkyRamp> = std::sync::Mutex::new(SkyRamp { sky: 0.0, last: None });
+
+/// Computes Leonida's dynamic No Yellow Tint limits `(temp_out, tint_out)` from
+/// the current frame's `(temp, tint, rain, thunder)` and smoothed `sky` factor.
+fn no_yellow_tint_step(temp: f32, tint: f32, rain: f32, thunder: f32, dt_ms: f32, sky: &mut f32) -> (f32, f32) {
+    let raw_sky = rain + 2.0 * thunder;
+    let target_sky = if raw_sky.is_finite() { raw_sky.clamp(0.0, 1.0) } else { 1.0 };
+    if !dt_ms.is_finite() || dt_ms > 1000.0 || dt_ms <= 0.0 {
+        *sky = target_sky;
+    } else {
+        let step = dt_ms * 0.0002; // 5 seconds 0 -> 1
+        *sky = target_sky.clamp((*sky - step).max(0.0), (*sky + step).min(1.0));
+    }
+    if !temp.is_finite() {
+        return (temp, tint);
+    }
+    let s = (50.0 * (0.80 - temp)).max(0.0) + *sky;
+    let temp_cap = 0.75 + s * 0.25;
+    let tint_cap = 0.50 + s * 0.50;
+    let new_temp = temp.min(temp_cap);
+    let new_tint = if tint.is_finite() { tint.min(tint_cap) } else { tint };
+    (new_temp, new_tint)
+}
+
+/// Blends one color-filter variable toward `target` by `strength` (`0..=1`).
+fn blend_cf_var(var: usize, cur: f32, target: f32, strength: f32) -> f32 {
+    if var == CF_PHOTO_GRADE {
+        return target;
+    }
+    let base = match var {
+        CF_PHOTO_SAT | CF_PHOTO_CONTRAST => 1.0,
+        _ if cur.is_finite() => cur,
+        _ => target,
+    };
+    base + (target - base) * strength
+}
+
 static AT: OnceLock<At> = OnceLock::new();
-/// Each hold's index in the frame's array (`u32::MAX`: the title has no such
-/// variable), once the title's name table is filled.
-static INDICES: OnceLock<[u32; HOLDS.len()]> = OnceLock::new();
+/// Each hold's and enhancement variable's index in the frame's array (`u32::MAX`: absent).
+static INDICES: OnceLock<Resolved> = OnceLock::new();
 /// Calls of the hook while the name table was not there yet: it is looked
 /// at again every 64th.
 static WAITING: AtomicU32 = AtomicU32::new(0);
@@ -338,23 +465,63 @@ extern "system" fn hook_update(a: usize, b: usize, c: usize, d: usize) -> u64 {
         unsafe { std::mem::transmute(ORIG_UPDATE.load(Ordering::Acquire)) };
     let result = orig(a, b, c, d);
     let m = mask();
-    if m != 0
+    let no_yellow = NO_YELLOW_TINT.load(Ordering::Relaxed);
+    let cf = COLOR_FILTER.load(Ordering::Relaxed);
+    if (m != 0 || no_yellow || cf != 0)
         && let Some(at) = AT.get()
-        && let Some(indices) = indices(at)
+        && let Some(res) = indices(at)
     {
-        for (hold, &index) in HOLDS.iter().zip(indices) {
-            if hold.group & m != 0 && index != u32::MAX {
-                // SAFETY: `index` is below `capacity`, so inside the image's
-                // frame array, which only this thread writes during the update.
-                unsafe { ((at.frame as *mut f32).add(index as usize)).write_volatile(hold.value) };
+        let frame = at.frame as *mut f32;
+        if no_yellow && (m & NOFILTER_COLOR) == 0 {
+            let ti = res.holds[IDX_TEMP];
+            let ni = res.holds[IDX_TINT];
+            if ti != u32::MAX && ni != u32::MAX {
+                // SAFETY: all non-MAX indices were bounds-checked against `at.capacity`.
+                unsafe {
+                    let temp = frame.add(ti as usize).read_volatile();
+                    let tint = frame.add(ni as usize).read_volatile();
+                    let rain = if res.extra[EX_RAIN] != u32::MAX { frame.add(res.extra[EX_RAIN] as usize).read_volatile() } else { 0.0 };
+                    let thunder = if res.extra[EX_THUNDER] != u32::MAX { frame.add(res.extra[EX_THUNDER] as usize).read_volatile() } else { 0.0 };
+                    let now = std::time::Instant::now();
+                    let mut ramp = SKY_RAMP.lock().unwrap_or_else(|e| e.into_inner());
+                    let dt_ms = ramp.last.replace(now).map_or(2000.0, |prev| now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
+                    let (new_temp, new_tint) = no_yellow_tint_step(temp, tint, rain, thunder, dt_ms, &mut ramp.sky);
+                    drop(ramp);
+                    frame.add(ti as usize).write_volatile(new_temp);
+                    frame.add(ni as usize).write_volatile(new_tint);
+                }
+            }
+        }
+        if let Some(preset) = cf.checked_sub(1).and_then(|i| CF_PRESETS.get(i as usize)) {
+            let strength = f32::from_bits(COLOR_FILTER_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            if strength > 0.0 {
+                for &(var, target) in *preset {
+                    let index = res.extra[var];
+                    if index != u32::MAX {
+                        // SAFETY: `index` is below `at.capacity`.
+                        unsafe {
+                            let cur = frame.add(index as usize).read_volatile();
+                            frame.add(index as usize).write_volatile(blend_cf_var(var, cur, target, strength));
+                        }
+                    }
+                }
+            }
+        }
+        if m != 0 {
+            for (hold, &index) in HOLDS.iter().zip(&res.holds) {
+                if hold.group & m != 0 && index != u32::MAX {
+                    // SAFETY: `index` is below `capacity`, so inside the image's
+                    // frame array, which only this thread writes during the update.
+                    unsafe { frame.add(index as usize).write_volatile(hold.value) };
+                }
             }
         }
     }
     result
 }
 
-/// The holds' indices, from the title's name table once it is filled.
-fn indices(at: &At) -> Option<&'static [u32; HOLDS.len()]> {
+/// The holds' and enhancements' indices, from the title's name table once it is filled.
+fn indices(at: &At) -> Option<&'static Resolved> {
     if let Some(found) = INDICES.get() {
         return Some(found);
     }
@@ -373,25 +540,35 @@ fn indices(at: &At) -> Option<&'static [u32; HOLDS.len()]> {
     }
     // SAFETY: `count` entries of two u32 each, committed and readable (just checked).
     let entries = unsafe { std::slice::from_raw_parts(table as *const [u32; 2], count) };
-    let mut found = [u32::MAX; HOLDS.len()];
-    for (slot, hold) in found.iter_mut().zip(&HOLDS) {
-        let hash = joaat(hold.name);
-        if let Some(&[_, index]) = entries.iter().find(|e| e[0] == hash)
-            && (index as usize) < at.capacity
-        {
-            *slot = index;
-        }
+    let lookup = |hash: u32| -> u32 {
+        entries
+            .iter()
+            .find(|e| e[0] == hash)
+            .map(|e| e[1])
+            .filter(|&index| (index as usize) < at.capacity)
+            .unwrap_or(u32::MAX)
+    };
+    let mut holds = [u32::MAX; HOLDS.len()];
+    for (slot, hold) in holds.iter_mut().zip(&HOLDS) {
+        *slot = lookup(joaat(hold.name));
+    }
+    let mut extra = [u32::MAX; EXTRA_HASHES.len()];
+    for (slot, &hash) in extra.iter_mut().zip(&EXTRA_HASHES) {
+        *slot = lookup(hash);
     }
     let missing: Vec<&str> =
-        HOLDS.iter().zip(&found).filter(|&(_, &i)| i == u32::MAX).map(|(h, _)| h.name).collect();
+        HOLDS.iter().zip(&holds).filter(|&(_, &i)| i == u32::MAX).map(|(h, _)| h.name).collect();
+    let extra_found = extra.iter().filter(|&&i| i != u32::MAX).count();
     tracing::info!(
         names = count,
         held = HOLDS.len() - missing.len(),
         of = HOLDS.len(),
+        enhancements = extra_found,
+        enhancements_of = EXTRA_HASHES.len(),
         missing = ?missing,
         "nofilter: timecycle values found in the title's name table"
     );
-    Some(INDICES.get_or_init(|| found))
+    Some(INDICES.get_or_init(|| Resolved { holds, extra }))
 }
 
 /// Whether `len` bytes at `addr` are committed and readable (one region).

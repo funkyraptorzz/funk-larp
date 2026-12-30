@@ -36,6 +36,12 @@ pub const ROWS: &[Named] = &[
     n("aim_vignette", "Vignette while aiming", "Darker corners while aiming or moving fast."),
     n("dark_edges", "Dark edges", "The dark gradient at the screen's edges."),
     n("heat_haze", "Heat haze", "The shimmer over hot ground."),
+    n("no_yellow_tint", "No yellow tint", "Removes the yellow-green summer haze on hot clear days; keeps rain and storms natural."),
+    n("color_filter", "Color filter", "Live Leonida color look (11 custom presets)."),
+    n("color_filter_strength", "Color filter strength", "Blend strength of the active color filter (10% to 100%)."),
+    n("smooth_steering", "Smooth steering", "Gentler non-linear left-stick steering curve in vehicles."),
+    n("gyro_aim", "DualSense gyro aim", "Aim with the DualSense 6-axis motion sensor while holding L2 on foot."),
+    n("gyro_sensitivity", "Gyro aim sensitivity", "Sensitivity multiplier for DualSense gyro aiming."),
     n("nofilter_vignette", "No filter: vignette", "Removes the game's timecycle vignette and dark edges."),
     n("nofilter_color", "No filter: colour filter", "Removes the warm yellow/green colour tint."),
     n("nofilter_grain", "No filter: film grain", "Removes timecycle film grain."),
@@ -247,7 +253,7 @@ pub fn shown(key: &str, value: &str) -> String {
     let is = |v: &str| value.eq_ignore_ascii_case(v);
     match key {
         "frame_rate" if is("default") => format!("Default ({FPS_USUAL} fps)"),
-        "frame_rate" if value == "1000" => "Uncapped".into(),
+        "frame_rate" if value == "1000" || is("uncapped") => "Uncapped".into(),
         "frame_rate" => format!("{value} fps"),
         "resolution" if is("default") => "The console's".into(),
         "hdr_brightest" if is("screen") => "The display's".into(),
@@ -335,7 +341,7 @@ mod tests {
     fn values_are_read_as_the_program_reads_them() {
         for (key, text, want) in [
             ("frame_rate", "141", Some("141")),
-            ("frame_rate", "1000", Some("1000")),
+            ("frame_rate", "1000", Some("uncapped")),
             ("frame_rate", "1001", None),
             ("resolution", "3440X1440", Some("3440x1440")),
             ("resolution", "1x1", None),

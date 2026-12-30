@@ -735,6 +735,76 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
+/// Parses DualSense 6-axis gyro `(gx, gy, gz)` in rad/s from USB report `0x01`
+/// (bytes `16..22`) or full Bluetooth report `0x31` (bytes `17..23`).
+pub(super) fn parse_dualsense_gyro(pad: Sony, report: &[u8], bluetooth: bool) -> Option<[f32; 3]> {
+    if pad != Sony::DualSense {
+        return None;
+    }
+    let off = match (*report.first()?, bluetooth) {
+        (0x01, false) => 16,
+        (0x31, true) => 17,
+        _ => return None,
+    };
+    if report.len() < off + 6 {
+        return None;
+    }
+    // DualSense IMU range is +/-2000 deg/s across signed 16-bit integers.
+    const SCALE: f32 = 2000.0 * std::f32::consts::PI / (180.0 * 32768.0);
+    let axis = |at: usize| i16::from_le_bytes([report[at], report[at + 1]]) as f32 * SCALE;
+    Some([axis(off), axis(off + 2), axis(off + 4)])
+}
+
+/// Leonida-style DualSense gyro filter: deadzone + 4-frame soft tiered smoothing.
+#[derive(Default)]
+struct GyroFilter {
+    hy: [f32; 4],
+    hp: [f32; 4],
+    hi: usize,
+    last: Option<std::time::Instant>,
+}
+
+impl GyroFilter {
+    const DEADZONE: f32 = 0.03; // rad/s
+    const SMOOTH_THR: f32 = 0.45; // rad/s
+
+    fn dzone(w: f32) -> f32 {
+        let a = w.abs();
+        if a <= Self::DEADZONE {
+            0.0
+        } else if w > 0.0 {
+            a - Self::DEADZONE
+        } else {
+            Self::DEADZONE - a
+        }
+    }
+
+    fn soft(hist: &mut [f32; 4], idx: usize, w: f32) -> f32 {
+        hist[idx & 3] = w;
+        let avg = 0.25 * (hist[0] + hist[1] + hist[2] + hist[3]);
+        let k = ((w.abs() - 0.5 * Self::SMOOTH_THR) / (0.5 * Self::SMOOTH_THR)).clamp(0.0, 1.0);
+        w * k + avg * (1.0 - k)
+    }
+
+    fn step(&mut self, gyro_rad_s: [f32; 3], now: std::time::Instant, sens: f32) -> (f32, f32) {
+        let dt = self
+            .last
+            .replace(now)
+            .map_or(0.004, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .clamp(0.001, 0.05);
+        // DualSense axes: gx = pitch (+up), gy = yaw (+left), gz = roll
+        let wx = Self::soft(&mut self.hp, self.hi, Self::dzone(gyro_rad_s[0]));
+        let wy = Self::soft(&mut self.hy, self.hi, Self::dzone(gyro_rad_s[1]));
+        self.hi = self.hi.wrapping_add(1);
+        // Right turn is negative gy -> positive yaw_rad; pitch up is positive gx.
+        (-wy * sens * dt, wx * sens * dt)
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
 /// The Bluetooth address in a pairing feature report (0x09, the address at
 /// 1..7 on both transports), `None` when it is too short or all zeros.
 fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
@@ -1873,6 +1943,7 @@ mod host {
             })
         };
         let mut touchpad = crate::touchpad::TouchpadTracker::new();
+        let mut gyro = super::GyroFilter::default();
         // SAFETY: unnamed manual-reset events; no security attributes.
         let (event, wrote) = unsafe {
             (
@@ -2109,6 +2180,21 @@ mod host {
                     }
                     if kind == Sony::DualSense {
                         state.buttons = create_as_on_ps5(state.buttons, create_held, click_held);
+                        if crate::gyro_aim_enabled()
+                            && crate::frame::focused()
+                            && !crate::held_out()
+                            && state.left_trigger > 0.25
+                            && !crate::in_vehicle()
+                        {
+                            if let Some(g) = super::parse_dualsense_gyro(kind, report, bluetooth) {
+                                let (dyaw, dpitch) = gyro.step(g, Instant::now(), crate::gyro_sensitivity());
+                                if dyaw != 0.0 || dpitch != 0.0 {
+                                    crate::mouselook::add_gyro_delta(dyaw, dpitch);
+                                }
+                            }
+                        } else {
+                            gyro.reset();
+                        }
                     }
                     Some(state)
                 })

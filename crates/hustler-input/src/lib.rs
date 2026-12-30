@@ -85,6 +85,37 @@ pub struct WarpSink {
 }
 
 static WARP: OnceLock<WarpSink> = OnceLock::new();
+static SMOOTH_STEERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GYRO_AIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GYRO_SENSITIVITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+/// Enables or disables Leonida's smooth vehicle steering curve (`x * (0.4 + 0.6 * x * x)`).
+pub fn set_smooth_steering(on: bool) {
+    SMOOTH_STEERING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn smooth_steering_enabled() -> bool {
+    SMOOTH_STEERING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Enables or disables DualSense 6-axis gyro aiming while holding L2 on foot.
+pub fn set_gyro_aim(on: bool) {
+    GYRO_AIM.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn gyro_aim_enabled() -> bool {
+    GYRO_AIM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets the DualSense gyro aiming sensitivity multiplier (`0.25..=3.0`).
+pub fn set_gyro_sensitivity(sens: f32) {
+    let clamped = if sens.is_finite() { sens.clamp(0.1, 5.0) } else { 1.0 };
+    GYRO_SENSITIVITY.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn gyro_sensitivity() -> f32 {
+    f32::from_bits(GYRO_SENSITIVITY.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 pub fn set_warp_sink(sink: WarpSink) {
     let _ = WARP.set(sink);

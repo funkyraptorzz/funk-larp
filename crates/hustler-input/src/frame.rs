@@ -271,7 +271,18 @@ pub(crate) fn next() -> Keys {
         }
     }
     let not_the_games = reader.trainer.beats(all.buttons);
-    let pad = reader.game_pad(out, PadState { buttons: all.buttons & !not_the_games, ..all });
+    let mut pad = reader.game_pad(out, PadState { buttons: all.buttons & !not_the_games, ..all });
+    if !out
+        && crate::smooth_steering_enabled()
+        && matches!(
+            crate::vehicle::seat(),
+            crate::vehicle::Seat::Driver | crate::vehicle::Seat::BoatDriver | crate::vehicle::Seat::AircraftPilot
+        )
+        && !crate::mouselook::camera_locked_for_minigame()
+    {
+        let x = pad.left_x;
+        pad.left_x = (x * (0.4 + 0.6 * x * x)).clamp(-1.0, 1.0);
+    }
     crate::warp_menu_locked(out);
     if !out {
         crate::warp_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));

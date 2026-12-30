@@ -200,7 +200,7 @@ struct Group {
 /// RUNS stays in `PAGES`, out of sight.
 const NAV: [&[&str]; 3] = [
     &["PLAY", "PRESETS"],
-    &["DISPLAY", "UPSCALING", "RAY TRACING", "GRAPHICS", "PERFORMANCE"],
+    &["DISPLAY", "UPSCALING", "RAY TRACING", "GRAPHICS", "ENHANCEMENTS", "PERFORMANCE"],
     &["MOUSE AND KEYBOARD", "CONTROLLER", "GAME", "ADVANCED", "THIS PC"],
 ];
 

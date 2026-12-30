@@ -621,7 +621,7 @@ mod tests {
         assert_eq!(
             settings,
             [
-                ("frame_rate", "1000"),
+                ("frame_rate", "uncapped"),
                 ("resolution", "3440x1440"),
                 ("hdr", "on"),
                 ("hdr_interface_white", "200"),

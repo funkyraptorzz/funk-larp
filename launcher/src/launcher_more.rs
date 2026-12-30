@@ -487,7 +487,7 @@ impl Launcher {
                 let r = self.game_rows.get(usize::from(i))?;
                 let shown = |v: &&'static str| ((*v).to_owned(), game::shown(r.key, v));
                 // (Its row has a place to type any number.)
-                let values = if r.key == "frame_rate" { ["default", "1000"].iter().map(shown).collect() } else { r.values.iter().map(shown).collect() };
+                let values = if r.key == "frame_rate" { ["default", "uncapped"].iter().map(shown).collect() } else { r.values.iter().map(shown).collect() };
                 (r.key, values)
             }
             Item::Switch(i) => {
@@ -1681,7 +1681,7 @@ mod tests {
         write(&package, "# played with\r\nLARP_RR=on\r\nLARP_REFLEX=off\r\nLARP_FRAME_RATE=90\r\nLARP_PRIORITY=above\r\nLARP_SKIP_BINK=1\r\nLARP_VSYNC=0\r\nLARP_ELSE=1\r\n");
         let l = launcher(&root);
         let said = read(&settings(&root));
-        for line in ["frame_rate = 1000", "vignette = off", "dark_edges = off", "aim_vignette = off", "upscaler_mode = quality", "reflex = boost", "upscaler = off", "ray_reconstruction = on"] {
+        for line in ["frame_rate = uncapped", "vignette = off", "dark_edges = off", "aim_vignette = off", "upscaler_mode = quality", "reflex = boost", "upscaler = off", "ray_reconstruction = on"] {
             assert!(said.contains(&format!("{line}\r\n")), "{line}: {said}");
         }
         // env.ini counted more than options.ini; and what an option was by itself is no choice.
@@ -1718,7 +1718,7 @@ mod tests {
         let rate = setting(&l, "frame_rate");
         let usual = "Default (120 fps)";
         for (typed, set, shown, at) in
-            [("73", "73", "73 fps", 2), ("7", "7", "7 fps", 2), ("240", "240", "240 fps", 2), ("0", "1000", "Uncapped", 1), ("9999", "1000", "Uncapped", 1), ("", "1000", "Uncapped", 1), ("120", "default", usual, 0)]
+            [("73", "73", "73 fps", 2), ("7", "7", "7 fps", 2), ("240", "240", "240 fps", 2), ("0", "uncapped", "Uncapped", 1), ("9999", "uncapped", "Uncapped", 1), ("", "uncapped", "Uncapped", 1), ("120", "default", usual, 0)]
         {
             l.type_rate(typed);
             assert_eq!((l.game_value("frame_rate"), l.row(rate).value.as_str(), l.at(rate)), (set, shown, Some(at)), "{typed}");

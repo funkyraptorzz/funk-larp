@@ -2,7 +2,7 @@
 use larp_game::settings::{Page, Setting};
 
 /// Each page: the key of its name, its name, and the options that are on it by name, in this order.
-pub(super) const TABS: [(&str, &str, &[&str]); 9] = [
+pub(super) const TABS: [(&str, &str, &[&str]); 10] = [
     (
         "look.tab.display",
         "Display",
@@ -22,13 +22,7 @@ pub(super) const TABS: [(&str, &str, &[&str]); 9] = [
             "vignette",
             "dark_edges",
             "aim_vignette",
-            "heat_haze",
-            "nofilter_vignette",
-            "nofilter_color",
-            "nofilter_grain",
-            "nofilter_lens",
             "depth_of_field",
-            "no_letterbox",
             "language",
         ],
     ),
@@ -71,10 +65,29 @@ pub(super) const TABS: [(&str, &str, &[&str]); 9] = [
         "Frames",
         &["frame_generation", "frame_generator", "mfg_unlocker", "reflex", "frame_warp", "async_compute", "motion_blur", "motion_blur_limit", "motion_blur_scale"],
     ),
-    ("look.tab.quality", "Quality", &["draw_scale", "crowd_density", "traffic_density", "night_lights"]),
+    ("look.tab.quality", "Quality", &["draw_scale", "crowd_density", "traffic_density"]),
     ("look.tab.shadows", "Shadows", &[]),
     ("look.tab.textures", "Textures", &[]),
     ("look.tab.water", "Water and volumetrics", &[]),
+    (
+        "look.tab.enhancements",
+        "Enhancements",
+        &[
+            "no_yellow_tint",
+            "heat_haze",
+            "color_filter",
+            "color_filter_strength",
+            "nofilter_vignette",
+            "nofilter_color",
+            "nofilter_grain",
+            "nofilter_lens",
+            "no_letterbox",
+            "night_lights",
+            "smooth_steering",
+            "gyro_aim",
+            "gyro_sensitivity",
+        ],
+    ),
     (
         "look.tab.controller",
         "Controller",
@@ -111,13 +124,17 @@ mod tests {
         let on = |key: &str| TABS[place(SETTINGS.iter().find(|s| s.key == key).unwrap()).0].1;
         for (key, tab) in [
             ("language", "Display"),
-            ("no_letterbox", "Display"),
+            ("no_letterbox", "Enhancements"),
+            ("no_yellow_tint", "Enhancements"),
+            ("color_filter", "Enhancements"),
+            ("smooth_steering", "Enhancements"),
+            ("gyro_aim", "Enhancements"),
             ("menu_text", "HUD and stats"),
             ("reflex", "Frames"),
             ("upscaler_mode", "Upscaling"),
             ("global_illumination_quality", "Quality"),
             ("draw_scale", "Quality"),
-            ("night_lights", "Quality"),
+            ("night_lights", "Enhancements"),
             ("rt_directional_shadows", "Shadows"),
             ("world_height_shadow_quality", "Shadows"),
             ("object_detail_distance", "Textures"),

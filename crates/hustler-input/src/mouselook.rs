@@ -245,6 +245,18 @@ static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
 static RAW_DELTA: LookMotion = LookMotion::new();
 static STICK_DELTA: AtomicPair = AtomicPair::new();
+/// DualSense gyro aiming deltas in micro-radians `(yaw_urad, pitch_urad)`.
+static GYRO_DELTA: AtomicPair = AtomicPair::new();
+
+/// Queues DualSense gyro aiming deltas (in radians) for the next `look_pull` camera tick.
+pub(crate) fn add_gyro_delta(yaw_rad: f32, pitch_rad: f32) {
+    if !yaw_rad.is_finite() || !pitch_rad.is_finite() {
+        return;
+    }
+    let dx = (yaw_rad * 1_000_000.0).round().clamp(-500_000.0, 500_000.0) as i32;
+    let dy = (pitch_rad * 1_000_000.0).round().clamp(-500_000.0, 500_000.0) as i32;
+    GYRO_DELTA.add(dx, dy);
+}
 /// When the look last ran (µs since start), and the block, engine tick (ms),
 /// and motion it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same motion.
@@ -400,15 +412,23 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let Look { dx, dy, looked } = take_look(block as usize, now_ms);
+    let (gyro_yaw_urad, gyro_pitch_urad) = if !crate::held_out() && !radial_wheel_active() {
+        GYRO_DELTA.take()
+    } else {
+        GYRO_DELTA.clear();
+        (0, 0)
+    };
+    let gyro_dh = -(gyro_yaw_urad as f32) * 1e-6 * sx;
+    let gyro_dp = (gyro_pitch_urad as f32) * 1e-6 * sy;
     crate::warp_input_consumed([sens * sx, if inv_y { sens * sy } else { -sens * sy }]);
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
-            if dx != 0.0 || dy != 0.0 {
+            if dx != 0.0 || dy != 0.0 || gyro_dh != 0.0 || gyro_dp != 0.0 {
                 // RAGE axes: mouse right turns clockwise (heading down), mouse
                 // up (dy < 0) raises the pitch.
-                let dh = -dx * sens * sx;
-                let dp = if inv_y { dy } else { -dy } * sens * sy;
+                let dh = -dx * sens * sx + gyro_dh;
+                let dp = if inv_y { dy } else { -dy } * sens * sy + gyro_dp;
                 let heading = (block as *mut u8).cast::<f32>();
                 let pitch = (block as *mut u8).add(0x04).cast::<f32>();
                 let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -417,6 +437,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             }
             // As a pad's look would leave it: the input fresh, now, and for a
             // moment after the mouse came to rest.
+            let looked = if gyro_dh != 0.0 || gyro_dp != 0.0 { looked.max(0.5) } else { looked };
             if looked > 0.0 {
                 (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(looked);
                 (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);

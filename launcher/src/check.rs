@@ -424,7 +424,7 @@ impl App {
         act(self, Act::ResetAll);
         rec.holds("everything is back", self.l.preset_in_use(0) && self.l.game_rows.iter().all(|r| r.is_default()));
         // The frame rate: any number, 0 for none, and what is no number left alone.
-        for (text, value) in [("73", "73"), ("240", "240"), ("1000", "1000"), ("0", "1000"), ("x", "1000"), ("120", "default")] {
+        for (text, value) in [("73", "73"), ("240", "240"), ("1000", "uncapped"), ("0", "uncapped"), ("x", "uncapped"), ("120", "default")] {
             act(self, Act::Rate(setting("frame_rate"), text.to_owned()));
             rec.same(&format!("a frame rate typed: {text}"), &self.in_file(setting("frame_rate")), value);
         }

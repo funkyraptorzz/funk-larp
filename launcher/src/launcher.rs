@@ -205,7 +205,7 @@ pub enum Icon {
     Sliders,
 }
 
-pub const PAGES: [Page; 13] = [
+pub const PAGES: [Page; 14] = [
     Page {
         name: "PLAY",
         icon: Icon::Play,
@@ -235,13 +235,7 @@ pub const PAGES: [Page; 13] = [
                     g("vignette"),
                     g("aim_vignette"),
                     g("dark_edges"),
-                    g("heat_haze"),
-                    g("nofilter_vignette"),
-                    g("nofilter_color"),
-                    g("nofilter_grain"),
-                    g("nofilter_lens"),
                     g("depth_of_field"),
-                    g("no_letterbox"),
                     g("motion_blur"),
                     g("motion_blur_scale"),
                 ],
@@ -278,7 +272,7 @@ pub const PAGES: [Page; 13] = [
         blurb: "The game's own graphics settings, the same as in its F10 menu.",
         groups: &[
             ("Shadow maps", &[g("directional_shadow_quality"), g("local_shadow_quality"), g("directional_screen_space_shadow_quality"), g("shadow_soft_shadows"), g("shadow_grass_shadows")]),
-            ("World", &[g("tree_quality"), g("object_detail_distance"), g("texture_distance_all"), g("texture_streaming_quality"), g("night_lights"), g("vehicle_hd_count"), g("tessellation")]),
+            ("World", &[g("tree_quality"), g("object_detail_distance"), g("texture_distance_all"), g("texture_streaming_quality"), g("vehicle_hd_count"), g("tessellation")]),
             ("Effects", &[g("volumetrics_raymarch_quality"), g("volumetrics_lighting_quality"), g("particle_quality"), g("particle_lighting_quality"), g("subsurface_scatter_quality"), g("hair_simulation_quality")]),
             ("Water", &[g("water_lighting_quality"), g("water_simulation_quality"), g("water_tessellation_quality")]),
         ],
@@ -292,6 +286,29 @@ pub const PAGES: [Page; 13] = [
             ("World", &[g("draw_scale"), g("crowd_density"), g("traffic_density")]),
             ("Processor", &[x("priority"), x("recording_threads"), x("storage_workers"), g("async_compute")]),
             ("Compiled programs", &[Item::CacheOpen, Item::CacheClear]),
+        ],
+    },
+    Page {
+        name: "ENHANCEMENTS",
+        icon: Icon::Star,
+        blurb: "Visual filters, summer tint & haze fixes, smooth steering, and DualSense gyro aim.",
+        groups: &[
+            (
+                "Picture & Filters",
+                &[
+                    g("no_yellow_tint"),
+                    g("heat_haze"),
+                    g("color_filter"),
+                    g("color_filter_strength"),
+                    g("nofilter_vignette"),
+                    g("nofilter_color"),
+                    g("nofilter_grain"),
+                    g("nofilter_lens"),
+                    g("no_letterbox"),
+                    g("night_lights"),
+                ],
+            ),
+            ("Driving & Camera", &[g("smooth_steering"), g("gyro_aim"), g("gyro_sensitivity")]),
         ],
     },
     Page {

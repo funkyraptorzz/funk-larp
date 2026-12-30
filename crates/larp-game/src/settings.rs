@@ -86,6 +86,18 @@ pub enum Target {
     /// timecycle values (`hustler-pc` `engine::timecycle`, native nofilter): the
     /// group's bit ([`NOFILTER_VIGNETTE`] ...); 0 the title's, 1 off.
     NoFilter(u8),
+    /// Dynamic summer yellow-green tint cap (`engine::timecycle`, Leonida): 0 off, 1 on.
+    NoYellowTint,
+    /// Custom timecycle color filter look (`engine::timecycle`, Leonida): 0 off, 1..=11 preset.
+    ColorFilter,
+    /// Strength of the active color filter (`engine::timecycle`): 0.1..=1.0.
+    ColorFilterStrength,
+    /// Non-linear smooth left-stick steering curve in vehicles (`hustler-input`): 0 off, 1 on.
+    SmoothSteering,
+    /// DualSense 6-axis gyro aim while holding L2 on foot (`hustler-input`): 0 off, 1 on.
+    GyroAim,
+    /// DualSense gyro aim sensitivity multiplier (`hustler-input`): 0.25..=3.0.
+    GyroSensitivity,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -210,7 +222,9 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::NoLetterbox => Some("off"),
             Target::FirstPersonFovOnFoot | Target::FirstPersonFovVehicle => Some("game"),
-            Target::NoFilter(_) => Some("off"),
+            Target::NoFilter(_) | Target::NoYellowTint | Target::ColorFilter | Target::SmoothSteering | Target::GyroAim => Some("off"),
+            Target::ColorFilterStrength => Some("100%"),
+            Target::GyroSensitivity => Some("1.0"),
             Target::ScreenEffect(_) => Some("on"),
             Target::HudPlacement => Some("centered"),
             Target::DisplayMode => Some("borderless"),
@@ -262,6 +276,12 @@ impl Target {
             | Target::FirstPersonFovOnFoot
             | Target::FirstPersonFovVehicle
             | Target::NoFilter(_)
+            | Target::NoYellowTint
+            | Target::ColorFilter
+            | Target::ColorFilterStrength
+            | Target::SmoothSteering
+            | Target::GyroAim
+            | Target::GyroSensitivity
             | Target::ScreenEffect(_)
             | Target::HudPlacement
             | Target::HudScale
@@ -1140,6 +1160,100 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("which shaders the windows are drawn with is settled before the game begins"),
         env: Some("LARP_NIGHT_LIGHTS"),
+    },
+    Setting {
+        key: "no_yellow_tint",
+        page: Page::Picture,
+        label: "No yellow tint",
+        about: "Removes the heavy yellow-green haze on hot clear or hazy summer days while smoothly keeping natural colors during rain, storms, and overcast skies.",
+        target: Target::NoYellowTint,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NO_YELLOW_TINT"),
+    },
+    Setting {
+        key: "color_filter",
+        page: Page::Picture,
+        label: "Color filter",
+        about: "Live timecycle color look (ported from Leonida Enhanced Edition). Off keeps the game's default color grading.",
+        target: Target::ColorFilter,
+        choices: &[
+            c("off", 0.0),
+            c("mexico", 1.0),
+            c("bleach", 2.0),
+            c("cold blue", 3.0),
+            c("matrix", 4.0),
+            c("vivid", 5.0),
+            c("deep black", 6.0),
+            c("teal and orange", 7.0),
+            c("faded 80s", 8.0),
+            c("sepia", 9.0),
+            c("clear day", 10.0),
+            c("san andreas ps2", 11.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_FILTER"),
+    },
+    Setting {
+        key: "color_filter_strength",
+        page: Page::Picture,
+        label: "Color filter strength",
+        about: "Blend strength of the active Color filter (10% to 100%).",
+        target: Target::ColorFilterStrength,
+        choices: &[
+            c("10%", 0.1),
+            c("20%", 0.2),
+            c("30%", 0.3),
+            c("40%", 0.4),
+            c("50%", 0.5),
+            c("60%", 0.6),
+            c("70%", 0.7),
+            c("80%", 0.8),
+            c("90%", 0.9),
+            c("100%", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_COLOR_FILTER_STRENGTH"),
+    },
+    Setting {
+        key: "smooth_steering",
+        page: Page::Picture,
+        label: "Smooth steering",
+        about: "Applies a gentler non-linear response curve to small left-stick movements while driving vehicles. Skipped during minigames.",
+        target: Target::SmoothSteering,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_SMOOTH_STEERING"),
+    },
+    Setting {
+        key: "gyro_aim",
+        page: Page::Picture,
+        label: "DualSense gyro aim",
+        about: "Aim with the DualSense 6-axis motion sensor while holding L2 on foot.",
+        target: Target::GyroAim,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_GYRO_AIM"),
+    },
+    Setting {
+        key: "gyro_sensitivity",
+        page: Page::Picture,
+        label: "Gyro aim sensitivity",
+        about: "Sensitivity multiplier for DualSense gyro aiming.",
+        target: Target::GyroSensitivity,
+        choices: &[
+            c("0.25", 0.25),
+            c("0.5", 0.5),
+            c("0.75", 0.75),
+            c("1.0", 1.0),
+            c("1.25", 1.25),
+            c("1.5", 1.5),
+            c("2.0", 2.0),
+            c("2.5", 2.5),
+            c("3.0", 3.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_GYRO_SENSITIVITY"),
     },
     Setting {
         key: "depth_of_field",

@@ -406,6 +406,12 @@ fn tell(o: &Opt) {
         Target::FirstPersonFovOnFoot => engine::view_angle::set_on_foot(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::FirstPersonFovVehicle => engine::view_angle::set_vehicle(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::NoFilter(bit) => engine::timecycle::set(bit, value == Some(1.0)),
+        Target::NoYellowTint => engine::timecycle::set_no_yellow_tint(value == Some(1.0)),
+        Target::ColorFilter => engine::timecycle::set_color_filter(value.unwrap_or(0.0).round() as u8),
+        Target::ColorFilterStrength => engine::timecycle::set_color_filter_strength(value.unwrap_or(1.0) as f32),
+        Target::SmoothSteering => hustler_input::set_smooth_steering(value == Some(1.0)),
+        Target::GyroAim => hustler_input::set_gyro_aim(value == Some(1.0)),
+        Target::GyroSensitivity => hustler_input::set_gyro_sensitivity(value.unwrap_or(1.0) as f32),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
@@ -577,8 +583,10 @@ fn drawn_for((w, h): (u32, u32), of: &Setting, text: &str) -> Option<[i32; 2]> {
 
 /// Why an option does nothing in this run, though it was to when the game started.
 pub(crate) fn missing(of: &Setting) -> Option<&'static str> {
-    if matches!(of.target, Target::NoFilter(_)) && engine::timecycle::other_code() {
-        return Some("Another mod (such as VISE) already hooked timecycle; nofilter is left to it.");
+    if matches!(of.target, Target::NoFilter(_) | Target::NoYellowTint | Target::ColorFilter | Target::ColorFilterStrength)
+        && engine::timecycle::other_code()
+    {
+        return Some("Another mod (such as VISE) already hooked timecycle; visual filters are left to it.");
     }
     crate::dlss::missing(of.target)
         .or_else(|| crate::streamline::missing(of.target))
