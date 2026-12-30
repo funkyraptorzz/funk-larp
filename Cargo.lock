@@ -68,6 +68,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "enginehook-rt-gather"
+version = "0.1.0"
+
+[[package]]
 name = "fast-bcpack"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -122,6 +126,7 @@ name = "hustler-pc"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "enginehook-rt-gather",
  "hustler-input",
  "hustler-sound",
  "larp-core",

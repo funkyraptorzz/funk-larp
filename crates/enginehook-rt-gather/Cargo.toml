@@ -1,0 +1,21 @@
+[package]
+name = "enginehook-rt-gather"
+description = "The walk that turns a scene's entities into ray-tracing instances: records and rules, no title address."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[features]
+# Measuring build, when its run asks (`lanes::check::ON`): now and then a batch of the lanes is made again in the plain
+# form and the two are set beside each other, bit by bit.
+lanes-check = []
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

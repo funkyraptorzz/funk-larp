@@ -3,6 +3,7 @@ resolver = "3"
 # The game on a PC: `apps/game` is the library its program begins in, `crates/hustler-*` are ours, `crates/larp-*` the neutral parts below them.
 members = [
     "apps/game",
+    "crates/enginehook-rt-gather",
     "crates/hustler-*",
     "crates/larp-core",
     "crates/larp-deflate",
@@ -23,6 +24,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+enginehook-rt-gather = { path = "crates/enginehook-rt-gather" }
 hustler-input = { path = "crates/hustler-input" }
 hustler-pc = { path = "crates/hustler-pc" }
 hustler-sound = { path = "crates/hustler-sound" }
