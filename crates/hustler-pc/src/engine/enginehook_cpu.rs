@@ -155,7 +155,10 @@ const RENDER_CALL_RVA: usize = 0x23c_ef1a;
 const RENDER_CALL_BYTES: [u8; 5] = [0xe8, 0xd1, 0x1f, 0x70, 0xff];
 const RENDER_TARGET_RVA: usize = 0x1ad_0ef0;
 
-const PRIORITY_HIGHEST: i32 = 2;
+// Cap at THREAD_PRIORITY_ABOVE_NORMAL (1) rather than HIGHEST (2):
+// FUNK 3 runs in HIGH_PRIORITY_CLASS, where 8 recorders at HIGHEST (prio 15)
+// starve DWM, Reflex, and DLSS-G frame-generation presenter threads.
+const PRIORITY_HIGHEST: i32 = 1;
 
 type ThreadCreateFn = extern "system" fn(usize, usize, u32, i32, u32, u32, u32) -> isize;
 static CREATE_FN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];

@@ -14,7 +14,7 @@ use enginehook_rt_gather::mem::Process;
 use enginehook_rt_gather::title::Elsewhere;
 use enginehook_rt_gather::walk::{Looks, look_block_while};
 use enginehook_rt_gather::world::World;
-use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL};
+use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
 
 use super::{Asked, BLOCK, Places};
 
@@ -154,7 +154,9 @@ pub(super) fn open(places: &'static Places, scene: u64, world: World, head: Head
 }
 
 fn lift(helper: &JoinHandle<()>, up: bool) {
-    let to = if up { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_NORMAL };
+    // Never use THREAD_PRIORITY_TIME_CRITICAL: FUNK 3 runs in HIGH_PRIORITY_CLASS,
+    // where TIME_CRITICAL becomes priority 31 and starves DWM / DLSS-G / Reflex.
+    let to = if up { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: live thread handle.
     unsafe { SetThreadPriority(helper.as_raw_handle() as _, to) };
 }
