@@ -1,21 +1,23 @@
 //! EngineHook 3.2 Tier-1 CPU & frame-time optimizations ported for retail
 //! Xbox Series build 1.0.2.1 (`game_scarlett_master.exe`, GPL-3.0-or-later):
 //!
-//! 1. **Cache write-back skip** (`0x4e4b670`): skips the console `clwb` cache
-//!    flush loop on coherent PC memory (`LARP_NO_CLWB_SKIP=1` to disable).
-//! 2. **Batch-list fill AVX2 rewrite** (`0x25d88c2`): replaces the 42-uop
+//! 1. **Batch-list fill AVX2 rewrite** (`0x25d88c2`): replaces the 42-uop
 //!    `vpmaskmovd` loop with plain `vmovdqu` / `vmovd` stores
 //!    (`LARP_NO_BATCH_FILL=1` to disable).
-//! 3. **Permanent recorder & render thread priority lift** (`0x43c397f`,
+//! 2. **Permanent recorder & render thread priority lift** (`0x43c397f`,
 //!    `0x23cef1a`): raises recording workers and the render thread permanently
 //!    to `THREAD_PRIORITY_HIGHEST` (2), matching job workers while keeping
 //!    audio threads above (`LARP_NO_RECORDER_PRIO=1` to disable).
-//! 4. **Wide clear skip** (`0x3355677`, `0xcf0350`, `0x577a4dc`, `0x3296527`):
+//! 3. **Wide clear skip** (`0x3355677`, `0xcf0350`, `0x577a4dc`, `0x3296527`):
 //!    skips clearing and tile-sorting/shading the screen-effects visibility
 //!    target when it already holds zero (`LARP_NO_WIDE_CLEAR=1` to disable).
-//! 5. **High-FPS save wait fix** (`0x1420eeb`, `0x25967e7`): caps the frame
+//! 4. **High-FPS save wait fix** (`0x1420eeb`, `0x25967e7`): caps the frame
 //!    counter seen by save/photo memory timeouts to 30 Hz so saves never fail
 //!    at high frame rates (`LARP_NO_SAVE_WAIT=1` to disable).
+//!
+//! *(Note: EngineHook's `cache-write-back` at `0x4e4b670` is intentionally NOT
+//! patched here because `hustler-pc`'s own PC renderer already hooks
+//! `written_back` at `0x4e4b670`.)*
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -46,40 +48,7 @@ unsafe fn verify(base: usize, rva: usize, expected: &[u8], what: &str) -> Result
 }
 
 // ============================================================================
-// 1. policy/cache-write-back (clwb loop -> ret)
-// ============================================================================
-
-const WRITE_BACK_RVA: usize = 0x4e4_b670;
-const WRITE_BACK_BYTES: [u8; 29] = [
-    0x48, 0x8d, 0x44, 0x0a, 0xff, 0x48, 0x83, 0xe1, 0xc0, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00,
-    0x00, 0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3,
-];
-const WRITE_BACK_RET_OFFSET: usize = 5;
-const WRITE_BACK_RET_LEN: usize = 4;
-
-unsafe fn install_write_back(base: usize) -> Result<(), String> {
-    if disabled("LARP_NO_CLWB_SKIP") {
-        tracing::info!("enginehook-cpu: cache-write-back disabled by LARP_NO_CLWB_SKIP");
-        return Ok(());
-    }
-    // SAFETY: caller guarantees mapped title image at `base`.
-    unsafe { verify(base, WRITE_BACK_RVA, &WRITE_BACK_BYTES, "write_back_loop") }?;
-    let patch_bytes = [0xC3, 0xCC, 0xCC, 0xCC];
-    // SAFETY: verified instruction bytes at `WRITE_BACK_RVA + 5`.
-    unsafe {
-        larp_loader::patch(
-            base + WRITE_BACK_RVA + WRITE_BACK_RET_OFFSET,
-            &WRITE_BACK_BYTES[WRITE_BACK_RET_OFFSET..WRITE_BACK_RET_OFFSET + WRITE_BACK_RET_LEN],
-            &patch_bytes,
-        )
-    }
-    .map_err(|e| format!("enginehook-cpu: write_back_loop patch failed: {e}"))?;
-    tracing::info!("enginehook-cpu: cache-write-back clwb loop disabled at +{:#x}", WRITE_BACK_RVA + WRITE_BACK_RET_OFFSET);
-    Ok(())
-}
-
-// ============================================================================
-// 2. policy/batch-list-fill (vpmaskmovd -> plain AVX2 vmovdqu/vmovd)
+// 1. policy/batch-list-fill (vpmaskmovd -> plain AVX2 vmovdqu/vmovd)
 // ============================================================================
 
 const BATCH_SETUP_RVA: usize = 0x25d_8888;
@@ -445,7 +414,6 @@ unsafe fn install_save_wait(base: usize) -> Result<(), String> {
 pub(super) unsafe fn install(base: usize) {
     // SAFETY: forwarded from contract.
     unsafe {
-        super::or_without(install_write_back(base));
         super::or_without(install_batch_list_fill(base));
         super::or_without(install_recorder_priority(base));
         super::or_without(install_wide_clear(base));
