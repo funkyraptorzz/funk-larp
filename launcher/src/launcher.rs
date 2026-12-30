@@ -249,7 +249,7 @@ pub const PAGES: [Page; 14] = [
         icon: Icon::Picture,
         blurb: "DLSS, frame generation and Reflex.",
         groups: &[
-            ("Upscaler", &[g("upscaler"), g("upscaler_mode"), g("dlss_preset"), g("upscaler_sharpening"), g("texture_sharpness")]),
+            ("Upscaler", &[g("upscaler"), g("upscaler_mode"), g("dlss_preset"), g("neural_rendering"), g("neural_rendering_scale"), g("upscaler_sharpening"), g("texture_sharpness")]),
             ("Frame generation", &[g("frame_generation"), g("frame_generator"), g("mfg_unlocker")]),
             ("Latency", &[g("reflex"), g("frame_warp"), g("frame_warp_reach")]),
         ],

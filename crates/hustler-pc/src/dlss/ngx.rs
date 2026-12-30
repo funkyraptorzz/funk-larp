@@ -28,6 +28,9 @@ const SUPER_SAMPLING: i32 = 1;
 const RAY_RECONSTRUCTION: i32 = 13;
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const LATEWARP: i32 = 15;
+/// NVIDIA NGX Feature ID 18 (`NVSDK_NGX_Feature_Reserved18` = DLSS 5 Neural Rendering).
+pub(super) const NEURAL_RENDERING: i32 = 18;
+pub(super) const NGX_VERSION_API: u32 = VERSION;
 /// Ray Reconstruction's model "F".
 const PRESET_F: u32 = 6;
 
@@ -37,12 +40,12 @@ const MOTION_JITTERED: i32 = 1 << 2;
 const INVERTED_DEPTH: i32 = 1 << 3;
 const EXPOSES_ITSELF: i32 = 1 << 6;
 
-fn succeeded(result: u32) -> bool {
+pub(super) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
 }
 
 /// A result as a message shows it, with the name `nvsdk_ngx_defs.h` has for it.
-fn said(result: u32) -> String {
+pub(super) fn said(result: u32) -> String {
     const NAMES: [&str; 19] = [
         "Fail",
         "FeatureNotSupported",
@@ -71,16 +74,16 @@ fn said(result: u32) -> String {
 }
 
 #[repr(C)]
-struct Params {
+pub(super) struct Params {
     table: *const usize,
 }
 
 type Init = unsafe extern "C" fn(*const u8, i32, *const u8, *const u16, *mut c_void, u32, *const Info) -> u32;
 type Get = unsafe extern "C" fn(*mut *mut Params) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Params) -> u32;
-type Make = unsafe extern "C" fn(*mut c_void, i32, *mut Params, *mut *mut c_void) -> u32;
-type Evaluate = unsafe extern "C" fn(*mut c_void, *const c_void, *const Params, *const c_void) -> u32;
-type Release = unsafe extern "C" fn(*mut c_void) -> u32;
+pub(super) type Make = unsafe extern "C" fn(*mut c_void, i32, *mut Params, *mut *mut c_void) -> u32;
+pub(super) type Evaluate = unsafe extern "C" fn(*mut c_void, *const c_void, *const Params, *const c_void) -> u32;
+pub(super) type Release = unsafe extern "C" fn(*mut c_void) -> u32;
 
 /// `NVSDK_NGX_FeatureCommonInfo`.
 #[repr(C)]
@@ -112,11 +115,14 @@ const LAYOUTS: [Layout; 2] = [
 ];
 
 /// A map of the core's, destroyed at the end.
-struct Map {
-    params: *mut Params,
+pub(super) struct Map {
+    pub(super) params: *mut Params,
     layout: Layout,
     destroy: Destroy,
 }
+
+// SAFETY: only accessed under the caller's mutex and `Ngx::one_at_a_time()`.
+unsafe impl Send for Map {}
 
 impl Map {
     /// # Safety
@@ -136,22 +142,22 @@ impl Map {
         unsafe { (*self.params).table.add(i).read() }
     }
 
-    fn set_u32(&self, name: &CStr, v: u32) {
+    pub(super) fn set_u32(&self, name: &CStr, v: u32) {
         // SAFETY: the table's function for this kind, a live map and a whole name.
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, u32)>(self.at(self.layout.set_u32))(self.params, name.as_ptr(), v) };
     }
 
-    fn set_i32(&self, name: &CStr, v: i32) {
+    pub(super) fn set_i32(&self, name: &CStr, v: i32) {
         // SAFETY: as above.
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, i32)>(self.at(self.layout.set_i32))(self.params, name.as_ptr(), v) };
     }
 
-    fn set_f32(&self, name: &CStr, v: f32) {
+    pub(super) fn set_f32(&self, name: &CStr, v: f32) {
         // SAFETY: as above.
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, f32)>(self.at(self.layout.set_f32))(self.params, name.as_ptr(), v) };
     }
 
-    fn set_resource(&self, name: &CStr, v: Option<&ID3D12Resource>) {
+    pub(super) fn set_resource(&self, name: &CStr, v: Option<&ID3D12Resource>) {
         let v = v.map_or(std::ptr::null_mut(), |r| r.as_raw());
         // SAFETY: as above; the map does not hold on to the resource.
         unsafe {
@@ -234,7 +240,7 @@ fn core() -> Result<usize, String> {
     Err(if tried.is_empty() { "the driver has no NGX (no NVIDIA card?)".into() } else { format!("the driver's NGX does not load: {}", tried.join(", ")) })
 }
 
-fn export(library: usize, name: &CStr) -> Result<usize, String> {
+pub(super) fn export(library: usize, name: &CStr) -> Result<usize, String> {
     // SAFETY: a library that is loaded, for good, and a whole name.
     unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(library as _, name.as_ptr().cast()) }
         .map(|f| f as usize)
@@ -243,6 +249,7 @@ fn export(library: usize, name: &CStr) -> Result<usize, String> {
 
 /// The core, once it is ready and has DLSS for this card.
 pub(crate) struct Ngx {
+    capable: Get,
     allocate: Get,
     destroy: Destroy,
     make: Make,
@@ -320,7 +327,7 @@ impl Ngx {
             Ok(())
         };
         drop(map);
-        Ok(Ngx { allocate, destroy, make, evaluate, release, layout, reconstruction, calls: Mutex::new(()) })
+        Ok(Ngx { capable, allocate, destroy, make, evaluate, release, layout, reconstruction, calls: Mutex::new(()) })
     }
 
     /// Initializes the NGX core without requiring `nvngx_dlss.dll` (for Reflex 2
@@ -328,9 +335,10 @@ impl Ngx {
     pub(crate) fn start_for_latewarp(device: &ID3D12Device, search_dir: &Path, data: &Path) -> Result<Ngx, String> {
         let core = core()?;
         // SAFETY: the core's functions, with the signatures of `nvsdk_ngx.h`.
-        let (init, allocate, destroy, make, evaluate, release) = unsafe {
+        let (init, capable, allocate, destroy, make, evaluate, release) = unsafe {
             (
                 std::mem::transmute::<usize, Init>(export(core, c"NVSDK_NGX_D3D12_Init_ProjectID")?),
+                std::mem::transmute::<usize, Get>(export(core, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?),
                 std::mem::transmute::<usize, Get>(export(core, c"NVSDK_NGX_D3D12_AllocateParameters")?),
                 std::mem::transmute::<usize, Destroy>(export(core, c"NVSDK_NGX_D3D12_DestroyParameters")?),
                 std::mem::transmute::<usize, Make>(export(core, c"NVSDK_NGX_D3D12_CreateFeature")?),
@@ -356,6 +364,7 @@ impl Ngx {
         // SAFETY: the core's functions.
         let layout = unsafe { probe(allocate, destroy)? };
         Ok(Ngx {
+            capable,
             allocate,
             destroy,
             make,
@@ -389,8 +398,53 @@ impl Ngx {
         self.reconstruction.clone()
     }
 
-    fn one_at_a_time(&self) -> MutexGuard<'_, ()> {
+    pub(super) fn one_at_a_time(&self) -> MutexGuard<'_, ()> {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn allocate_map(&self) -> Result<Map, String> {
+        // SAFETY: live NGX core pointers.
+        unsafe { Map::new(self.allocate, self.destroy, self.layout) }
+    }
+
+    pub(super) fn capability_map(&self) -> Result<Map, String> {
+        // SAFETY: live NGX core pointers.
+        unsafe { Map::new(self.capable, self.destroy, self.layout) }
+    }
+
+    /// Probes NGX core capability parameters for DLSS 5 Neural Rendering (`DLSSNR.*`).
+    pub(super) fn probe_nr(&self) -> (Option<i32>, Option<i32>, Option<u32>) {
+        let _one = self.one_at_a_time();
+        let Ok(map) = self.capability_map() else {
+            return (None, None, None);
+        };
+        let avail = map.get(self.layout.get_i32, c"DLSSNR.Available").map(|v| v as i32);
+        let needs = map.get(self.layout.get_i32, c"DLSSNR.NeedsUpdatedDriver").map(|v| v as i32);
+        let init_res = map.get(self.layout.get_i32, c"DLSSNR.FeatureInitResult");
+        (avail, needs, init_res)
+    }
+
+    pub(super) fn create_feature_18(&self, list: &ID3D12GraphicsCommandList, map: &Map) -> Result<*mut c_void, u32> {
+        let _one = self.one_at_a_time();
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: valid command list, feature 18, live parameter map.
+        let r = unsafe { (self.make)(list.as_raw(), NEURAL_RENDERING, map.params, &mut handle) };
+        if succeeded(r) && !handle.is_null() { Ok(handle) } else { Err(r) }
+    }
+
+    pub(super) fn evaluate_feature_18(&self, list: &ID3D12GraphicsCommandList, handle: *mut c_void, map: &Map) -> Result<(), u32> {
+        let _one = self.one_at_a_time();
+        // SAFETY: valid command list, live feature handle, live parameter map.
+        let r = unsafe { (self.evaluate)(list.as_raw(), handle, map.params, std::ptr::null()) };
+        if succeeded(r) { Ok(()) } else { Err(r) }
+    }
+
+    pub(super) fn release_feature(&self, handle: *mut c_void) {
+        if !handle.is_null() {
+            let _one = self.one_at_a_time();
+            // SAFETY: handle created by `self.make`.
+            unsafe { (self.release)(handle) };
+        }
     }
 
     /// Makes DLSS for pictures of `render` that become `output`, with the model `preset`. The work for it goes into `list`.

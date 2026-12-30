@@ -419,6 +419,8 @@ fn tell(o: &Opt) {
         Target::Upscaler => crate::dlss::answers(value),
         Target::UpscalerScale => crate::dlss::draws(value),
         Target::DlssPreset => crate::dlss::takes_model(value),
+        Target::NeuralRendering => crate::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRenderingScale => crate::dlss::nr::ask_scale(value),
         Target::Reflex => crate::streamline::wants_reflex(value),
         Target::FrameWarp => crate::render::framewarp::set_mode(if value.is_some_and(|v| v != 0.0) {
             crate::render::framewarp::Mode::On
@@ -566,7 +568,7 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
     use Target::*;
-    let later = [Sharpener, NeuralRendering, NeuralRenderingScale];
+    let later = [Sharpener];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
     later.contains(&of.target) || ["sync_interval", "scaling_mode"].contains(&of.key)
 }
@@ -589,6 +591,7 @@ pub(crate) fn missing(of: &Setting) -> Option<&'static str> {
         return Some("Another mod (such as VISE) already hooked timecycle; visual filters are left to it.");
     }
     crate::dlss::missing(of.target)
+        .or_else(|| crate::dlss::nr::missing(of.target))
         .or_else(|| crate::streamline::missing(of.target))
         .or_else(|| crate::render::framewarp::missing(of.target))
 }
@@ -1465,9 +1468,9 @@ mod tests {
 
     #[test]
     fn the_log_names_what_cannot_be_done_yet() {
-        let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nneural_rendering = off\nframe_rate = 60\npanel_scale = 100%\n";
+        let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nscaling_mode = 0\nframe_rate = 60\npanel_scale = 100%\n";
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
-        assert_eq!(missing, ["neural_rendering"]);
+        assert_eq!(missing, ["scaling_mode"]);
         // (The engine's own cap is the console's, so there is another where nobody says anything.)
         assert_eq!((opt(&mut opts(""), "frame_rate").value(), opt(&mut opts("frame_rate = 30\n"), "frame_rate").value()), (Some(120.0), Some(30.0)));
     }
@@ -1691,7 +1694,7 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["neural_rendering", "sync_interval", "scaling_mode"];
+        let nothing = ["sync_interval", "scaling_mode"];
         assert!(nothing.iter().all(|key| hidden.contains(key)), "{hidden:?}");
         assert!(["dark_edges", "reflex", "hdr", "upscaler", "ray_reconstruction", "frame_generation"].iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());

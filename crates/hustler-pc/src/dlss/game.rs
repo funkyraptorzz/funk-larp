@@ -688,6 +688,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch, goes_on: bool) ->
                             reset: anew,
                         };
                         streamline::describe(list, &depth.resource, &motion.resource, &scene);
+                        super::nr::capture(list, &renderer.device, &depth.resource, &motion.resource, &scene);
                         render::framewarp::capture(list, &renderer.device, &depth.resource, &scene);
                         Ok(reconstructed)
                     })();
@@ -761,6 +762,7 @@ fn picture(r: &mut Recorder, context: &Context, of: &Dispatch, goes_on: bool) ->
                             reset: anew,
                         };
                         streamline::describe(list, &depth.resource, &motion.resource, &scene);
+                        super::nr::capture(list, &renderer.device, &depth.resource, &motion.resource, &scene);
                         render::framewarp::capture(list, &renderer.device, &depth.resource, &scene);
                         Ok(false)
                     })();

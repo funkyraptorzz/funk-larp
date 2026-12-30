@@ -59,6 +59,8 @@ pub const ROWS: &[Named] = &[
     n("upscaler", "Upscaler", "What makes the full picture from a smaller one."),
     n("upscaler_mode", "Upscaler quality", "The size the game renders at before upscaling."),
     n("dlss_preset", "DLSS preset", "The DLSS model used."),
+    n("neural_rendering", "DLSS 5 Neural Rendering", "Runs NVIDIA DLSS 5 Neural Rendering (nvngx_dlssnr.dll) on the 3D scene before HUD and Frame Generation."),
+    n("neural_rendering_scale", "Neural Rendering scale", "Working resolution scale for DLSS 5 Neural Rendering (100% sharpest, 75% or 50% faster)."),
     n("upscaler_sharpening", "Sharpening", "Sharpens the upscaled picture."),
     n("texture_sharpness", "Texture sharpness", "Softer textures under DLSS, against dark lines on clothes."),
     n("frame_generation", "Frame generation", "Pictures generated between the game's frames."),
@@ -124,7 +126,7 @@ pub const ROWS: &[Named] = &[
 ];
 
 /// Settings that are never shown: what they do here is nothing, or not what they are called.
-const HIDDEN: &[&str] = &["upscaler_sharpener", "neural_rendering", "neural_rendering_scale", "sync_interval", "scaling_mode"];
+const HIDDEN: &[&str] = &["upscaler_sharpener", "sync_interval", "scaling_mode"];
 
 /// The highest frame-rate cap the program takes: no cap.
 pub const FPS_MAX: u32 = 1000;
