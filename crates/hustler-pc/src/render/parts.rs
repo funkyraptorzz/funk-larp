@@ -310,10 +310,10 @@ mod tests {
             ([200_000, 1, 1], 2, vec![[65_535, 1, 1]; 2]),
             // What nobody wrote: as many as there is room for, and none where they go on in another direction.
             ([u32::MAX, 1, 1], 3, vec![[65_535, 1, 1]; 3]),
-            ([u32::MAX; 3], 2, vec![[65_535, 65_535, 65_535]; 2]),
+            ([u32::MAX; 3], 2, vec![[65_535, u32::MAX, u32::MAX]; 2]),
             ([1024, 1024, 1], 1, vec![[1024, 1024, 1]]),
             ([1025, 1024, 1], 1, vec![[1025, 1024, 1]]),
-            ([7, 0, u32::MAX], 1, vec![[7, 0, 65_535]]),
+            ([7, 0, u32::MAX], 1, vec![[7, 0, u32::MAX]]),
         ];
         let theirs = whose(Some(0x559d_9f01_84e1_5fe3));
         let mut most = 0;

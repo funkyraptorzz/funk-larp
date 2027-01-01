@@ -15,14 +15,13 @@ cbuffer Words : register(b0) {
     uint at, count, whose;
 };
 
-static const uint MOST = 65535, FAR_TOO_MANY = 1u << 20;
+static const uint MOST = 65535;
 
 [RootSignature(ROOT)]
 [numthreads(1, 1, 1)]
 void main() {
     uint3 groups = record.Load3(at);
     asked.InterlockedMax(4 * whose, groups.x);
-    groups = min(groups, uint3(count * MOST, MOST, MOST));
     for (uint n = 0; n < count; n++) {
         uint before = n * MOST;
         uint left = groups.x > before ? groups.x - before : 0;

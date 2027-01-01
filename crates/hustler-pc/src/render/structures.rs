@@ -144,13 +144,13 @@ impl Recorder {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
                     continue;
                 };
-                if source.flags & ALLOW_COMPACTION == 0 || source.small {
-                    r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
-                    continue;
-                }
+                let mode = if source.flags & ALLOW_COMPACTION == 0 || source.small {
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+                } else {
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+                };
                 debug_assert!(room != 0);
-                list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                list.CopyRaytracingAccelerationStructure(to, from, mode);
                 words.extend(r.rays.made_small(from, to));
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }

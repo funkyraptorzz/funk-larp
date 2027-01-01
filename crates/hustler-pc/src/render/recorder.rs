@@ -477,7 +477,7 @@ impl Renderer {
 pub(crate) enum Work {
     Vertices { count: u32, instances: u32, first: u32 },
     Indices { count: u32, instances: u32, first: u32, base: i32 },
-    Groups { count: u32 },
+    Groups { x: u32, y: u32, z: u32 },
     /// Arguments the card reads at a title address: of [`Work::Vertices`], [`Work::Indices`] or [`Work::Groups`] (0, 1, 3).
     Indirect { kind: usize, address: u64 },
 }
@@ -1090,12 +1090,8 @@ impl Recorder {
             match work {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
-                Work::Groups { count } => {
-                    // (More is no call Direct3D knows, and the list with it would not run at all.)
-                    if count > parts::MOST {
-                        r.why("more mesh groups in one draw than a PC runs");
-                    }
-                    list.DispatchMesh(count.min(parts::MOST), 1, 1);
+                Work::Groups { x, y, z } => {
+                    list.DispatchMesh(x, y, z);
                 }
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }
@@ -1110,7 +1106,7 @@ impl Recorder {
                 let (what, from) = match work {
                     Work::Vertices { count, instances, first } => (format!("draw {count} x {instances} from {first}"), None),
                     Work::Indices { count, instances, first, base } => (format!("indexed {count} x {instances} from {first} base {base}"), None),
-                    Work::Groups { count } => (format!("mesh {count}"), None),
+                    Work::Groups { x, y, z } => (format!("mesh {x}x{y}x{z}"), None),
                     Work::Indirect { kind, address } => (format!("{} at {address:#x}", ["draw", "indexed", "", "mesh"][kind]), Some((kind, address))),
                 };
                 self.write_down(Pipe::Graphics, &what, from, Some((made, quad)), counted);

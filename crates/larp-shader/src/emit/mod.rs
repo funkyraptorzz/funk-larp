@@ -1395,3 +1395,17 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod loop_limit_zero_tests {
+    use super::{DEFAULT_LOOP_LIMIT, loop_limit};
+
+    /// Proves that release/default builds have `LOOP_LIMIT == 0` so no artificial
+    /// loop-iteration counters or abort blocks are emitted.
+    #[test]
+    fn default_loop_limit_is_zero() {
+        assert_eq!(DEFAULT_LOOP_LIMIT, 0, "LOOP_LIMIT must be 0");
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(loop_limit(), 0, "release loop_limit() must be 0");
+    }
+}

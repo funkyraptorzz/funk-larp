@@ -218,7 +218,7 @@ own! {
     draw(ctx: usize, count: u32, instances: u32, first: u32) of ctx, false, |r| r.draw(Work::Vertices { count, instances, first });
     draw_one(ctx: usize, count: u32, first: u32, base: i32) of ctx, false, |r| r.draw(Work::Indices { count, instances: 1, first, base });
     draw_indexed(ctx: usize, count: u32, instances: u32, first: u32, base: i32) of ctx, false, |r| r.draw(Work::Indices { count, instances, first, base });
-    draw_mesh(ctx: usize, count: u32) of ctx, false, |r| r.draw(Work::Groups { count });
+    draw_mesh(ctx: usize, count: u32) of ctx, false, |r| r.draw(Work::Groups { x: count, y: 1, z: 1 });
     draw_from(ctx: usize, buffer: usize, offset: u32) of ctx, false, |r| r.draw(Work::Indirect { kind: 0, address: r.arguments_in(buffer, offset) });
     draw_indexed_from(ctx: usize, buffer: usize, offset: u32) of ctx, false, |r| r.draw(Work::Indirect { kind: 1, address: r.arguments_in(buffer, offset) });
     draw_mesh_from(ctx: usize, buffer: usize, offset: u32) of ctx, false, |r| r.draw(Work::Indirect { kind: 3, address: r.arguments_in(buffer, offset) });
