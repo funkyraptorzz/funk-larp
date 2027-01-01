@@ -1091,16 +1091,27 @@ impl Recorder {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { x, y, z } => {
-                    // Split mesh calls over D3D12's 65,535 per-dispatch limit so every group runs.
-                    if x == 0 {
-                        list.DispatchMesh(0, y.min(parts::MOST), z.min(parts::MOST));
-                    } else {
-                        let mut left = x;
-                        while left > 0 {
-                            let chunk = left.min(parts::MOST);
-                            list.DispatchMesh(chunk, y.min(parts::MOST), z.min(parts::MOST));
-                            left -= chunk;
+                    if y > parts::MOST || z > parts::MOST {
+                        r.why("more mesh groups in y/z than a PC runs");
+                    }
+                    let (yc, zc) = (y.min(parts::MOST), z.min(parts::MOST));
+                    if x > parts::MOST && made.plan.in_parts() {
+                        // Program supports `FirstGroupX`: split cleanly with updated group offset per chunk.
+                        let n = x.div_ceil(parts::MOST);
+                        for part in 0..n {
+                            self.first_group = part * parts::MOST;
+                            if part != 0 {
+                                self.arguments(&list, Pipe::Graphics, made, 0);
+                            }
+                            let chunk = (x - self.first_group).min(parts::MOST);
+                            list.DispatchMesh(chunk, yc, zc);
                         }
+                        self.first_group = 0;
+                    } else {
+                        if x > parts::MOST {
+                            r.why("more mesh groups in one draw than a PC runs");
+                        }
+                        list.DispatchMesh(x.min(parts::MOST), yc, zc);
                     }
                 }
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
@@ -1319,6 +1330,9 @@ impl Recorder {
             let cut = indirect.filter(|_| parts > 1).and_then(|address| self.cut(&list, address, [parts, whose]));
             if indirect.is_some() && cut.is_none() {
                 parts = 1;
+            }
+            if cut.is_some() {
+                parts::record_used(whose, parts);
             }
             let windows = night::on() && self.program.as_ref().is_some_and(|(_, p)| p.computes(night::CULL));
             if windows {

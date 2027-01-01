@@ -21,7 +21,11 @@ static const uint MOST = 65535;
 [numthreads(1, 1, 1)]
 void main() {
     uint3 groups = record.Load3(at);
-    asked.InterlockedMax(4 * whose, groups.x);
+    asked.InterlockedMax(8 * whose, groups.x);
+    uint room = count * MOST;
+    if (groups.x > room) {
+        asked.InterlockedAdd(8 * whose + 4, groups.x - room);
+    }
     for (uint n = 0; n < count; n++) {
         uint before = n * MOST;
         uint left = groups.x > before ? groups.x - before : 0;

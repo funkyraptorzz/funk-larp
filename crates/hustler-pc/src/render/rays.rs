@@ -649,6 +649,7 @@ impl Rays {
             match mapped {
                 Some(v) => v,
                 None => {
+                    tracing::warn!("PC renderer: filtered RT instance counter could not be mapped to CPU");
                     let buf = own_buffer(device, 16)?;
                     // SAFETY: plain query.
                     let va = unsafe { buf.GetGPUVirtualAddress() };

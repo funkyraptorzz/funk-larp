@@ -307,7 +307,7 @@ fn rays_hit_what_the_engine_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
-    assert!(line.contains("2 built (0 failed, 0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances, 0 freed/unbuilt, 0 non-finite), 1 made smaller; 2 buffers unpacked"), "{line}");
+    assert!(line.contains("2 built (0 failed, 0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances, 1 freed/unbuilt, 0 non-finite), 1 made smaller; 2 buffers unpacked"), "{line}");
 
     // Instances the card's builder must not see (it may never come back from them): of a structure that was given back, of memory nothing was
     // built in, of an address that is not ours or in the middle of ours, and one that lies nowhere. The good one behind them is hit.
@@ -315,6 +315,7 @@ fn rays_hit_what_the_engine_described() {
     s.top(&[(0.0, 1, a_at), (0.0, 2, unbuilt), (0.0, 3, HIGH), (0.0, 4, small + 8), (f32::NAN, 5, small), (2.0, 6, small)]);
     let got = s.hits();
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
+    assert_eq!(s.d.r.rays.filtered_counts(), [5, 1], "1 earlier null + 4 bad-address instances, 1 NaN instance");
     s.d.rec.segment();
     s.d.quiet();
 }
@@ -338,11 +339,12 @@ fn rays_go_through_nothing_but_structures_of_instances() {
     unsafe { s.d.rec.build(&[record], &[to], &[]) };
     s.show(to);
     assert_eq!(s.hits(), [MISS; 8]);
-    assert_eq!(s.d.r.rays.traced(to), Ok(()), "one of instances with nothing in it");
+    assert_eq!(s.d.r.rays.traced(to), Err("a structure for rays that was not built"), "failed build must not be overwritten with an empty structure");
+    assert_eq!(s.d.r.rays.counts.failed_builds.load(Relaxed), 1, "failed build must be counted separately");
     s.d.rec.segment();
     let mut whys: Vec<_> = s.d.r.whys.lock().unwrap().drain().map(|(why, _)| why).collect();
     whys.sort();
-    assert_eq!(whys, ["a structure for rays where one of triangles has come to lie", "a structure that takes more than its memory"]);
+    assert_eq!(whys, ["a structure for rays that was not built", "a structure for rays where one of triangles has come to lie", "a structure that takes more than its memory"]);
     s.d.quiet();
 }
 
