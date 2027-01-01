@@ -563,7 +563,7 @@ pub(super) fn presented() {
         return;
     }
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
-    super::showed(state.num_frames_actually_presented.max(1));
+    super::showed(state.num_frames_actually_presented);
     if state.num_frames_to_generate_max > 0 {
         MOST.store(state.num_frames_to_generate_max, Relaxed);
     }

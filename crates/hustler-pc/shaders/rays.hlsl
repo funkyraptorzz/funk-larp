@@ -23,12 +23,13 @@
 // places with an entry for every 256 bytes of the structures' memory. All ones: nowhere. The builder gets a copy of the descriptions in which
 // an instance of a structure nobody built has none and is seen by no ray: it is left out, where with the address the card may never come back. Of its flags the
 // copy has the four that Direct3D has names for: the engine's can have two more (0xC0), and nobody says what a driver makes of those.
-#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define ROOT "RootConstants(num32BitConstants = 24, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 
 ByteAddressBuffer from : register(t0);
 ByteAddressBuffer others : register(t1);
 RWByteAddressBuffer to : register(u0);
 RWByteAddressBuffer beside : register(u1);
+RWByteAddressBuffer filtered : register(u2);
 
 cbuffer Unpacking : register(b0) {
     // Triangles, or corners.
@@ -178,6 +179,10 @@ void instances(uint3 id : SV_DispatchThreadID) {
     bool ours = a.y - high == (a.x < low ? 1 : 0) && n < entries && (a.x & 255) == 0;
     uint place = ours ? others.Load(4 * n) : NOBODY;
     d[3].y &= 0x0fffffff;
+    if (place == NOBODY || !finite) {
+        d[3] = uint4(d[3].x & 0x00ffffff, d[3].y, 0, 0);
+        filtered.InterlockedAdd(0, 1);
+    }
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);
 }

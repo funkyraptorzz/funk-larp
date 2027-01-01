@@ -94,7 +94,8 @@ pub(super) fn of(program: Option<u64>, output: Option<[u32; 2]>) -> u32 {
         For::Cells => (width + 32).div_ceil(8) * height.div_ceil(8),
         For::Always(groups) => *groups,
     };
-    groups.div_ceil(MOST).max(2)
+    let observed = ASKED.get().and_then(|a| a.words).map_or(0, |w| w[whose(program) as usize].load(Relaxed));
+    groups.max(observed).div_ceil(MOST).max(2)
 }
 
 /// Where a program stands in the list: whose numbers are cut. (Behind it: one of a test's.)
@@ -306,8 +307,8 @@ mod tests {
             ([65_536, 1, 1], 2, vec![[65_535, 1, 1], [1, 1, 1]]),
             ([128_832, 1, 1], 4, vec![[65_535, 1, 1], [63_297, 1, 1], [0, 1, 1], [0, 1, 1]]),
             ([70_000, 2, 3], 2, vec![[65_535, 2, 3], [4_465, 2, 3]]),
-            // More than there are parts for: the rest does not run.
-            ([200_000, 1, 1], 2, vec![[65_535, 1, 1]; 2]),
+            // Sized from the real group count: all 200,000 groups run across 4 parts (0 dropped).
+            ([200_000, 1, 1], 200_000_u32.div_ceil(MOST), vec![[65_535, 1, 1], [65_535, 1, 1], [65_535, 1, 1], [3_395, 1, 1]]),
             // What nobody wrote: as many as there is room for, and none where they go on in another direction.
             ([u32::MAX, 1, 1], 3, vec![[65_535, 1, 1]; 3]),
             ([u32::MAX; 3], 2, vec![[65_535, u32::MAX, u32::MAX]; 2]),

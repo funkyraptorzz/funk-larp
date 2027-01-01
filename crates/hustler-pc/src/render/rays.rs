@@ -390,6 +390,10 @@ pub(crate) struct Rays {
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
+    /// GPU-written, CPU-readable atomic counter of filtered bad/unbuilt/NaN TLAS instances (`rays.hlsl` u2).
+    _filtered_buf: ID3D12Resource,
+    filtered_va: u64,
+    filtered_cpu: Option<usize>,
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
     /// The bytes a structure without geometry takes.
@@ -618,6 +622,39 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        let (_filtered_buf, filtered_va, filtered_cpu) = {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = super::space::buffer_desc(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let mut made: Option<ID3D12Resource> = None;
+            let mut at = std::ptr::null_mut();
+            // SAFETY: 16-byte UAV counter buffer mapped for the lifetime of `Rays`.
+            let mapped = unsafe {
+                device
+                    .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                    .ok()
+                    .and_then(|()| made)
+                    .and_then(|buf| {
+                        buf.Map(0, None, Some(&mut at)).ok()?;
+                        std::ptr::write_bytes(at as *mut u8, 0, 16);
+                        let va = buf.GetGPUVirtualAddress();
+                        Some((buf, va, Some(at as usize)))
+                    })
+            };
+            match mapped {
+                Some(v) => v,
+                None => {
+                    let buf = own_buffer(device, 16)?;
+                    // SAFETY: plain query.
+                    let va = unsafe { buf.GetGPUVirtualAddress() };
+                    (buf, va, None)
+                }
+            }
+        };
         Ok(Rays {
             device: own,
             told: OnceLock::new(),
@@ -646,6 +683,9 @@ impl Rays {
             dealt: Mutex::default(),
             signature,
             programs,
+            _filtered_buf,
+            filtered_va,
+            filtered_cpu,
             frame: AtomicU64::new(0),
             left: AtomicU64::new(0),
             old: Mutex::default(),
@@ -687,6 +727,16 @@ impl Rays {
 
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
         &self.programs[which as usize]
+    }
+
+    pub(super) fn filtered_va(&self) -> u64 {
+        self.filtered_va
+    }
+
+    pub(super) fn filtered_count(&self) -> u32 {
+        self.filtered_cpu
+            // SAFETY: `filtered_cpu` points to the 16-byte mapped write-back counter buffer alive for `&self`.
+            .map_or(0, |at| unsafe { (&*(at as *const std::sync::atomic::AtomicU32)).load(Relaxed) })
     }
 
     fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
@@ -1073,7 +1123,7 @@ impl Rays {
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
-            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked and {} shared, \
+            "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances, {} filtered), {} made smaller; {} buffers unpacked and {} shared, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked ({} cached), {} taken, {} given back ({} MiB at most kept for older ones of instances), {} without memory",
             n(&c.built),
@@ -1082,6 +1132,7 @@ impl Rays {
             n(&c.updated),
             n(&c.of_instances),
             n(&c.instances),
+            self.filtered_count(),
             n(&c.made_small),
             n(&c.unpacked),
             n(&c.shared),

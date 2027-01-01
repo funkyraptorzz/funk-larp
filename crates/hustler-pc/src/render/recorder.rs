@@ -1091,7 +1091,11 @@ impl Recorder {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { x, y, z } => {
-                    list.DispatchMesh(x, y, z);
+                    // (More is no call Direct3D knows, and the list with it would not run at all.)
+                    if x > parts::MOST || y > parts::MOST || z > parts::MOST {
+                        r.why("more mesh groups in one draw than a PC runs");
+                    }
+                    list.DispatchMesh(x.min(parts::MOST), y.min(parts::MOST), z.min(parts::MOST));
                 }
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }

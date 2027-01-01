@@ -804,20 +804,14 @@ fn counted(frames: u64, shown: u64) {
 /// How many pictures the window shows for each of the engine's frames lately (the bits of an f32; nought: nothing is put between them).
 static EACH: AtomicU32 = AtomicU32::new(0);
 
-/// The window has shown so many for the engine's last frame; nought: nothing is put between. (One thread shows them.)
+/// The window has shown so many for the engine's last frame (exact SDK count; nought: nothing is put between).
 fn showed(pictures: u32) {
-    let was = f32::from_bits(EACH.load(Relaxed));
-    let now = match pictures {
-        0 => 0.0,
-        n if was == 0.0 => n as f32,
-        n => was + (n as f32 - was) / 32.0,
-    };
-    EACH.store(now.to_bits(), Relaxed);
+    EACH.store((pictures as f32).to_bits(), Relaxed);
 }
 
 /// How many pictures the window shows for each of the engine's frames; none: only those.
 pub(crate) fn shown_for_each() -> Option<f32> {
-    Some(f32::from_bits(EACH.load(Relaxed))).filter(|&each| each > 1.02)
+    Some(f32::from_bits(EACH.load(Relaxed))).filter(|&each| each > 1.0)
 }
 
 /// A present of the window's comes next: its frame's number (0: there is none). `apart`: if [`wants_apart`] asked for it, and there is an interface.
@@ -1042,7 +1036,7 @@ impl Now {
         }
         self.frames += 1;
         self.shown += u64::from(state.num_frames_actually_presented);
-        showed(state.num_frames_actually_presented.max(1));
+        showed(state.num_frames_actually_presented);
         if state.status != self.status {
             self.status = state.status;
             tracing::warn!("Streamline: frame generation says {}", abi::dlssg_status_text(state.status));
@@ -1105,12 +1099,11 @@ pub(crate) mod tests {
         assert_eq!(shown_for_each(), None);
         (0..200).for_each(|_| showed(2));
         assert_eq!(shown_for_each(), Some(2.0));
-        // (One that came too late to be shown.)
+        // Exact SDK count: a frame with 1 shown picture immediately reports no FG multiplier.
         showed(1);
-        assert!(shown_for_each().is_some_and(|each| (1.9..2.0).contains(&each)));
-        (0..400).for_each(|_| showed(1));
         assert_eq!(shown_for_each(), None, "only the engine's");
         showed(4);
+        assert_eq!(shown_for_each(), Some(4.0));
         showed(0);
         assert_eq!(shown_for_each(), None);
     }

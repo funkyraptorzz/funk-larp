@@ -707,7 +707,7 @@ pub(super) fn presented() {
     }
     now.frames += 1;
     now.shown += u64::from(status.shown);
-    super::showed(status.shown.max(1));
+    super::showed(status.shown);
     super::counted(now.frames, now.shown);
     if now.frames == EVERY / 5 || now.frames.is_multiple_of(EVERY) {
         tracing::info!("XeSS frame generation: {} pictures shown for the last {} frames ({:.2} for each)", now.shown, now.frames, now.shown as f64 / now.frames as f64);

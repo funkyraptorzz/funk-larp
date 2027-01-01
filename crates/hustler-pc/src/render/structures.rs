@@ -522,6 +522,7 @@ impl Recorder {
                     list.SetComputeRootShaderResourceView(2, step.from[1]);
                     list.SetComputeRootUnorderedAccessView(3, step.to);
                     list.SetComputeRootUnorderedAccessView(4, if step.beside != 0 { step.beside } else { step.to });
+                    list.SetComputeRootUnorderedAccessView(5, r.rays.filtered_va());
                     list.Dispatch(step.groups, 1, 1);
                 }
             };
