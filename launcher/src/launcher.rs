@@ -1689,10 +1689,13 @@ impl Launcher {
                     return;
                 }
                 self.then = None;
-                let why = log.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
+                let why = log.lines().rev().map(str::trim).find(|line| !line.is_empty()).map(|s| s.replace("VODKA", "FUNK 3"));
                 let why = match why {
+                    Some(why) if why.contains("0x887A0004") => {
+                        format!("Shaders could not be built: {why} Run SETUP-RUNTIME.cmd (Agility SDK 1.620.2.0) and check your GPU driver.")
+                    }
                     Some(why) => format!("Shaders could not be built: {why}"),
-                    None => more::end_said(code, "").unwrap_or_else(|| "Shaders could not be built (run SETUP.cmd or bin\\shadermaker.exe).".into()),
+                    None => more::end_said(code, "").unwrap_or_else(|| "Shaders could not be built (run SETUP-RUNTIME.cmd or bin\\shadermaker.exe).".into()),
                 };
                 self.fails(why);
             }
