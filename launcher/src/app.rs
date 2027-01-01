@@ -201,7 +201,7 @@ struct Group {
 const NAV: [&[&str]; 3] = [
     &["PLAY", "PRESETS"],
     &["DISPLAY", "UPSCALING", "RAY TRACING", "GRAPHICS", "ENHANCEMENTS", "PERFORMANCE"],
-    &["MOUSE AND KEYBOARD", "CONTROLLER", "GAME", "ADVANCED", "THIS PC"],
+    &["MOUSE AND KEYBOARD", "CONTROLLER", "GAME", "MODS", "ADVANCED", "THIS PC"],
 ];
 
 /// The pages in the left panel's order (the keys go through them so).

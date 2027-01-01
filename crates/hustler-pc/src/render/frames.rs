@@ -10,6 +10,10 @@ use super::slow::Slow;
 
 /// Films, menus and the pictures while the game loads have a few hundred draws; the world has thousands.
 const WORLD: u64 = 1000;
+/// Cap lightweight menus / map / loading screens to 60 FPS so the GPU doesn't blast fans at 100% power while paused.
+const MENU_CAP: u32 = 60;
+/// Consecutive low-draw frames required before treating the game as in a menu / map / loading screen.
+const MENU_STREAK: u32 = 8;
 /// How often the log hears of the rate.
 const SAID: Duration = Duration::from_secs(5);
 
@@ -17,6 +21,8 @@ const SAID: Duration = Duration::from_secs(5);
 static MOST: AtomicU32 = AtomicU32::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+static IN_MENU: AtomicBool = AtomicBool::new(false);
+static LOW_DRAW_STREAK: AtomicU32 = AtomicU32::new(0);
 
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
@@ -24,7 +30,12 @@ pub fn limit(most: Option<u32>) {
 }
 
 pub(super) fn most() -> Option<u32> {
-    Some(MOST.load(Relaxed)).filter(|&n| n > 0)
+    let user = Some(MOST.load(Relaxed)).filter(|&n| n > 0);
+    if IN_MENU.load(Relaxed) {
+        Some(user.map_or(MENU_CAP, |n| n.min(MENU_CAP)))
+    } else {
+        user
+    }
 }
 
 /// The number of the frame the engine is at.
@@ -49,6 +60,10 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 pub(super) fn ends(draws: u64) {
     if draws.saturating_sub(DRAWN.swap(draws, Relaxed)) >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
+        LOW_DRAW_STREAK.store(0, Relaxed);
+        IN_MENU.store(false, Relaxed);
+    } else if LOW_DRAW_STREAK.fetch_add(1, Relaxed).saturating_add(1) >= MENU_STREAK {
+        IN_MENU.store(true, Relaxed);
     }
 }
 

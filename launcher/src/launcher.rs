@@ -60,6 +60,9 @@ pub fn more_item(item: Item) -> bool {
             | Item::BackupNow
             | Item::BackupsFolder
             | Item::Run(_)
+            | Item::Mod(_)
+            | Item::ModsFolder
+            | Item::ModsRefresh
     )
 }
 
@@ -128,6 +131,12 @@ pub enum Item {
     BackupsFolder,
     /// The run `i` of `Launcher::runs` (newest first): its kept log opened.
     Run(u16),
+    /// A discovered mod in `mods\` or `bin\mods\`, by its index in `Launcher::mods`: toggles `.disabled`.
+    Mod(u16),
+    /// Opens the `mods\` folder in Explorer (creating it if needed).
+    ModsFolder,
+    /// Rescans `mods\` and `bin\mods\` for `.dll` / `.asi` mods.
+    ModsRefresh,
 }
 
 /// The place of the one called `key` in a list of names.
@@ -205,7 +214,7 @@ pub enum Icon {
     Sliders,
 }
 
-pub const PAGES: [Page; 14] = [
+pub const PAGES: [Page; 15] = [
     Page {
         name: "PLAY",
         icon: Icon::Play,
@@ -338,9 +347,16 @@ pub const PAGES: [Page; 14] = [
         blurb: "The game's files, what it starts with, and the folders.",
         groups: &[
             ("Program", &[Item::Program, Item::Runtime, Item::TakeOver]),
-            ("Game", &[x("movies"), g("first_person"), g("fov_first_on_foot"), g("fov_first_vehicle"), x("mods"), x("trainer"), Item::OwnedDlc, g("language")]),
+            ("Game", &[x("movies"), g("first_person"), g("fov_first_on_foot"), g("fov_first_vehicle"), x("trainer"), Item::OwnedDlc, g("language")]),
             ("Folders", &[Item::Folder(0), Item::Folder(1)]),
         ],
+    },
+    // (its installed mods list: `Launcher::page_groups`)
+    Page {
+        name: "MODS",
+        icon: Icon::Folder,
+        blurb: "Native .dll and .asi mods loaded from the mods folder before the game starts.",
+        groups: &[("Mod loader", &[x("mods"), Item::ModsFolder, Item::ModsRefresh])],
     },
     // (its first sections, the switches in env.ini and others for playing: `Launcher::page_groups`)
     Page {
@@ -390,7 +406,7 @@ pub fn brief(key: &str) -> Option<&'static str> {
 }
 
 /// The pages with no Reset page: their rows are buttons, or made from the files.
-pub const MADE: [&str; 4] = ["PRESETS", "ADVANCED", "THIS PC", "RUNS"];
+pub const MADE: [&str; 5] = ["PRESETS", "MODS", "ADVANCED", "THIS PC", "RUNS"];
 
 /// What the launcher asks the user to type (the window's prompt), and what for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -646,6 +662,15 @@ pub enum Ended {
     Job(Job),
 }
 
+/// A native `.dll` or `.asi` mod discovered in `mods\` or `bin\mods\`.
+#[derive(Clone, Debug)]
+pub struct ModEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub in_bin: bool,
+}
+
 pub struct Launcher {
     pub paths: Paths,
     pub ini: ini::Ini,
@@ -726,6 +751,7 @@ pub struct Launcher {
     pub auto_backup: bool,
     pub pc: Option<more::Pc>,
     pub runs: Vec<more::Run>,
+    pub mods: Vec<ModEntry>,
     /// When the game started from here began (seconds since 1970), for its run.
     pub run_start: Option<u64>,
     /// A prompt the window is to show.
@@ -893,6 +919,7 @@ impl Launcher {
             auto_backup: true,
             pc: None,
             runs: Vec::new(),
+            mods: Vec::new(),
             run_start: None,
             ask: None,
             confirm: None,
@@ -1031,9 +1058,6 @@ impl Launcher {
     /// ... and what only some settings need: the file, and what it is for.
     fn wanting(&self) -> Option<(&'static str, &'static str)> {
         let bin = &self.paths.bin;
-        if !self.pack().with_extension("pipelines").is_file() {
-            return Some(("bin\\render.pipelines", "shaders made ahead of play"));
-        }
         let on = |key: &str| self.game_rows.iter().any(|r| r.key == key && r.now() != "off");
         let there = |named: &str, folder: &str, file: &str| self.env_value(named).map_or_else(|| bin.join(folder), |named| self.under_root(named)).join(file).is_file();
         if on("upscaler") && !there("LARP_DLSS_PATH", "dlss", "nvngx_dlss.dll") {
@@ -1764,12 +1788,34 @@ impl Launcher {
         self.begin(Job::Shaders, &game, None);
     }
 
+    /// Whether any pipeline list exists for `LARP_PC_RENDER_COMPILE` (`bin\render.pipelines` or a cache list from a prior run).
+    pub fn has_pipeline_list(&self) -> bool {
+        if self.pack().with_extension("pipelines").is_file() {
+            return true;
+        }
+        if let Some(cache) = self.folder_path(0) {
+            if cache.join("pipelines").join("pc").join("created.bin").is_file()
+                || cache.join("pipelines").join("created-pipelines.bin").is_file()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Everything the engine is known to draw with is compiled now; or, while that goes on, it is stopped.
     fn compile_all(&mut self) {
         if let Some((Job::Compile, process)) = self.job {
             if !sys::stop(process) {
                 self.set_note("It could not be stopped.", Tone::Fixed);
             }
+            return;
+        }
+        if !self.has_pipeline_list() {
+            self.set_note(
+                "No pipeline list yet \u{2014} just click Play! FUNK 3 compiles & caches pipelines automatically on first launch.",
+                Tone::Now,
+            );
             return;
         }
         self.want(Then::Compile);
@@ -2462,11 +2508,18 @@ impl Launcher {
             }
             Item::CompileAll => {
                 let running = matches!(self.job, Some((Job::Compile, _)));
+                let ready = self.has_pipeline_list();
                 action(
                     "Pre-compile pipelines",
                     if running { "Stop" } else { "Compile" },
-                    "Compiles every pipeline the engine is known to draw with, on all threads, before you play. The game's first start does that too, for what it needs most; this is for all of it, and takes long. It can be stopped at any time and goes on where it was. A new driver or a new version starts it anew. The log is logs\\compile.log.".into(),
-                    if running { "The game cannot be played meanwhile.".into() } else { "Long, once: fewer hitches while playing.".into() },
+                    "Compiles every pipeline the engine is known to draw with, on all threads, before you play. On a fresh install, just click Play — FUNK 3 compiles & caches pipelines automatically. Use Compile later to re-warm your cache after a GPU driver update. Log: logs\\compile.log.".into(),
+                    if running {
+                        "The game cannot be played meanwhile.".into()
+                    } else if !ready {
+                        "Fresh install? Just click Play \u{2014} pipelines compile automatically on first launch.".into()
+                    } else {
+                        "Long, once: fewer hitches while playing.".into()
+                    },
                     if running { Tone::Now } else { Tone::Dim },
                     false,
                     self.progress.as_ref().filter(|_| running).map_or(String::new(), |(_, far)| far.clone()),

@@ -9,7 +9,7 @@ use crate::game;
 use crate::gpumem;
 use crate::heap;
 use crate::ini::{self, Place};
-use crate::launcher::{Ask, Control, DwmVram, FOLDER_KEYS, Heap, Item, Job, Launcher, PAGES, Row, Tone, capital, page, short, style_of};
+use crate::launcher::{Ask, Control, DwmVram, FOLDER_KEYS, Heap, Item, Job, Launcher, ModEntry, PAGES, Row, Tone, capital, page, short, style_of};
 use crate::more::{self, KEY_OPTIONS};
 use crate::presets;
 
@@ -228,6 +228,61 @@ impl Launcher {
         self.switch_rows = rows;
         self.profiles = more::profile_names(&self.profiles_dir());
         self.runs = more::runs(&self.data_dir().join("runs.txt"));
+        self.refresh_mods();
+    }
+
+    /// Scans `mods\` and `bin\mods\` for native `.dll` / `.asi` mods (and `.disabled` toggled-off mods).
+    pub fn refresh_mods(&mut self) {
+        let mut found: Vec<ModEntry> = Vec::new();
+        let dirs = [
+            (self.paths.root.join("mods"), false),
+            (self.paths.bin.join("mods"), true),
+        ];
+        for (dir, in_bin) in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                let lower = fname.to_ascii_lowercase();
+                let (name, enabled) = if lower.ends_with(".dll") || lower.ends_with(".asi") {
+                    (fname.to_owned(), true)
+                } else if lower.ends_with(".dll.disabled") || lower.ends_with(".asi.disabled") {
+                    let stripped = &fname[..fname.len() - ".disabled".len()];
+                    (stripped.to_owned(), false)
+                } else {
+                    continue;
+                };
+                found.push(ModEntry { name, path, enabled, in_bin });
+            }
+        }
+        found.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then_with(|| a.in_bin.cmp(&b.in_bin)));
+        self.mods = found;
+    }
+
+    /// Enables or disables a mod by renaming `.dll`/`.asi` <-> `.disabled`.
+    fn toggle_mod(&mut self, index: usize) {
+        if !self.writable() {
+            return;
+        }
+        let Some(entry) = self.mods.get(index).cloned() else { return };
+        let target = if entry.enabled {
+            let mut os = entry.path.as_os_str().to_os_string();
+            os.push(".disabled");
+            PathBuf::from(os)
+        } else {
+            entry.path.with_file_name(&entry.name)
+        };
+        match std::fs::rename(&entry.path, &target) {
+            Ok(()) => {
+                let state = if entry.enabled { "disabled" } else { "enabled" };
+                self.set_note(format!("{} {state}.", entry.name), Tone::Now);
+                self.refresh_mods();
+            }
+            Err(e) => self.set_note(format!("Could not toggle {}: {e}", entry.name), Tone::Fixed),
+        }
     }
 
     /// The game's settings: those with a row first (`game::ROWS`), in its order, then all others.
@@ -451,6 +506,10 @@ impl Launcher {
                     ("For less graphics memory", (presets::FULL..presets::PRESETS.len()).map(Item::Preset).collect()),
                     ("Your presets", mine),
                 ]
+            }
+            "MODS" => {
+                let installed: Vec<Item> = (0..self.mods.len()).map(|i| Item::Mod(n16(i))).collect();
+                own().chain([("Installed mods", installed)]).collect()
             }
             "GRAPHICS" => {
                 let changed = self.game_rows.iter().enumerate().skip(game::ROWS.len()).filter(|(_, r)| !r.is_default()).map(|(i, _)| Item::GameSet(n16(i)));
@@ -749,6 +808,21 @@ impl Launcher {
                         self.set_note("That run's log is no longer kept.", Tone::Dim);
                     }
                 }
+            }
+            Item::Mod(i) => self.toggle_mod(usize::from(i)),
+            Item::ModsFolder => self.open_own(self.paths.root.join("mods"), "The mods folder"),
+            Item::ModsRefresh => {
+                self.refresh_mods();
+                let n = self.mods.len();
+                let enabled = self.mods.iter().filter(|m| m.enabled).count();
+                self.set_note(
+                    if n == 0 {
+                        "No .dll or .asi mods found in mods\\.".into()
+                    } else {
+                        format!("Found {n} mod{} ({enabled} enabled).", if n == 1 { "" } else { "s" })
+                    },
+                    Tone::Dim,
+                );
             }
             _ => {}
         }
@@ -1386,6 +1460,48 @@ impl Launcher {
                     r.code != 0,
                 )
             }
+            Item::Mod(i) => {
+                let Some(m) = self.mods.get(usize::from(i)) else { return gone() };
+                let where_from = if m.in_bin { "bin\\mods\\" } else { "mods\\" };
+                let status = if m.enabled { "Enabled" } else { "Disabled" };
+                let verb = if m.enabled { "Disable" } else { "Enable" };
+                action(
+                    &m.name,
+                    verb,
+                    status.into(),
+                    "Native mod (.dll or .asi). Disabling renames it to .disabled so FUNK 3 skips loading it without deleting the file.",
+                    format!("{where_from}{}", m.name),
+                    if m.enabled { Tone::Now } else { Tone::Dim },
+                    false,
+                )
+            }
+            Item::ModsFolder => {
+                let n = self.mods.len();
+                let enabled = self.mods.iter().filter(|m| m.enabled).count();
+                let effect = if n == 0 {
+                    "No .dll or .asi mods found yet. Drop mods into mods\\ and click Refresh.".into()
+                } else {
+                    format!("{n} mod{} found ({enabled} enabled). Drop .dll or .asi mods here.", if n == 1 { "" } else { "s" })
+                };
+                action(
+                    "Mods folder",
+                    "Open",
+                    short(&self.paths.root.join("mods").display().to_string(), 40),
+                    "Opens the mods\\ folder in Explorer. Every .dll and .asi placed here (or in bin\\mods\\) is loaded automatically when Load mods is On.",
+                    effect,
+                    Tone::Dim,
+                    false,
+                )
+            }
+            Item::ModsRefresh => action(
+                "Refresh mod list",
+                "Refresh",
+                format!("{} found", self.mods.len()),
+                "Rescans mods\\ and bin\\mods\\ for newly added or removed .dll and .asi files.",
+                "Updates the list below without restarting the launcher.".into(),
+                Tone::Dim,
+                false,
+            ),
             _ => gone(),
         }
     }
