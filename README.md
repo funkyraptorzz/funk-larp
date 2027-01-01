@@ -240,6 +240,11 @@ and copies `target\release\hustler_game.dll` to `bin`, and `target\release\hustl
 | OverkillLabs3’s PS5 research (VI-Patch issue 42) and VIctory-Hydra (ToLIManl) | The names of the terrain and hair quality settings, and where the game reads the hair one. |
 | AMD FidelityFX Super Resolution 1 (MIT) | Sharpening: its RCAS. |
 | NVIDIA Image Scaling (MIT) | Sharpening, until version 5. |
+| **EngineHook** (shrddr; `git.gtahub.st/shrddr/EngineHook`) | Tier-1 CPU patches (AVX2 `vmovdqu`/`vmovd` batch-list fill, recorder & render thread priority lift, empty screen-effects `wide_clear` skip, 30 Hz high-FPS `save_wait` timeout fix), AVX-512 / AVX2 software occlusion rasterizer, and multi-threaded pipelined RT scene gather (`crates/enginehook-rt-gather`). |
+| **Weather Evolved** (v1.2.0; source in `mods/weather-evolved/`) | Bundled native weather mod (`mods/WeatherEvolved.dll` + `WeatherEvolved.ini`): 4 dynamic seasons, 139 free-roam weathers, regional sky mixing, and save/sleep persistence. |
+| **Bedrock** (`github.com/sanzaru-js/Bedrock`) | NVIDIA DLSS 5 Neural Rendering (NGX Feature 18) integration (`crates/hustler-pc/src/dlss/nr/`). |
+| **Leonida Enhanced Edition** | Enhancements tab visuals & controls: No Yellow Tint dynamic sky-ramp curve, 11 live color filters + strength, Smooth Vehicle Steering, and DualSense 6-axis Gyro Aim. |
+| **Hustler `shadermaker`** (source in `apps/shadermaker/`) | Builds `bin/render.pack` locally on the player's own PC from their own copy of the game. |
 | Checked against | Ray Reconstruction reads the game’s surface data the same way as LarpCity pull request 5866, Rick’s dlssrr.rs and Frontier’s guide decode (as sov87’s patch shows it). |
 
 Not everything in that table is still in use here: some of it sped up the translation of the console's work, which Hustler does without. The names stay. Source files

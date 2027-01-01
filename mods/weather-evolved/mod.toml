@@ -1,0 +1,5 @@
+name = "Weather Evolved"
+version = "1.2.0"
+author = "Adstar123, AndreaChiacchia"
+description = "Seasons, storms that build up and pass, and a weather app on the phone whose forecast comes true."
+library = "libWeatherEvolved.so"

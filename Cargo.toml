@@ -15,6 +15,10 @@ members = [
     "crates/larp-shader",
     "crates/larp-tracy",
 ]
+exclude = [
+    "apps/shadermaker",
+    "mods/weather-evolved",
+]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
