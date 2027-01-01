@@ -1091,11 +1091,17 @@ impl Recorder {
                 Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                 Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
                 Work::Groups { x, y, z } => {
-                    // (More is no call Direct3D knows, and the list with it would not run at all.)
-                    if x > parts::MOST || y > parts::MOST || z > parts::MOST {
-                        r.why("more mesh groups in one draw than a PC runs");
+                    // Split mesh calls over D3D12's 65,535 per-dispatch limit so every group runs.
+                    if x == 0 {
+                        list.DispatchMesh(0, y.min(parts::MOST), z.min(parts::MOST));
+                    } else {
+                        let mut left = x;
+                        while left > 0 {
+                            let chunk = left.min(parts::MOST);
+                            list.DispatchMesh(chunk, y.min(parts::MOST), z.min(parts::MOST));
+                            left -= chunk;
+                        }
                     }
-                    list.DispatchMesh(x.min(parts::MOST), y.min(parts::MOST), z.min(parts::MOST));
                 }
                 Work::Indirect { kind, address } => drawn = self.indirect(&list, kind, address),
             }
@@ -1300,8 +1306,11 @@ impl Recorder {
                 Some((_, p)) if p.computes(water::RESOLVE) && !fidelity::leaves(water::RESOLVE) => self.arguments_of_water(pipe, address, before),
                 _ => address,
             });
-            // More groups than a PC promises go in parts, if the program can tell them apart.
-            let (most, whose) = self.program.as_ref().map_or((1, 0), |(_, p)| (p.parts, p.whose));
+            // Compute part count dynamically at dispatch time (growing from observed GPU group counts) and record the actual room used.
+            let (most, whose) = self.program.as_ref().map_or((1, 0), |(_, p)| {
+                let n = parts::of_dispatch(p.whose, p.parts);
+                (n, p.whose)
+            });
             let mut parts = match indirect {
                 _ if !made.plan.in_parts() => 1,
                 None => groups[0].div_ceil(parts::MOST).max(1),

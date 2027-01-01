@@ -94,8 +94,23 @@ pub(super) fn of(program: Option<u64>, output: Option<[u32; 2]>) -> u32 {
         For::Cells => (width + 32).div_ceil(8) * height.div_ceil(8),
         For::Always(groups) => *groups,
     };
-    let observed = ASKED.get().and_then(|a| a.words).map_or(0, |w| w[whose(program) as usize].load(Relaxed));
-    groups.max(observed).div_ceil(MOST).max(2)
+    groups.div_ceil(MOST).max(2)
+}
+
+/// Actual maximum part count used at dispatch time for each program (logged honestly in [`Asked::told`]).
+static USED: Words = [const { AtomicU32::new(0) }; OVER.len() + 1];
+
+/// Computes the part count dynamically at dispatch time using the GPU's observed `ASKED` high-water mark,
+/// and records the actual part count used in [`USED`] so [`Asked::told`] reports the true room (never hiding an overrun).
+pub(super) fn of_dispatch(whose: u32, base: u32) -> u32 {
+    if base <= 1 {
+        return base;
+    }
+    let idx = (whose as usize).min(OVER.len());
+    let observed = ASKED.get().and_then(|a| a.words).map_or(0, |w| w[idx].load(Relaxed));
+    let parts = base.max(observed.div_ceil(MOST)).max(2);
+    USED[idx].fetch_max(parts, Relaxed);
+    parts
 }
 
 /// Where a program stands in the list: whose numbers are cut. (Behind it: one of a test's.)
@@ -128,12 +143,14 @@ impl Asked {
         }
     }
 
-    /// The programs that ran, each with the most groups it was asked for and how many have room.
+    /// The programs that ran, each with the most groups it was asked for and the actual room that was used at dispatch time.
     fn told(&self) -> String {
         let output = crate::settings::output_of_run().map(|(w, h)| [w, h]);
         let most = |(n, &(program, _)): (usize, &(u64, For))| {
             let most = self.words?[n].load(Relaxed);
-            (most != 0).then(|| format!("{program:016x} {most} of {}", u64::from(of(Some(program), output)) * u64::from(MOST)))
+            let used = USED[n].load(Relaxed);
+            let room_parts = if used != 0 { used } else { of(Some(program), output) };
+            (most != 0).then(|| format!("{program:016x} {most} of {}", u64::from(room_parts) * u64::from(MOST)))
         };
         OVER.iter().enumerate().filter_map(most).collect::<Vec<_>>().join(", ")
     }
@@ -332,6 +349,20 @@ mod tests {
             most = most.max(groups[0]);
             assert_eq!(parts.words.map(|w| w[theirs as usize].load(Relaxed)), Some(most));
         }
+        // Verify dynamic dispatch sizing: once GPU `ASKED` observes 200,000 groups on a fresh slot,
+        // `of_dispatch` grows from base=2 to 4 parts automatically and runs all 200,000 groups with 0 dropped.
+        let probe = whose(Some(0x002e_93a6_cc2a_a355));
+        gpu.write_buffer(&from, 16, &[200_000u32, 1, 1].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let seed_to = room.take(2);
+        // SAFETY: buffers of the test's, which outlive the list.
+        gpu.run(|l| unsafe { parts.cut(l, from.GetGPUVirtualAddress() + 16, room.va + seed_to, 2, probe) });
+        let dyn_parts = of_dispatch(probe, 2);
+        assert_eq!(dyn_parts, 4, "of_dispatch must grow from observed 200,000 groups");
+        let to = room.take(dyn_parts);
+        // SAFETY: buffers of the test's, which outlive the list.
+        gpu.run(|l| unsafe { parts.cut(l, from.GetGPUVirtualAddress() + 16, room.va + to, dyn_parts, probe) });
+        let got: Vec<u32> = gpu.read_buffer(&room.buffer, to, EACH * u64::from(dyn_parts)).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(got, [65_535, 1, 1, 65_535, 1, 1, 65_535, 1, 1, 3_395, 1, 1]);
         // The place is used again from its front.
         let first = (0..=Room::BYTES / 16).map(|_| room.take(1)).skip(1).find(|&at| at == 0);
         assert_eq!(first, Some(0));

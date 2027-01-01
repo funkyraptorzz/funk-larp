@@ -181,7 +181,8 @@ void instances(uint3 id : SV_DispatchThreadID) {
     d[3].y &= 0x0fffffff;
     if (place == NOBODY || !finite) {
         d[3] = uint4(d[3].x & 0x00ffffff, d[3].y, 0, 0);
-        filtered.InterlockedAdd(0, 1);
+        if (place == NOBODY) filtered.InterlockedAdd(0, 1);
+        if (!finite) filtered.InterlockedAdd(4, 1);
     }
     for (uint j = 0; j < 4; ++j) beside.Store4(64 * id.x + 16 * j, d[j]);
     if (answers != NOBODY) to.Store(answers + 4 * id.x, place == UNKEPT ? NOBODY : place);

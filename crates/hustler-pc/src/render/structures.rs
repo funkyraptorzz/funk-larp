@@ -175,7 +175,7 @@ impl Recorder {
                 if r.rays.on() {
                     r.why_of(why, || format!("{at:#x}"));
                 }
-                if r.rays.at(at).is_some() { at } else { r.rays.nothing }
+                r.rays.nothing
             }
         }
     }
@@ -204,6 +204,7 @@ impl Recorder {
             let mut batch = Batch::default();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
+                    r.rays.counts.failed_builds.fetch_add(1, Relaxed);
                     r.why(&why);
                 }
             }
