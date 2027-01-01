@@ -73,9 +73,10 @@ cargo build --release --manifest-path launcher/Cargo.toml
 
 # Weather Evolved mod (outputs mods\weather-evolved\target\release\WeatherEvolved.dll)
 cargo build --release --manifest-path mods/weather-evolved/Cargo.toml
-```
 
-The source for `bin\shadermaker.exe` is included in `apps/shadermaker/`.
+# Native shader builder (outputs tools\shadermaker\target\release\shadermaker.exe)
+cargo build --release --manifest-path tools/shadermaker/Cargo.toml -p hustler-shadermaker
+```
 
 ---
 
@@ -134,7 +135,7 @@ The source for `bin\shadermaker.exe` is included in `apps/shadermaker/`.
 | **Weather Evolved** (v1.2.0; source in `mods/weather-evolved/`) | Bundled native weather mod (`mods/WeatherEvolved.dll` + `WeatherEvolved.ini`): 4 dynamic seasons, 139 free-roam weathers, regional sky mixing, and save/sleep persistence. |
 | **Bedrock** (`github.com/sanzaru-js/Bedrock`) | NVIDIA DLSS 5 Neural Rendering (NGX Feature 18) integration (`crates/hustler-pc/src/dlss/nr/`). |
 | **Leonida Enhanced Edition** | Enhancements tab visuals & controls: No Yellow Tint dynamic sky-ramp curve, 11 live color filters + strength, Smooth Vehicle Steering, and DualSense 6-axis Gyro Aim. |
-| **Hustler `shadermaker`** (source in `apps/shadermaker/`) | Builds `bin/render.pack` locally on the player's own PC from their own copy of the game. |
+| **Hustler `shadermaker`** (buildable source in `tools/shadermaker/`) | Builds `bin/render.pack` locally on the player's own PC from their own copy of the game. |
 | Checked against | Ray Reconstruction reads the game’s surface data the same way as LarpCity pull request 5866, Rick’s dlssrr.rs and Frontier’s guide decode (as sov87’s patch shows it). |
 
 Not everything in that table is still in use here: some of it sped up the translation of the console's work, which Hustler does without. The names stay. Source files name where their parts come from.

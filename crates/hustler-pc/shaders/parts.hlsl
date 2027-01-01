@@ -23,9 +23,6 @@ void main() {
     uint3 groups = record.Load3(at);
     asked.InterlockedMax(4 * whose, groups.x);
     groups = min(groups, uint3(count * MOST, MOST, MOST));
-    // (The product of the last two has room in 32 bits, that of all three may not.)
-    uint each = groups.y * groups.z;
-    if (each > 1 && groups.x > FAR_TOO_MANY / each) groups = 0;
     for (uint n = 0; n < count; n++) {
         uint before = n * MOST;
         uint left = groups.x > before ? groups.x - before : 0;

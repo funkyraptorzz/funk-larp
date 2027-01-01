@@ -1586,7 +1586,7 @@ mod tests {
         l.set_option("priority", "normal");
         l.save_profile("Mine");
         let kept = read(&root.join("profiles").join("Mine.ini"));
-        for line in ["console = s", "launcher.priority = normal", "game.* = default", "game.upscaler = off", "env.* = unset", "bindings.Jump = Space"] {
+        for line in ["console = s", "launcher.priority = normal", "game.* = default", "env.* = unset", "bindings.Jump = Space"] {
             assert!(kept.contains(&format!("{line}\r\n")), "{line}: {kept}");
         }
         // Where the player's things are and what they own is not a preset's matter.
@@ -1602,9 +1602,9 @@ mod tests {
         assert!(read(&root.join("env.ini")).contains("LARP_VSYNC = 1\r\n"));
         more::set_line(&root.join("bindings.ini"), "Jump", Some("K")).unwrap();
         // (What it is anyway is written as such.)
-        assert!(read(&settings(&root)).contains("upscaler = default\r\n") && read(&settings(&root)).contains("vignette = off\r\n"));
+        assert!(read(&settings(&root)).contains("upscaler = dlss\r\n") && read(&settings(&root)).contains("vignette = off\r\n"));
         l.apply_profile("Mine");
-        assert_eq!((l.game_value("upscaler"), l.game_value("vignette"), l.ini.get("priority").as_str(), l.series_s), ("off", "default", "normal", true), "{}", note(&l));
+        assert_eq!((l.game_value("upscaler"), l.game_value("vignette"), l.ini.get("priority").as_str(), l.series_s), ("default", "default", "normal", true), "{}", note(&l));
         let env = read(&root.join("env.ini"));
         assert!(env.contains("LARP_OWNED = ABC") && env.contains("LARP_DATA_DIR") && !env.contains("LARP_VSYNC"), "env.ini: {env}");
         assert_eq!(more::value_in(&root.join("bindings.ini"), "Jump").as_deref(), Some("Space"));

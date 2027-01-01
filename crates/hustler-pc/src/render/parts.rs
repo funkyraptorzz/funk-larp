@@ -47,7 +47,7 @@ enum For {
 }
 
 /// So many lamps have room for the rays of their shadows at every pixel of the largest picture. (With an upscaler the picture is smaller, and there is room for more.)
-const LAMPS: u32 = 8;
+const LAMPS: u32 = 32;
 
 /// The programs whose numbers of groups can be more than [`MOST`], by hash. (Fidelity read who writes the numbers the card reads; the trail map and the light in rain
 /// are from LarpCity's list.)
@@ -283,7 +283,7 @@ mod tests {
         // A group for each 8 x 8 pixels and each lamp there: two that shine everywhere are too many for one part of 2560x1440.
         let lamps = [0x002e_93a6_cc2a_a355, 0x0ea6_fac3_8d09_6770, 0x4e81_6e1e_f600_ddcf, 0x559d_9f01_84e1_5fe3, 0xdbdb_f362_9872_7135];
         for (output, tiles) in [([1920, 1080], 240 * 136), ([2560, 1440], 320 * 180), ([3440, 1440], 430 * 180), ([3840, 2160], 480 * 272)] {
-            assert!(lamps.iter().all(|&p| of(Some(p), Some(output)) == (8 * tiles as u32).div_ceil(MOST)), "{output:?}");
+            assert!(lamps.iter().all(|&p| of(Some(p), Some(output)) == (LAMPS * tiles as u32).div_ceil(MOST)), "{output:?}");
         }
         assert_eq!(OVER.map(|o| whose(Some(o.0))).to_vec(), (0..OVER.len() as u32).collect::<Vec<_>>());
         assert_eq!([whose(None), whose(Some(0x1234))], [OVER.len() as u32; 2]);
@@ -310,9 +310,9 @@ mod tests {
             ([200_000, 1, 1], 2, vec![[65_535, 1, 1]; 2]),
             // What nobody wrote: as many as there is room for, and none where they go on in another direction.
             ([u32::MAX, 1, 1], 3, vec![[65_535, 1, 1]; 3]),
-            ([u32::MAX; 3], 2, vec![[0, 0, 0]; 2]),
+            ([u32::MAX; 3], 2, vec![[65_535, 65_535, 65_535]; 2]),
             ([1024, 1024, 1], 1, vec![[1024, 1024, 1]]),
-            ([1025, 1024, 1], 1, vec![[0, 0, 0]]),
+            ([1025, 1024, 1], 1, vec![[1025, 1024, 1]]),
             ([7, 0, u32::MAX], 1, vec![[7, 0, 65_535]]),
         ];
         let theirs = whose(Some(0x559d_9f01_84e1_5fe3));

@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn what_a_setting_is_by_itself_is_known_where_the_program_says_so() {
-        assert_eq!((usual("hdr"), usual("upscaler"), usual("frame_rate"), usual("gamma")), (Some("off"), Some("dlss"), Some("120"), None));
+        assert_eq!((usual("hdr"), usual("upscaler"), usual("frame_rate"), usual("gamma")), (Some("off"), Some("off"), Some("120"), None));
         assert_eq!((usual("language"), usual("fov_first_on_foot"), usual("fov_first_vehicle"), usual("ds_haptics")), (None, None, None, Some("auto")));
         assert_eq!(values("hdr"), ["off", "on"]);
         assert_eq!(values("gamma")[..2], ["default", "5"]);

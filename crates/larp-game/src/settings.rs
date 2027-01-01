@@ -201,7 +201,7 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("dlss"),
+            Target::Upscaler => Some("off"),
             Target::UpscalerScale => Some("quality"),
             Target::DlssPreset => Some("M"),
             Target::Sharpening => Some("off"),

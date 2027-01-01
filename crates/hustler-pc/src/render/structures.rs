@@ -175,7 +175,7 @@ impl Recorder {
                 if r.rays.on() {
                     r.why_of(why, || format!("{at:#x}"));
                 }
-                r.rays.nothing
+                if r.rays.at(at).is_some() { at } else { r.rays.nothing }
             }
         }
     }
@@ -205,16 +205,6 @@ impl Recorder {
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
                     r.why(&why);
-                    // Rays may come to it nevertheless: then there is nothing in it.
-                    if let Some((room, None)) = r.rays.at(job.to)
-                        && room >= r.rays.least
-                        && job.of.count != 0
-                    {
-                        // (Of the kind the engine wanted: rays are not sent through one of the other.)
-                        let mut nothing = Inputs::of_nothing();
-                        nothing.kind = job.of.kind;
-                        let _ = self.prepare(&mut batch, &Job { of: nothing, to: job.to, again: false, size_to: 0, of_file: false });
-                    }
                 }
             }
             self.finish(&mut batch);

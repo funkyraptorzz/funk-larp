@@ -1118,7 +1118,7 @@ fn left_out() -> &'static [u64] {
     static THESE: OnceLock<Vec<u64>> = OnceLock::new();
     THESE.get_or_init(|| {
         let mut these = named(&std::env::var("LARP_LEAVE_OUT").unwrap_or_default());
-        if radeon() && std::env::var("LARP_AMD_GLASS_PREPASS").map_or(true, |v| v.trim() != "1") {
+        if radeon() && std::env::var("LARP_AMD_GLASS_PREPASS").is_ok_and(|v| v.trim() == "0") {
             these.push(GLASS_AHEAD);
         }
         if !these.is_empty() {
