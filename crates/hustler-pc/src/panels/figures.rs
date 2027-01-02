@@ -102,10 +102,10 @@ impl Figures {
         }
     }
 
-    /// The engine's frames a second, and in brackets the pictures that the screen shows if others are put between them.
+    /// The engine's frames a second, and in brackets the exact sum of SDK shown frames over that same second when FG is active.
     fn rates(&self) -> String {
         match (self.frame.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms), self.shown) {
-            (Some(rate), Some(each)) => format!("{rate:.0} ({:.0}) FPS", rate * each),
+            (Some(rate), Some(fg_fps)) => format!("{rate:.0} ({fg_fps:.0}) FPS"),
             _ => rate(self.frame),
         }
     }
@@ -319,7 +319,7 @@ mod tests {
         let mut f = Figures::of_frames(101, &[20.0; 100]);
         let short = f.page(false, true);
         assert_eq!(short.text(), ["50 FPS", "20.0 ms", "1% 50 FPS"]);
-        let between = Figures { shown: Some(1.98), ..f.clone() };
+        let between = Figures { shown: Some(99.0), ..f.clone() };
         assert_eq!(between.page(false, true).text(), ["50 (99) FPS", "20.0 ms", "1% 50 FPS"]);
         assert_eq!(between.page(false, false).text(), ["50 (99) FPS"]);
         assert!(between.page(true, true).text().contains(&"50 (99) FPS"));

@@ -307,7 +307,7 @@ fn rays_hit_what_the_engine_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
-    assert!(line.contains("2 built (0 failed, 0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances, 1 freed/unbuilt, 0 non-finite), 1 made smaller; 2 buffers unpacked"), "{line}");
+    assert!(line.contains("2 built (0 failed, 0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances, 1 null, 0 freed/unbuilt, 0 non-finite), 1 made smaller; 2 buffers unpacked"), "{line}");
 
     // Instances the card's builder must not see (it may never come back from them): of a structure that was given back, of memory nothing was
     // built in, of an address that is not ours or in the middle of ours, and one that lies nowhere. The good one behind them is hit.
@@ -315,7 +315,7 @@ fn rays_hit_what_the_engine_described() {
     s.top(&[(0.0, 1, a_at), (0.0, 2, unbuilt), (0.0, 3, HIGH), (0.0, 4, small + 8), (f32::NAN, 5, small), (2.0, 6, small)]);
     let got = s.hits();
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
-    assert_eq!(s.d.r.rays.filtered_counts(), [5, 1], "1 earlier null + 4 bad-address instances, 1 NaN instance");
+    assert_eq!(s.d.r.rays.filtered_counts(), [1, 4, 1], "1 earlier null, 4 bad-address instances, 1 NaN instance");
     s.d.rec.segment();
     s.d.quiet();
 }

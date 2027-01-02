@@ -32,3 +32,24 @@ void main() {
         parts.Store3(12 * n, uint3(min(left, MOST), groups.yz));
     }
 }
+
+// GPU-counted split dispatch: writes exact part count to byte 0 (for ExecuteIndirect pCountBuffer)
+// and `[first_group_x, groups_x, groups_y, groups_z]` (16 bytes each) starting at byte 16.
+// Runs 100% of groups on frame 1 with zero dropped groups (up to `count * 65535`) and zero wasted empty dispatches.
+[RootSignature(ROOT)]
+[numthreads(1, 1, 1)]
+void main_counted() {
+    uint3 groups = record.Load3(at);
+    asked.InterlockedMax(8 * whose, groups.x);
+    uint used = groups.x == 0 ? 0 : min((groups.x + MOST - 1) / MOST, count);
+    uint room = count * MOST;
+    if (groups.x > room) {
+        asked.InterlockedAdd(8 * whose + 4, groups.x - room);
+    }
+    parts.Store(0, used);
+    for (uint n = 0; n < used; n++) {
+        uint before = n * MOST;
+        uint left = groups.x - before;
+        parts.Store4(16 + 16 * n, uint4(before, min(left, MOST), groups.yz));
+    }
+}

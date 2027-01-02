@@ -735,12 +735,12 @@ impl Rays {
         self.filtered_va
     }
 
-    /// Separate GPU-written counts: `[freed_or_unbuilt, non_finite]`.
-    pub(super) fn filtered_counts(&self) -> [u32; 2] {
-        self.filtered_cpu.map_or([0, 0], |at| {
+    /// Separate GPU-written counts: `[null, freed_or_unbuilt, non_finite]`.
+    pub(super) fn filtered_counts(&self) -> [u32; 3] {
+        self.filtered_cpu.map_or([0, 0, 0], |at| {
             // SAFETY: `filtered_cpu` points to the 16-byte mapped write-back counter buffer alive for `&self`.
-            let words = unsafe { &*(at as *const [std::sync::atomic::AtomicU32; 2]) };
-            [words[0].load(Relaxed), words[1].load(Relaxed)]
+            let words = unsafe { &*(at as *const [std::sync::atomic::AtomicU32; 3]) };
+            [words[0].load(Relaxed), words[1].load(Relaxed), words[2].load(Relaxed)]
         })
     }
 
@@ -1127,9 +1127,9 @@ impl Rays {
         }
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
-        let [freed_unbuilt, non_finite] = self.filtered_counts();
+        let [null_inst, freed_unbuilt, non_finite] = self.filtered_counts();
         format!(
-            "structures: {} built ({} failed, {} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances, {} freed/unbuilt, {} non-finite), {} made smaller; {} buffers unpacked and {} shared, \
+            "structures: {} built ({} failed, {} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances, {} null, {} freed/unbuilt, {} non-finite), {} made smaller; {} buffers unpacked and {} shared, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked ({} cached), {} taken, {} given back ({} MiB at most kept for older ones of instances), {} without memory",
             n(&c.built),
@@ -1139,6 +1139,7 @@ impl Rays {
             n(&c.updated),
             n(&c.of_instances),
             n(&c.instances),
+            null_inst,
             freed_unbuilt,
             non_finite,
             n(&c.made_small),

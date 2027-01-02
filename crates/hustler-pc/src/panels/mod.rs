@@ -433,7 +433,7 @@ impl Panels {
             let all = figures == 2;
             let load = self.load.get_or_insert_with(Load::default);
             let (frames, times) = render::frames::last_minute();
-            let mut numbers = Figures { shown: crate::streamline::shown_for_each(), maker: crate::dlss::maker(), ..Figures::of_frames(frames, &times) };
+            let mut numbers = Figures { shown: crate::streamline::shown_over_second(), maker: crate::dlss::maker(), ..Figures::of_frames(frames, &times) };
             if all {
                 numbers.delay = crate::streamline::input_delay();
                 load.fill(&mut numbers, now);

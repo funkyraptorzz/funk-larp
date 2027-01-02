@@ -804,14 +804,43 @@ fn counted(frames: u64, shown: u64) {
 /// How many pictures the window shows for each of the engine's frames lately (the bits of an f32; nought: nothing is put between them).
 static EACH: AtomicU32 = AtomicU32::new(0);
 
+/// Exact SDK shown-frame samples `(when, num_frames_actually_presented)` over the last 1 second.
+static SHOWN_WINDOW: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<(Instant, u32)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)));
+
 /// The window has shown so many for the engine's last frame (exact SDK count; nought: nothing is put between).
 fn showed(pictures: u32) {
     EACH.store((pictures as f32).to_bits(), Relaxed);
+    let now = Instant::now();
+    let mut win = SHOWN_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if pictures == 0 {
+        win.clear();
+    } else {
+        win.push_back((now, pictures));
+        while win.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > std::time::Duration::from_secs(1)) {
+            win.pop_front();
+        }
+    }
 }
 
 /// How many pictures the window shows for each of the engine's frames; none: only those.
 pub(crate) fn shown_for_each() -> Option<f32> {
     Some(f32::from_bits(EACH.load(Relaxed))).filter(|&each| each > 1.0)
+}
+
+/// Exact sum of SDK shown frames over the last 1 second (only when FG actually generated extra frames in that second).
+pub(crate) fn shown_over_second() -> Option<f32> {
+    let now = Instant::now();
+    let mut win = SHOWN_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    while win.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) > std::time::Duration::from_secs(1)) {
+        win.pop_front();
+    }
+    let frames = win.len() as u64;
+    if frames == 0 {
+        return None;
+    }
+    let total: u64 = win.iter().map(|&(_, n)| u64::from(n)).sum();
+    (total > frames).then_some(total as f32)
 }
 
 /// A present of the window's comes next: its frame's number (0: there is none). `apart`: if [`wants_apart`] asked for it, and there is an interface.

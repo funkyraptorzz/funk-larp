@@ -27,8 +27,11 @@ use crate::d3d::err;
 /// The most groups in one direction.
 pub(super) const MOST: u32 = 65_535;
 const CODE: &[u8] = include_bytes!("../../shaders/parts.dxil");
+const CODE_COUNTED: &[u8] = include_bytes!("../../shaders/parts_counted.dxil");
 /// Bytes of one part's numbers of groups.
 pub(super) const EACH: u64 = 12;
+/// Bytes of one GPU-counted split command (`[first_group_x, x, y, z]`).
+pub(super) const COUNTED_EACH: u64 = 16;
 
 /// What a program runs groups for.
 #[derive(Clone, Copy)]
@@ -101,7 +104,7 @@ pub(super) fn of(program: Option<u64>, output: Option<[u32; 2]>) -> u32 {
 static USED: [AtomicU32; OVER.len() + 1] = [const { AtomicU32::new(0) }; OVER.len() + 1];
 
 /// Hard upper bound on split parts so `parts.hlsl` can never overflow [`Room::BYTES`] even on garbage `u32::MAX` input.
-const MAX_PARTS: u32 = 256;
+pub(super) const MAX_PARTS: u32 = 256;
 
 /// Computes the part count dynamically at dispatch time using the GPU's observed `ASKED` high-water mark.
 /// Capped at [`MAX_PARTS`] (16.7M groups, safely inside [`Room::BYTES`]).
@@ -209,6 +212,7 @@ pub(super) fn most() -> String {
 pub(super) struct Parts {
     signature: ID3D12RootSignature,
     state: ID3D12PipelineState,
+    state_counted: ID3D12PipelineState,
     /// Where it keeps the most it was asked for.
     asked: ID3D12Resource,
     #[cfg(test)]
@@ -225,18 +229,23 @@ impl Parts {
         // SAFETY: plain creations; a program of ours, with its root signature in it.
         unsafe {
             let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE).map_err(err("the root signature of the parts"))?;
-            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: CODE.as_ptr().cast(), BytecodeLength: CODE.len() },
-                ..Default::default()
+            let make_pso = |code: &[u8]| {
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                made.map_err(err("the program of the parts"))
             };
-            let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
-            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-            let state = made.map_err(err("the program of the parts"))?;
+            let state = make_pso(CODE)?;
+            let state_counted = make_pso(CODE_COUNTED)?;
             let asked = Asked::new(device)?;
             let parts = Parts {
                 signature,
                 state,
+                state_counted,
                 asked: asked.buffer.clone(),
                 #[cfg(test)]
                 words: asked.words,
@@ -258,6 +267,25 @@ impl Parts {
         unsafe {
             list.SetComputeRootSignature(&self.signature);
             list.SetPipelineState(&self.state);
+            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, from & !15);
+            list.SetComputeRootUnorderedAccessView(2, to);
+            list.SetComputeRootUnorderedAccessView(3, self.asked.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+        }
+    }
+
+    /// GPU-counted split: writes exact part count to `to + 0` (for `ExecuteIndirect` `pCountBuffer`) and
+    /// `[first_group_x, x, y, z]` commands starting at `to + 16`, covering up to `count * 65535` groups on frame 1.
+    ///
+    /// # Safety
+    /// The list is open; `from` has 12 bytes and `to` has `16 + 16 * count` bytes alive for the list.
+    pub(super) unsafe fn cut_counted(&self, list: &ID3D12GraphicsCommandList7, from: u64, to: u64, count: u32, whose: u32) {
+        let words = [(from & 15) as u32, count, whose.min(OVER.len() as u32)];
+        // SAFETY: the caller's; our own root signature, with these parameters.
+        unsafe {
+            list.SetComputeRootSignature(&self.signature);
+            list.SetPipelineState(&self.state_counted);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetComputeRootShaderResourceView(1, from & !15);
             list.SetComputeRootUnorderedAccessView(2, to);
@@ -288,6 +316,18 @@ impl Room {
     pub(super) fn take(&mut self, count: u32) -> u64 {
         let bytes = (EACH * u64::from(count)).next_multiple_of(16);
         assert!(bytes <= Self::BYTES, "parts room overflow: {count} parts ({bytes} B) exceeds {}", Self::BYTES);
+        if self.used + bytes > Self::BYTES {
+            self.used = 0;
+        }
+        let at = self.used;
+        self.used += bytes;
+        at
+    }
+
+    /// Where in the buffer `16 + 16 * count` bytes for a GPU-counted split go.
+    pub(super) fn take_counted(&mut self, count: u32) -> u64 {
+        let bytes = (16 + COUNTED_EACH * u64::from(count)).next_multiple_of(16);
+        assert!(bytes <= Self::BYTES, "counted parts room overflow: {count} parts ({bytes} B) exceeds {}", Self::BYTES);
         if self.used + bytes > Self::BYTES {
             self.used = 0;
         }
@@ -384,6 +424,18 @@ mod tests {
         gpu.run(|l| unsafe { parts.cut(l, from.GetGPUVirtualAddress() + 16, room.va + to, dyn_parts, probe) });
         let got: Vec<u32> = gpu.read_buffer(&room.buffer, to, EACH * u64::from(dyn_parts)).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         assert_eq!(got, [65_535, 1, 1, 65_535, 1, 1, 65_535, 1, 1, 3_395, 1, 1]);
+        // Verify frame-1 zero-drop GPU-counted split: 200,000 groups on a brand-new slot with ZERO prior
+        // observations runs all 200,000 groups immediately across 4 counted commands (0 dropped!).
+        let counted_probe = whose(Some(0x07c9_3bfb_77fe_cebb));
+        gpu.write_buffer(&from, 16, &[200_000u32, 2, 3].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let c_to = room.take_counted(MAX_PARTS);
+        // SAFETY: buffers of the test's, which outlive the list.
+        gpu.run(|l| unsafe { parts.cut_counted(l, from.GetGPUVirtualAddress() + 16, room.va + c_to, MAX_PARTS, counted_probe) });
+        let header: Vec<u32> = gpu.read_buffer(&room.buffer, c_to, 16).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(header[0], 4, "pCountBuffer must equal exact 4 parts on frame 1");
+        let cmds: Vec<u32> = gpu.read_buffer(&room.buffer, c_to + 16, 4 * COUNTED_EACH).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(cmds, [0, 65_535, 2, 3, 65_535, 65_535, 2, 3, 131_070, 65_535, 2, 3, 196_605, 3_395, 2, 3]);
+        assert_eq!(parts.words.map(|w| w[2 * counted_probe as usize + 1].load(Relaxed)), Some(0), "zero groups dropped on frame 1");
         // The place is used again from its front.
         let first = (0..=Room::BYTES / 16).map(|_| room.take(1)).skip(1).find(|&at| at == 0);
         assert_eq!(first, Some(0));

@@ -1238,6 +1238,42 @@ impl Recorder {
         }
     }
 
+    /// Cuts the numbers of groups of an indirect dispatch into GPU-counted `[FirstGroupX, x, y, z]` commands
+    /// (zero dropped groups on frame 1 up to `MAX_PARTS * 65535`).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    unsafe fn cut_counted(&mut self, list: &ID3D12GraphicsCommandList7, address: u64, whose: u32) -> Option<(ID3D12Resource, u64)> {
+        let r = self.shared();
+        let address = r.space.title_address(address);
+        self.reach("arguments of the card's", address, parts::EACH);
+        let from = r.space.va(address);
+        if from == 0 {
+            r.why("arguments of the card's outside the space");
+            return None;
+        }
+        if self.cuts.is_none() {
+            match parts::Room::new(&r.device) {
+                Ok(room) => self.cuts = Some(room),
+                Err(why) => {
+                    r.why(&why);
+                    return None;
+                }
+            }
+        }
+        let room = self.cuts.as_mut().expect("made above");
+        let at = room.take_counted(parts::MAX_PARTS);
+        let (buffer, to) = (room.buffer.clone(), room.va + at);
+        self.tracker.memory_compute();
+        self.tracker.emit(list);
+        // SAFETY: a list of ours; bytes that were seen to be there, and room for the counted commands.
+        unsafe { r.parts.cut_counted(list, from, to, parts::MAX_PARTS, whose) };
+        self.tracker.memory_compute();
+        self.state = 0;
+        self.sets[1] = Set::default();
+        Some((buffer, at))
+    }
+
     /// Cuts the numbers of groups the card reads at a title address into `parts` ([`super::parts`]): where the first of them is. `None`: they are nowhere. (The list
     /// has neither the pipeline nor the arguments of a dispatch any more.)
     ///
@@ -1327,11 +1363,23 @@ impl Recorder {
                 None => groups[0].div_ceil(parts::MOST).max(1),
                 Some(_) => most,
             };
-            let cut = indirect.filter(|_| parts > 1).and_then(|address| self.cut(&list, address, [parts, whose]));
-            if indirect.is_some() && cut.is_none() {
-                parts = 1;
-            }
-            if cut.is_some() {
+            // Prefer GPU-counted single ExecuteIndirect (zero dropped groups on frame 1, up to MAX_PARTS * 65535).
+            let counted_cut = indirect
+                .filter(|_| made.plan.in_parts() && most > 1)
+                .and_then(|address| made.split_signature(&r.device).is_some().then_some(address))
+                .and_then(|address| self.cut_counted(&list, address, whose));
+            let cut = if counted_cut.is_some() {
+                None
+            } else {
+                let c = indirect.filter(|_| parts > 1).and_then(|address| self.cut(&list, address, [parts, whose]));
+                if indirect.is_some() && c.is_none() {
+                    parts = 1;
+                }
+                c
+            };
+            if counted_cut.is_some() {
+                parts::record_used(whose, parts::MAX_PARTS);
+            } else if cut.is_some() {
                 parts::record_used(whose, parts);
             }
             let windows = night::on() && self.program.as_ref().is_some_and(|(_, p)| p.computes(night::CULL));
@@ -1340,21 +1388,29 @@ impl Recorder {
             }
             self.tracker.emit(&list);
             let began = slow::begins();
-            for part in 0..parts {
-                if part != 0 || cut.is_some() {
-                    self.first_group = part * parts::MOST;
-                    self.arguments(&list, pipe, made, 0);
-                }
-                match (indirect, &cut) {
-                    (None, _) if parts > 1 => list.Dispatch((groups[0] - part * parts::MOST).min(parts::MOST), groups[1], groups[2]),
-                    (None, _) => list.Dispatch(groups[0], groups[1], groups[2]),
-                    (Some(_), Some((buffer, at))) => {
-                        list.ExecuteIndirect(&r.signatures[2], 1, buffer, at + parts::EACH * u64::from(part), None, 0);
-                        self.tally.indirect += 1;
+            if let Some((buffer, at)) = &counted_cut {
+                self.first_group = 0;
+                self.arguments(&list, pipe, made, 0);
+                let sig = made.split_signature(&r.device).expect("checked above");
+                list.ExecuteIndirect(sig, parts::MAX_PARTS, buffer, at + 16, buffer, *at);
+                self.tally.indirect += 1;
+            } else {
+                for part in 0..parts {
+                    if part != 0 || cut.is_some() {
+                        self.first_group = part * parts::MOST;
+                        self.arguments(&list, pipe, made, 0);
                     }
-                    (Some(address), None) => {
-                        if !self.indirect(&list, 2, address) {
-                            return;
+                    match (indirect, &cut) {
+                        (None, _) if parts > 1 => list.Dispatch((groups[0] - part * parts::MOST).min(parts::MOST), groups[1], groups[2]),
+                        (None, _) => list.Dispatch(groups[0], groups[1], groups[2]),
+                        (Some(_), Some((buffer, at))) => {
+                            list.ExecuteIndirect(&r.signatures[2], 1, buffer, at + parts::EACH * u64::from(part), None, 0);
+                            self.tally.indirect += 1;
+                        }
+                        (Some(address), None) => {
+                            if !self.indirect(&list, 2, address) {
+                                return;
+                            }
                         }
                     }
                 }

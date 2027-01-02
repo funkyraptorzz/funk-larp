@@ -164,4 +164,17 @@ impl Plan {
     pub fn in_parts(&self) -> bool {
         self.stages.iter().filter_map(|s| s.words.as_ref()).any(|w| w.from.iter().any(|&(_, from)| from == Source::FirstGroupX))
     }
+
+    /// If `FirstGroupX` is passed as a 32-bit root constant, returns `(root_param_index, dest_offset_in_dwords)`.
+    pub fn first_group_constant(&self) -> Option<(u32, u32)> {
+        for s in &self.stages {
+            let Some(w) = &s.words else { continue };
+            if let WordsAt::Constants { param } = w.at {
+                if let Some(&(offset, _)) = w.from.iter().find(|&&(_, from)| from == Source::FirstGroupX) {
+                    return Some((param, u32::from(offset)));
+                }
+            }
+        }
+        None
+    }
 }

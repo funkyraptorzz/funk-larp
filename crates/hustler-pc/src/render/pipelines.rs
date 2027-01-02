@@ -100,6 +100,8 @@ pub struct Made {
     /// list has to have both set (`SetDescriptorHeaps`) before it sets a signature.
     pub signature: Option<ID3D12RootSignature>,
     pub rectangles: Rectangles,
+    /// Cached D3D12 command signature (`FirstGroupX` root constant + `Dispatch`) for zero-drop GPU-counted split `ExecuteIndirect`.
+    split_sig: OnceLock<Option<ID3D12CommandSignature>>,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -286,6 +288,7 @@ impl Made {
             plan,
             signature,
             rectangles,
+            split_sig: OnceLock::new(),
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             instead: OnceLock::new(),
@@ -296,6 +299,43 @@ impl Made {
             name,
             last: AtomicU32::new(0),
         }
+    }
+
+    /// Returns a cached D3D12 command signature (`[FirstGroupX root constant, Dispatch]`, stride 16)
+    /// for GPU-counted `ExecuteIndirect` when `FirstGroupX` is a 32-bit root constant.
+    pub fn split_signature(&self, device: &ID3D12Device) -> Option<&ID3D12CommandSignature> {
+        self.split_sig
+            .get_or_init(|| {
+                let (param, offset) = self.plan.first_group_constant()?;
+                let root_sig = self.signature.as_ref()?;
+                let args = [
+                    D3D12_INDIRECT_ARGUMENT_DESC {
+                        Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                            Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                                RootParameterIndex: param,
+                                DestOffsetIn32BitValues: offset,
+                                Num32BitValuesToSet: 1,
+                            },
+                        },
+                    },
+                    D3D12_INDIRECT_ARGUMENT_DESC {
+                        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                        ..Default::default()
+                    },
+                ];
+                let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                    ByteStride: 16,
+                    NumArgumentDescs: args.len() as u32,
+                    pArgumentDescs: args.as_ptr(),
+                    NodeMask: 0,
+                };
+                let mut made: Option<ID3D12CommandSignature> = None;
+                // SAFETY: valid descriptor and root signature alive for the call.
+                unsafe { device.CreateCommandSignature(&desc, root_sig, &mut made) }.ok()?;
+                made
+            })
+            .as_ref()
     }
 }
 
